@@ -62,9 +62,9 @@ fn format_qwen4_chat(messages: &[ChatMessage], enable_thinking: bool) -> String 
     }
     out.push_str("<|im_start|>assistant\n");
     if !enable_thinking {
-        out.push_str("<think>\n</think>\n");
+        out.push_str("<think></think>");
     } else {
-        out.push_str("<think>\n");
+        out.push_str("<think>");
     }
     out
 }
@@ -169,7 +169,7 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-pub fn serve(addr: &str, eng: &mut Qwen4Engine, tok: &BpeTokenizer, mut dflash: Option<&mut DFlash2Drafter>) -> Result<()> {
+pub fn serve(addr: &str, eng: &mut Qwen4Engine, tok: &BpeTokenizer, mut dflash: Option<&mut DFlash2Drafter>, verify_m: &str, adapt_gamma: f32) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     println!("Ferrence OpenAI HTTP/SSE server listening on http://{addr}");
     println!("  Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions");
@@ -314,20 +314,22 @@ Connection: close
             let mut alive = emit_tok(next_tok, &mut gen_count, &mut stream);
             while alive && gen_count < max_tokens && eng.pos + 8 <= eng.max_ctx {
                 let pos0 = eng.pos;
-                let drafts = df.draft_block(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                let (drafts, confs) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                let rem = max_tokens - gen_count;
+                let m_use = crate::dflash::choose_verify_m(verify_m, adapt_gamma, &confs, rem);
                 let mut block = [0i32; 8];
                 block[0] = next_tok;
                 block[1..8].copy_from_slice(&drafts);
-                let target_next = match eng.forward_dflash_step(&block, true, true) {
+                let target_next = match eng.forward_dflash_step(&block[..m_use], true, true) {
                     Ok(v) => v,
                     Err(_) => break,
                 };
                 let mut n_match = 0usize;
-                for i in 0..7 {
+                for i in 0..(m_use - 1) {
                     if target_next[i] == drafts[i] { n_match += 1; } else { break; }
                 }
                 let n_commit = n_match + 1;
-                eng.rollback_verify(8, n_commit);
+                eng.rollback_verify(m_use, n_commit);
                 df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
                 for i in 0..n_commit {
                     if gen_count >= max_tokens { alive = false; break; }

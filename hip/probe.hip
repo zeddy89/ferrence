@@ -70,6 +70,7 @@ int fc_event_create(void** ev) {
 }
 int fc_event_destroy(void* ev) { return (int)hipEventDestroy((hipEvent_t)ev); }
 int fc_event_record(void* ev, void* stream) { return (int)hipEventRecord((hipEvent_t)ev, (hipStream_t)stream); }
+int fc_stream_wait_event(void* stream, void* ev) { return (int)hipStreamWaitEvent((hipStream_t)stream, (hipEvent_t)ev, 0); }
 int fc_event_sync(void* ev) { return (int)hipEventSynchronize((hipEvent_t)ev); }
 float fc_event_elapsed_ms(void* start, void* end) {
     float ms = 0.0f;

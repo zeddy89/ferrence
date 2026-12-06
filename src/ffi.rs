@@ -135,6 +135,12 @@ extern "C" {
         n_k_heads: c_int, head_dim: c_int, eps: f32,
         stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_gdn_conv_silu_l2_split(
+        qkv_z: *const f32, conv_w: *const f32, conv_state_in: *const f32, conv_state_out: *mut f32, qkv_out: *mut f32,
+        m: c_int, qkv_dim: c_int, total_qkvz_dim: c_int,
+        n_k_heads: c_int, head_dim: c_int, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
 
     pub fn fc_gdn_beta_alpha(
         ba: *const f32, ssm_dt: *const f32, ssm_a: *const f32,
@@ -188,6 +194,7 @@ extern "C" {
         pub fn fc_event_create(ev: *mut *mut c_void) -> c_int;
     pub fn fc_event_destroy(ev: *mut c_void) -> c_int;
     pub fn fc_event_record(ev: *mut c_void, stream: *mut c_void) -> c_int;
+    pub fn fc_stream_wait_event(stream: *mut c_void, ev: *mut c_void) -> c_int;
     pub fn fc_event_sync(ev: *mut c_void) -> c_int;
     pub fn fc_event_elapsed_ms(start: *mut c_void, end: *mut c_void) -> f32;
 
@@ -324,6 +331,23 @@ extern "C" {
         qx_out: *mut c_void, d_pos: *const i32, m: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int, stream: *mut c_void,
     ) -> c_int;
 
+    pub fn fc_rms_norm_q8_1_f32(x: *const f32, w: *const f32, y: *mut f32, qx: *mut c_void, m: c_int, d: c_int, eps: f32, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash2_dyn_conv_q8_1(x: *const f32, dyn_w: *const f32, base: *const f32, qx_out: *mut c_void, b: c_int, embd: c_int, kern: c_int, group_size: c_int, side: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash2_dyn_conv_add(x: *const f32, dyn_w: *const f32, base: *const f32, inout: *mut f32, b: c_int, embd: c_int, kern: c_int, group_size: c_int, side: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash_gqa_attn_q8_1(q: *const f32, kc: *const c_void, vc: *const c_void, kb: *const f32, vb: *const f32, qx_out: *mut c_void, b: c_int, ctx_len: c_int, max_ctx: c_int, swa: c_int, nh: c_int, nkv: c_int, causal: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_gemv_q8_1_dual(
+        w0: *const c_void, dt0: c_int, y0: *mut f32, n0: c_int,
+        w1: *const c_void, dt1: c_int, y1: *mut f32, n1: c_int,
+        qx: *const c_void, x_fb: *const f32, m: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_gemv_q8_1_triple(
+        w0: *const c_void, dt0: c_int, y0: *mut f32, n0: c_int,
+        w1: *const c_void, dt1: c_int, y1: *mut f32, n1: c_int,
+        w2: *const c_void, dt2: c_int, y2: *mut f32, n2: c_int,
+        qx: *const c_void, x_fb: *const f32, m: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_dflash_gqa_attn_dmeta_q8_1(q: *const f32, kc: *const c_void, vc: *const c_void, kb: *const f32, vb: *const f32, qx_out: *mut c_void, b: c_int, d_meta: *const i32, max_ctx: c_int, swa: c_int, nh: c_int, nkv: c_int, causal: c_int, stream: *mut c_void) -> c_int;
+
     pub fn fc_argmax_f32(
         logits: *const f32, out_idx: *mut i32, n_vocab: c_int,
         stream: *mut c_void,
@@ -403,4 +427,5 @@ impl Drop for PinnedHostBuf {
             unsafe { let _ = fc_free_host(self.ptr); }
         }
     }
+
 }

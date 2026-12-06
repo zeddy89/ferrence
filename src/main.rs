@@ -73,6 +73,12 @@ struct Args {
     /// Run N benchmark repetitions (resetting state each rep) and report median tok/s
     #[arg(long, default_value_t = 1)]
     reps: usize,
+    /// DFlash2 verify block size: 2..8, or auto (confidence-gated adaptive M in {2..8})
+    #[arg(long, default_value = "auto")]
+    verify_m: String,
+    /// Confidence calibration exponent for --verify-m auto
+    #[arg(long, default_value_t = 1.15)]
+    adapt_gamma: f32,
 }
 
 fn main() -> Result<()> {
@@ -132,9 +138,9 @@ fn main() -> Result<()> {
                 let (lm_ptr, lm_dt) = eng.lm_head_info();
                 df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
             }
-            return server::serve(addr, &mut eng, &tok, Some(&mut df));
+            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma);
         }
-        return server::serve(addr, &mut eng, &tok, None);
+        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma);
     }
     if args.bench_m8 {
         let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];
@@ -200,39 +206,44 @@ fn main() -> Result<()> {
             let mut rb_ms_sum = 0.0f64;
             let t_dec = Instant::now();
 
+            let mut m_hist = [0usize; 9];
             while generated.len() < args.max_tokens && next_tok != hp.eos_token_id && eng.pos + 8 <= eng.max_ctx {
                 let pos0 = eng.pos;
                 let td0 = Instant::now();
-                let drafts = df.draft_block(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                let (drafts, confs) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
                 draft_ms_sum += td0.elapsed().as_secs_f64() * 1000.0;
+
+                let rem = args.max_tokens - generated.len();
+                let m_use = dflash::choose_verify_m(&args.verify_m, args.adapt_gamma, &confs, rem);
+                m_hist[m_use] += 1;
 
                 let mut block = [0i32; 8];
                 block[0] = next_tok;
                 block[1..8].copy_from_slice(&drafts);
 
                 let tv0 = Instant::now();
-                let target_next = eng.forward_dflash_step(&block, true, true)?;
+                let target_next = eng.forward_dflash_step(&block[..m_use], true, true)?;
                 verify_ms_sum += tv0.elapsed().as_secs_f64() * 1000.0;
 
                 // Exact lossless greedy prefix acceptance!
                 let mut n_match = 0usize;
-                for i in 0..7 {
+                for i in 0..(m_use - 1) {
                     if target_next[i] == drafts[i] {
                         n_match += 1;
                     } else {
                         break;
                     }
                 }
-                let n_commit = n_match + 1; // 1..=8
+                let n_commit = n_match + 1;
                 let tr0 = Instant::now();
-                eng.rollback_verify(8, n_commit);
+                eng.rollback_verify(m_use, n_commit);
                 // Inject accepted n_commit features into DFlash2 KV cache
                 df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
                 rb_ms_sum += tr0.elapsed().as_secs_f64() * 1000.0;
 
                 rounds += 1;
                 total_accepted_drafts += n_match;
-                total_drafted += 7;
+                total_drafted += m_use - 1;
 
                 let mut hit_eos = false;
                 for i in 0..n_commit {
@@ -264,6 +275,9 @@ fn main() -> Result<()> {
                 rb_ms_sum / rounds.max(1) as f64,
             );
             if rep == 0 {
+                if args.verify_m == "auto" {
+                    println!("Adaptive M counts: M2={} M3={} M4={} M5={} M6={} M7={} M8={}", m_hist[2], m_hist[3], m_hist[4], m_hist[5], m_hist[6], m_hist[7], m_hist[8]);
+                }
                 println!("Generated IDs ({}): {:?}", generated.len().min(32), &generated[..generated.len().min(32)]);
             }
         }

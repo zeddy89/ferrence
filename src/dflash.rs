@@ -39,6 +39,7 @@ struct DfLayer {
     v_cache: DevBuf, // [max_ctx, 2, 128] f16
 }
 
+#[allow(dead_code)]
 pub struct DFlash2Drafter {
     pub dev: c_int,
     pub target_layers: Vec<usize>,
@@ -202,8 +203,8 @@ impl DFlash2Drafter {
             inj_v: f(max_batch * n_kv * head_dim),
             blk_toks: f(block_size),
             blk_toks_host: PinnedHostBuf::alloc(block_size * 4),
-            draft_out: f(n_draft),
-            draft_out_host: PinnedHostBuf::alloc(n_draft * 4),
+            draft_out: f(n_draft * 2),
+            draft_out_host: PinnedHostBuf::alloc(n_draft * 8),
             inp_l: f(block_size * embd),
             h_norm: f(block_size * embd),
             h_conv: f(block_size * embd),
@@ -246,8 +247,7 @@ impl DFlash2Drafter {
             // fc.weight [10240, 2048] @ features -> inp_g [m, 2048]
             cuda_check(fc_quantize_q8_1(features_dev, self.qx_tmp.ptr, m_i, feat_dim, stream), "df q_feat");
             cuda_check(fc_gemv_q8_1(self.fc_w.ptr(), self.fc_w.dt(), self.qx_tmp.ptr, features_dev, self.inp_g.as_f32_mut(), m_i, embd, feat_dim, stream), "df fc");
-            cuda_check(fc_rms_norm_f32(self.inp_g.as_f32(), self.enc_norm.f32_ptr(), self.inp_g_norm.as_f32_mut(), m_i, embd, self.rms_eps, stream), "df enc_norm");
-            cuda_check(fc_quantize_q8_1(self.inp_g_norm.as_f32(), self.qx_tmp.ptr, m_i, embd, stream), "df q_inpg");
+            cuda_check(fc_rms_norm_q8_1_f32(self.inp_g.as_f32(), self.enc_norm.f32_ptr(), self.inp_g_norm.as_f32_mut(), self.qx_tmp.ptr, m_i, embd, self.rms_eps, stream), "df enc_norm_q8");
 
             for lw in &self.layers {
                 cuda_check(fc_gemv_q8_1(lw.wk.ptr(), lw.wk.dt(), self.qx_tmp.ptr, self.inp_g_norm.as_f32(), self.inj_k.as_f32_mut(), m_i, kv_dim, embd, stream), "df inj_k");
@@ -293,14 +293,13 @@ impl DFlash2Drafter {
             ), "df cap embd");
 
             for lw in &self.layers {
-                cuda_check(fc_rms_norm_f32(self.inp_l.as_f32(), lw.attn_norm.f32_ptr(), self.h_norm.as_f32_mut(), b, embd, self.rms_eps, stream), "df cap anorm");
-                cuda_check(fc_gemv(lw.attn_conv_proj.ptr(), lw.attn_conv_proj.dt(), self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df cap aconv_p");
-                cuda_check(fc_dflash2_dyn_conv(
-                    self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                cuda_check(fc_rms_norm_q8_1_f32(self.inp_l.as_f32(), lw.attn_norm.f32_ptr(), self.h_norm.as_f32_mut(), self.qx_tmp.ptr, b, embd, self.rms_eps, stream), "df cap anorm_q8");
+                cuda_check(fc_gemv_q8_1(lw.attn_conv_proj.ptr(), lw.attn_conv_proj.dt(), self.qx_tmp.ptr, self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df cap aconv_p");
+                cuda_check(fc_dflash2_dyn_conv_q8_1(
+                    self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.qx_tmp.ptr,
                     b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
-                ), "df cap aconv0");
+                ), "df cap aconv0_q8");
 
-                cuda_check(fc_quantize_q8_1(self.h_conv.as_f32(), self.qx_tmp.ptr, b, embd, stream), "df cap q_hc");
                 cuda_check(fc_gemv_q8_1(lw.wq.ptr(), lw.wq.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.q_buf.as_f32_mut(), b, q_dim, embd, stream), "df cap wq");
                 cuda_check(fc_gemv_q8_1(lw.wk.ptr(), lw.wk.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.k_buf.as_f32_mut(), b, kv_dim, embd, stream), "df cap wk");
                 cuda_check(fc_gemv_q8_1(lw.wv.ptr(), lw.wv.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.v_buf.as_f32_mut(), b, kv_dim, embd, stream), "df cap wv");
@@ -310,35 +309,44 @@ impl DFlash2Drafter {
                     b, self.d_meta.as_i32(), self.n_head as c_int, self.n_kv as c_int, self.head_dim as c_int,
                     self.rope_base, self.rms_eps, stream,
                 ), "df cap qk_rope");
-                cuda_check(fc_dflash_gqa_attn_dmeta(
+                cuda_check(fc_dflash_gqa_attn_dmeta_q8_1(
                     self.q_buf.as_f32(), lw.k_cache.ptr, lw.v_cache.ptr,
-                    self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.as_f32_mut(),
+                    self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.ptr,
                     b, self.d_meta.as_i32(), self.max_ctx as c_int, self.swa_window as c_int,
                     self.n_head as c_int, self.n_kv as c_int, if self.causal { 1 } else { 0 }, stream,
-                ), "df cap attn");
-                cuda_check(fc_gemv(lw.wo.ptr(), lw.wo.dt(), self.attn_ctx.as_f32(), self.attn_out.as_f32_mut(), b, embd, q_dim, stream), "df cap wo");
-                cuda_check(fc_dflash2_dyn_conv(
-                    self.attn_out.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                ), "df cap attn_q8");
+                cuda_check(fc_gemv_q8_1(lw.wo.ptr(), lw.wo.dt(), self.attn_ctx.ptr, self.attn_ctx.as_f32(), self.attn_out.as_f32_mut(), b, embd, q_dim, stream), "df cap wo");
+                cuda_check(fc_dflash2_dyn_conv_add(
+                    self.attn_out.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.inp_l.as_f32_mut(),
                     b, embd, self.conv_kern as c_int, self.conv_group as c_int, 1, stream,
-                ), "df cap aconv1");
-                cuda_check(fc_add_inplace_f32(self.inp_l.as_f32_mut(), self.h_conv.as_f32(), b * embd, stream), "df cap add1");
+                ), "df cap aconv1_add");
 
-                cuda_check(fc_rms_norm_f32(self.inp_l.as_f32(), lw.ffn_norm.f32_ptr(), self.h_norm.as_f32_mut(), b, embd, self.rms_eps, stream), "df cap fnorm");
-                cuda_check(fc_gemv(lw.ffn_conv_proj.ptr(), lw.ffn_conv_proj.dt(), self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df cap fconv_p");
-                cuda_check(fc_dflash2_dyn_conv(
-                    self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
-                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
-                ), "df cap fconv0");
-                cuda_check(fc_dense_gate_up_swiglu(
-                    lw.ffn_gate.ptr(), lw.ffn_gate.dt(), lw.ffn_up.ptr(), lw.ffn_up.dt(),
-                    self.h_conv.as_f32(), self.ffn_h.as_f32_mut(), b, n_ff, embd, stream,
-                ), "df cap ffn_gu");
+                cuda_check(fc_rms_norm_q8_1_f32(self.inp_l.as_f32(), lw.ffn_norm.f32_ptr(), self.h_norm.as_f32_mut(), self.qx_tmp.ptr, b, embd, self.rms_eps, stream), "df cap fnorm_q8");
+                cuda_check(fc_gemv_q8_1(lw.ffn_conv_proj.ptr(), lw.ffn_conv_proj.dt(), self.qx_tmp.ptr, self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df cap fconv_p");
+                if lw.ffn_gate.dt() == 8 && lw.ffn_up.dt() == 8 {
+                    cuda_check(fc_dflash2_dyn_conv_q8_1(
+                        self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.qx_tmp.ptr,
+                        b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
+                    ), "df cap fconv0_q8");
+                    cuda_check(fc_dense_gate_up_swiglu_q8_1(
+                        lw.ffn_gate.ptr(), lw.ffn_gate.dt(), lw.ffn_up.ptr(), lw.ffn_up.dt(),
+                        self.qx_tmp.ptr, self.h_conv.as_f32(), self.ffn_h.as_f32_mut(), b, n_ff, embd, stream,
+                    ), "df cap ffn_gu_q8");
+                } else {
+                    cuda_check(fc_dflash2_dyn_conv(
+                        self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                        b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
+                    ), "df cap fconv0");
+                    cuda_check(fc_dense_gate_up_swiglu(
+                        lw.ffn_gate.ptr(), lw.ffn_gate.dt(), lw.ffn_up.ptr(), lw.ffn_up.dt(),
+                        self.h_conv.as_f32(), self.ffn_h.as_f32_mut(), b, n_ff, embd, stream,
+                    ), "df cap ffn_gu");
+                }
                 cuda_check(fc_gemv(lw.ffn_down.ptr(), lw.ffn_down.dt(), self.ffn_h.as_f32(), self.ffn_out.as_f32_mut(), b, embd, n_ff, stream), "df cap ffn_d");
-                cuda_check(fc_dflash2_dyn_conv(
-                    self.ffn_out.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                cuda_check(fc_dflash2_dyn_conv_add(
+                    self.ffn_out.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.inp_l.as_f32_mut(),
                     b, embd, self.conv_kern as c_int, self.conv_group as c_int, 1, stream,
-                ), "df cap fconv1");
-                cuda_check(fc_add_inplace_f32(self.inp_l.as_f32_mut(), self.h_conv.as_f32(), b * embd, stream), "df cap add2");
+                ), "df cap fconv1_add");
             }
 
             let inp_pos1 = self.inp_l.as_f32().add(self.embd);
@@ -354,7 +362,7 @@ impl DFlash2Drafter {
                 self.draft_out.as_i32_mut(),
                 n_draft, dv, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df cap select");
-            cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 4, stream), "df cap d2h");
+            cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 8, stream), "df cap d2h");
             cuda_check(fc_stream_end_capture(stream, &mut g), "df cap end");
         }
         self.graph_draft = g;
@@ -362,6 +370,7 @@ impl DFlash2Drafter {
     }
 
     /// Run 5-layer DFlash2 denoising on `[anchor, MASK x 7]` + shared `output.weight` + GPU selector walk -> returns 7 draft tokens!
+    #[allow(dead_code)]
     pub fn draft_block(
         &mut self,
         anchor_tok: i32,
@@ -370,6 +379,17 @@ impl DFlash2Drafter {
         target_lm_head_dt: c_int,
         stream: *mut c_void,
     ) -> [i32; 7] {
+        self.draft_block_with_conf(anchor_tok, pos_start, target_lm_head_ptr, target_lm_head_dt, stream).0
+    }
+
+    pub fn draft_block_with_conf(
+        &mut self,
+        anchor_tok: i32,
+        pos_start: usize,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) -> ([i32; 7], [f32; 7]) {
         if !self.graph_draft.is_null() {
             unsafe {
                 let hp = self.blk_toks_host.ptr as *mut i32;
@@ -383,8 +403,10 @@ impl DFlash2Drafter {
                 cuda_check(fc_graph_launch(self.graph_draft, stream), "df gl launch");
                 cuda_check(fc_stream_sync(stream), "df gl sync");
                 let mut res = [0i32; 7];
+                let mut conf = [0.0f32; 7];
                 std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
-                return res;
+                std::ptr::copy_nonoverlapping((self.draft_out_host.ptr as *const f32).add(7), conf.as_mut_ptr(), 7);
+                return (res, conf);
             }
         }
         let b = self.block_size as c_int; // 8
@@ -478,11 +500,13 @@ impl DFlash2Drafter {
                 n_draft, self.draft_vocab as c_int, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df select");
 
-            cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 4, stream), "df d2h draft");
+            cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 8, stream), "df d2h draft");
             cuda_check(fc_stream_sync(stream), "df sync");
             let mut res = [0i32; 7];
+            let mut conf = [0.0f32; 7];
             std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
-            res
+            std::ptr::copy_nonoverlapping((self.draft_out_host.ptr as *const f32).add(7), conf.as_mut_ptr(), 7);
+            (res, conf)
         }
     }
 }
@@ -496,4 +520,46 @@ impl Drop for DFlash2Drafter {
             }
         }
     }
+}
+
+/// Confidence-gated adaptive verify block size M in {2..=8} maximizing E[accepted_tokens(M)] / T(M).
+/// T(M) = measured Strix Halo (gfx1151) draft + verify_M round latency (ms) at draft_vocab=65536.
+pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> usize {
+    if mode != "auto" {
+        return mode.parse::<usize>().unwrap_or(8).clamp(2, 8);
+    }
+    let mut surv = [0.0f64; 8];
+    surv[0] = 1.0;
+    let g = gamma as f64;
+    for k in 1..8 {
+        let pk = (confs[k - 1].clamp(0.0, 1.0) as f64).powf(g);
+        surv[k] = surv[k - 1] * pk;
+    }
+    // Measured per-round (draft + verify) latency in ms for M=2..8 on gfx1151
+    const T_MS: [(usize, f64); 7] = [
+        (2, 24.1),
+        (3, 26.1),
+        (4, 28.1),
+        (5, 29.7),
+        (6, 31.4),
+        (7, 33.1),
+        (8, 34.7),
+    ];
+    let mut best_m = 2usize;
+    let mut best_rate = -1.0f64;
+    let mut e_acc = surv[0];
+    let mut prev_k = 1usize;
+    for &(mc, t_ms) in &T_MS {
+        let cap = mc.min(rem.max(1));
+        while prev_k < cap {
+            e_acc += surv[prev_k];
+            prev_k += 1;
+        }
+        let rate = e_acc / t_ms;
+        if rate > best_rate {
+            best_rate = rate;
+            best_m = mc;
+        }
+    }
+    best_m
 }

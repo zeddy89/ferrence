@@ -180,6 +180,7 @@ __global__ void k_ple_gate_norm(
     const float* wc = w_norm_conv + (size_t)c * embd;
 
     __shared__ float s1[8], s2[8];
+    __shared__ float s_inv_k, s_inv_q, s_gate, s_inv_g;
     float ss_k = 0.0f, ss_q = 0.0f;
     for (int d = tid; d < embd; d += blockDim.x) {
         float kv = k_ptr[d];
@@ -197,12 +198,12 @@ __global__ void k_ple_gate_norm(
     if (tid == 0) {
         float tk = 0.0f, tq = 0.0f;
         for (int i = 0; i < (blockDim.x >> 5); ++i) { tk += s1[i]; tq += s2[i]; }
-        s1[0] = rsqrtf(tk / (float)embd + eps);
-        s2[0] = rsqrtf(tq / (float)embd + eps);
+        s_inv_k = rsqrtf(tk / (float)embd + eps);
+        s_inv_q = rsqrtf(tq / (float)embd + eps);
     }
     __syncthreads();
-    const float inv_k = s1[0];
-    const float inv_q = s2[0];
+    const float inv_k = s_inv_k;
+    const float inv_q = s_inv_q;
 
     // Dot product of normed key and normed query
     float dot = 0.0f;
@@ -220,10 +221,10 @@ __global__ void k_ple_gate_norm(
         float s = td / sqrtf((float)embd);
         float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
         float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
-        s1[0] = fc_sigmoid(sgn * mag);
+        s_gate = fc_sigmoid(sgn * mag);
     }
     __syncthreads();
-    const float gate = s1[0];
+    const float gate = s_gate;
 
     // gated = v * gate, and simultaneously accumulate RMS for ple_norm_conv
     float* g_dst = gated_out  + ((size_t)tok * hc + c) * embd;
@@ -240,10 +241,10 @@ __global__ void k_ple_gate_norm(
     if (tid == 0) {
         float tg = 0.0f;
         for (int i = 0; i < (blockDim.x >> 5); ++i) tg += s2[i];
-        s2[0] = rsqrtf(tg / (float)embd + eps);
+        s_inv_g = rsqrtf(tg / (float)embd + eps);
     }
     __syncthreads();
-    const float inv_g = s2[0];
+    const float inv_g = s_inv_g;
     for (int d = tid; d < embd; d += blockDim.x) {
         n_dst[d] = g_dst[d] * inv_g * wc[d];
     }
@@ -292,10 +293,11 @@ __global__ void k_ple_dilated_conv_add(
 // ======================== GDN LINEAR ATTENTION ========================
 // Step 1: Causal conv1d (k=4) + SiLU
 // Grid: (ceil(qkv_dim/256)), Block: (256)
-__global__ void k_gdn_conv_silu(
+__global__ void k_gdn_conv_silu_io(
     const float* __restrict__ qkv_z,
     const float* __restrict__ conv_w, // [qkv_dim, 4]
-    float* __restrict__ conv_state,   // [qkv_dim, 3]
+    const float* __restrict__ conv_state_in,  // [qkv_dim, 3]
+    float* __restrict__ conv_state_out,       // [qkv_dim, 3] (may alias conv_state_in)
     float* __restrict__ qkv_out,      // [M, qkv_dim]
     int M, int qkv_dim, int total_qkvz_dim
 ) {
@@ -307,8 +309,8 @@ __global__ void k_gdn_conv_silu(
     float w2 = conv_w[ch * 4 + 2];
     float w3 = conv_w[ch * 4 + 3];
 
-    float* st = conv_state + (size_t)ch * 3;
-    float s0 = st[0], s1 = st[1], s2 = st[2];
+    const float* st_in = conv_state_in + (size_t)ch * 3;
+    float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2];
 
     for (int t = 0; t < M; ++t) {
         float x = qkv_z[(size_t)t * total_qkvz_dim + ch];
@@ -316,7 +318,8 @@ __global__ void k_gdn_conv_silu(
         qkv_out[(size_t)t * qkv_dim + ch] = fc_silu(y);
         s0 = s1; s1 = s2; s2 = x;
     }
-    st[0] = s0; st[1] = s1; st[2] = s2;
+    float* st_out = conv_state_out + (size_t)ch * 3;
+    st_out[0] = s0; st_out[1] = s1; st_out[2] = s2;
 }
 
 // Step 1b: L2-norm Q (16 heads x 128) and K (16 heads x 128) in-place inside qkv_out
@@ -690,6 +693,7 @@ __global__ void k_moe_router_topk(
     const int tid = threadIdx.x;
     __shared__ float s_probs[256];
     __shared__ float s_red[8];
+    __shared__ float s_max_v, s_inv_tot;
 
     float v = (tid < n_expert) ? logits[(size_t)tok * n_expert + tid] : -FLT_MAX;
 
@@ -704,10 +708,10 @@ __global__ void k_moe_router_topk(
     if (tid == 0) {
         float m = -FLT_MAX;
         for (int i = 0; i < (blockDim.x >> 5); ++i) m = fmaxf(m, s_red[i]);
-        s_red[0] = m;
+        s_max_v = m;
     }
     __syncthreads();
-    const float max_v = s_red[0];
+    const float max_v = s_max_v;
 
     float ex = (tid < n_expert) ? expf(v - max_v) : 0.0f;
     float wsum = fc_warp_sum(ex);
@@ -716,11 +720,11 @@ __global__ void k_moe_router_topk(
     if (tid == 0) {
         float tot = 0.0f;
         for (int i = 0; i < (blockDim.x >> 5); ++i) tot += s_red[i];
-        s_red[0] = 1.0f / tot;
+        s_inv_tot = 1.0f / tot;
     }
     __syncthreads();
     if (tid < n_expert) {
-        s_probs[tid] = ex * s_red[0];
+        s_probs[tid] = ex * s_inv_tot;
     }
     __syncthreads();
 
@@ -1390,8 +1394,20 @@ int fc_gdn_conv_silu_l2(
     const float* qkv_z, const float* conv_w, float* conv_state, float* qkv_out,
     int M, int qkv_dim, int total_qkvz_dim, int n_k_heads, int head_dim, float eps, void* stream
 ) {
-    k_gdn_conv_silu<<<(qkv_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        qkv_z, conv_w, conv_state, qkv_out, M, qkv_dim, total_qkvz_dim
+    k_gdn_conv_silu_io<<<(qkv_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        qkv_z, conv_w, conv_state, conv_state, qkv_out, M, qkv_dim, total_qkvz_dim
+    );
+    dim3 g2(2 * n_k_heads, M);
+    k_gdn_l2_norm_qk<<<g2, 32, 0, (cudaStream_t)stream>>>(qkv_out, qkv_dim, n_k_heads, head_dim, eps);
+    return (int)cudaGetLastError();
+}
+
+int fc_gdn_conv_silu_l2_split(
+    const float* qkv_z, const float* conv_w, const float* conv_state_in, float* conv_state_out, float* qkv_out,
+    int M, int qkv_dim, int total_qkvz_dim, int n_k_heads, int head_dim, float eps, void* stream
+) {
+    k_gdn_conv_silu_io<<<(qkv_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        qkv_z, conv_w, conv_state_in, conv_state_out, qkv_out, M, qkv_dim, total_qkvz_dim
     );
     dim3 g2(2 * n_k_heads, M);
     k_gdn_l2_norm_qk<<<g2, 32, 0, (cudaStream_t)stream>>>(qkv_out, qkv_dim, n_k_heads, head_dim, eps);
