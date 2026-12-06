@@ -53,6 +53,9 @@ struct Args {
     /// Disable hardware L2 persistence (for A/B ablation)
     #[arg(long)]
     no_l2_persist: bool,
+    /// Put Stage 0 on RTX 4080 and Stage 1 (+ LM head) on RTX 5080
+    #[arg(long)]
+    reverse_stages: bool,
     /// Run N benchmark repetitions (resetting state each rep) and report median tok/s
     #[arg(long, default_value_t = 1)]
     reps: usize,
@@ -101,7 +104,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), args.split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist)?;
+    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), args.split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, args.reverse_stages)?;
 
     let mut tps_samples = Vec::new();
     for rep in 0..args.reps {

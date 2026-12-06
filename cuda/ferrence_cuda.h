@@ -306,6 +306,58 @@ int fc_moe_down_combine_scratch(
     void* stream
 );
 
+
+// V4B: Pre-quantized & fused Q8_1 pipelines (eliminates ~360 redundant quantize launches/tok!)
+int fc_quantize_q8_1(const float* x, void* qx_out, int M, int K, void* stream);
+
+int fc_gemv_q8_1(
+    const void* W, int ggml_type,
+    const void* qx, const float* x_fb, float* y,
+    int M, int N, int K,
+    void* stream
+);
+
+int fc_moe_gate_up_swiglu_q8_1(
+    const void* W_gate, int gate_type,
+    const void* W_up, int up_type,
+    const void* qx, const float* x_fb,
+    const int32_t* expert_ids,
+    float* h_out,
+    void* qh_out,
+    int M, int top_k, int inter, int K,
+    void* stream
+);
+
+int fc_moe_down_combine_q8_1(
+    const void* W_down, int down_type,
+    const void* qh_in, const float* h_fb,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const float* shexp_out,
+    const float* shexp_gate_w,
+    const float* cur_x,
+    float* shexp_scalar_scratch,
+    float* y_out,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+);
+
+int fc_dense_gate_up_swiglu_q8_1(
+    const void* W_gate, int gate_type,
+    const void* W_up, int up_type,
+    const void* qx, const float* x_fb,
+    float* h_out,
+    int M, int inter, int K,
+    void* stream
+);
+
+int fc_hc_norm_q8_1(
+    const float* res_hc, const float* w_norm,
+    float* xn_out, void* qx_xn_out,
+    int M, int embd, int hc, float eps,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

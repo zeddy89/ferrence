@@ -244,6 +244,66 @@ static __device__ __forceinline__ float fc_dp4a_q5_k_range(
     return fc_warp_sum(acc);
 }
 
+
+// Q6_K x Q8_1 with hardware __dp4a!
+// block_q6_K = 210 bytes: [128B ql][64B qh][16B int8 scales][2B f16 d]
+// 16 lanes per super-block -> 2 super-blocks in parallel per warp (ZERO idle lanes for K=512 moe_down!)
+// Each sub (0..15) owns one 16-element half-Q8_1-block:
+//   half_idx = sub >> 3 (0 or 1 -> elements 0..127 vs 128..255)
+//   q_grp    = (sub >> 1) & 3 (0..3 -> offsets +0, +32, +64, +96 inside the 128-elem half)
+//   is       = sub & 1 (0 -> l=0..15, 1 -> l=16..31)
+//   4 x uint32 (16 elements!) -> 4 __dp4a calls per lane!
+static __device__ __forceinline__ float fc_dp4a_q6_k_range(
+    const uint8_t* __restrict__ row,
+    const FcBlockQ8_1* __restrict__ qx,
+    int K, int lane, int warp_id, int n_warps
+) {
+    const int nb = K >> 8;
+    const int sub = lane & 15;
+    const int b_in_w = lane >> 4; // 0..1 -> 2 super-blocks per warp
+    const int b_stride = n_warps * 2;
+
+    const int half_idx = sub >> 3;       // 0 or 1
+    const int q_grp    = (sub >> 1) & 3; // 0, 1, 2, 3
+    const int is       = sub & 1;        // 0 or 1 (l=0..15 vs l=16..31)
+    const int ql_off   = half_idx * 64 + ((q_grp & 1) ? 32 : 0) + is * 16;
+    const int qh_off   = 128 + half_idx * 32 + is * 16;
+    const int ql_shift = (q_grp >= 2) ? 4 : 0;
+    const int qh_shift = 2 * q_grp;
+    const int sc_idx   = half_idx * 8 + is + 2 * q_grp;
+    const int qx_off   = half_idx * 4 + q_grp; // which 32-elem Q8_1 block inside the 8 blocks of this super-block
+
+    float acc = 0.0f;
+    for (int b = warp_id * 2 + b_in_w; b < nb; b += b_stride) {
+        const uint8_t* blk = row + b * 210;
+        const float d = fc_load_f16_unaligned(blk + 208);
+        const int8_t sc = ((const int8_t*)(blk + 192))[sc_idx];
+        const FcBlockQ8_1* xblk = qx + b * 8 + qx_off;
+        const float d_x = __low2float(xblk->ds);
+        const int* xp = ((const int*)xblk->qs) + is * 4;
+
+        // 2-byte aligned u16 loads (since 210 % 2 == 0, 210 % 4 != 0)
+        int sumi = 0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t vl = (uint32_t)fc_load_i32_from_u16(blk + ql_off + u * 4);
+            const uint32_t vh = (uint32_t)fc_load_i32_from_u16(blk + qh_off + u * 4);
+            const uint32_t lo = (vl >> ql_shift) & 0x0F0F0F0Fu;
+            const uint32_t hi = ((vh >> qh_shift) & 0x03030303u) << 4;
+            const uint32_t q_u8 = lo | hi; // each byte in [0..63]
+            // Subtract 32 from each byte: (q_u8 - 32) using signed byte subtraction via __vsub4 or 0x20202020 trick:
+            // Since each byte of q_u8 is 0..63, q_u8 ^ 0x20? No: (int8)(b - 32):
+            // Clean branchless: q_s8 = (q_u8 - 0x20202020) works ONLY without borrow!
+            // Instead: sum((q - 32) * x) = dp4a(q_u8, x) - 32 * dp4a(0x01010101, x)!
+            // WAIT: q_u8 is in 0..63 (<=127 so valid positive int8!) -> dp4a(q_u8, x) - 32 * dp4a(0x01010101, x) is 100% EXACT!
+            sumi = __dp4a((int)q_u8, xp[u], sumi);
+            sumi -= 32 * __dp4a(0x01010101, xp[u], 0);
+        }
+        acc += (d * d_x * (float)sc) * (float)sumi;
+    }
+    return fc_warp_sum(acc);
+}
+
 // ======================== FP32 FALLBACK DOT (Q6_K, IQ4_NL, BF16, F16, F32, and M>1 prefill) ========================
 static __device__ __forceinline__ float fc_warp_dot_row(
     const uint8_t* __restrict__ row,

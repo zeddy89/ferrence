@@ -110,9 +110,10 @@ pub fn pick_devices() -> (c_int, c_int) {
 }
 
 impl ModelWeights {
-    pub fn load(gguf: &GgufModel, hp: &Qwen4HParams, split_layer: usize) -> Result<Self> {
+    pub fn load(gguf: &GgufModel, hp: &Qwen4HParams, split_layer: usize, reverse_stages: bool) -> Result<Self> {
         let t0 = Instant::now();
-        let (stage0_dev, stage1_dev) = pick_devices();
+        let (fast_dev, slow_dev) = pick_devices();
+        let (stage0_dev, stage1_dev) = if reverse_stages { (slow_dev, fast_dev) } else { (fast_dev, slow_dev) };
         let mut bytes_s0: usize = 0;
         let mut bytes_s1: usize = 0;
 

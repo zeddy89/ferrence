@@ -45,6 +45,9 @@ struct StageScratch {
     shexp_h: DevBuf,
     shexp_out: DevBuf,
     shexp_scalar: DevBuf,
+    qx_xn: DevBuf,
+    qx_cur: DevBuf,
+    qh_moe: DevBuf,
     // Input / Output
     tok_ids: DevBuf,
     d_pos: DevBuf,
@@ -96,6 +99,9 @@ impl StageScratch {
             shexp_h: f(m * hp.n_ff_shexp),
             shexp_out: f(m * hp.n_embd),
             shexp_scalar: f(m),
+            qx_xn: DevBuf::alloc(dev, m * (hc_dim / 32) * 36),
+            qx_cur: DevBuf::alloc(dev, m * (hp.n_embd / 32) * 36),
+            qh_moe: DevBuf::alloc(dev, m * hp.n_expert_used * (hp.n_ff_exp / 32) * 36),
             tok_ids: f(m),
             d_pos: f(1),
             logits: if is_stage1 { Some(f(hp.n_vocab)) } else { None },
@@ -156,8 +162,9 @@ impl<'a> Qwen4Engine<'a> {
         max_batch: usize,
         use_graphs: bool,
         use_l2_persist: bool,
+        reverse_stages: bool,
     ) -> Result<Self> {
-        let weights = ModelWeights::load(gguf, &hp, split_layer)?;
+        let weights = ModelWeights::load(gguf, &hp, split_layer, reverse_stages)?;
         cuda_check(unsafe { fc_init_scratch(weights.stage0_dev) }, "init_scratch s0");
         cuda_check(unsafe { fc_init_scratch(weights.stage1_dev) }, "init_scratch s1");
         let s0 = StageScratch::new(weights.stage0_dev, &hp, max_batch, false);
@@ -362,8 +369,8 @@ impl<'a> Qwen4Engine<'a> {
         let down_n = if has_inject { lr + hc } else { lr };
 
         unsafe {
-            cuda_check(fc_hc_norm(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), m, embd, hc, hp.rms_eps, s.stream), "hc_norm");
-            cuda_check(fc_gemv(w_down_inject.ptr(), w_down_inject.dt(), s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "hc_down");
+            cuda_check(fc_hc_norm_q8_1(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), s.qx_xn.ptr, m, embd, hc, hp.rms_eps, s.stream), "hc_norm_q8_1");
+            cuda_check(fc_gemv_q8_1(w_down_inject.ptr(), w_down_inject.dt(), s.qx_xn.ptr, s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "hc_down");
             cuda_check(fc_hc_scale_silu_split(
                 s.lo_inject.as_f32(),
                 s.lo.as_f32_mut(),
@@ -418,8 +425,9 @@ impl<'a> Qwen4Engine<'a> {
                 let n_v = hp.ssm_dt_rank as c_int;
                 let hd = hp.ssm_d_state as c_int;
                 unsafe {
-                    cuda_check(fc_gemv(gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), s.cur.as_f32(), s.qkv_z.as_f32_mut(), m, total_qkvz, embd, s.stream), "gdn_qkvz");
-                    cuda_check(fc_gemv(gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.cur.as_f32(), s.ba.as_f32_mut(), m, 2 * n_v, embd, s.stream), "gdn_ba");
+                    cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_gdn");
+                    cuda_check(fc_gemv_q8_1(gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), s.qx_cur.ptr, s.cur.as_f32(), s.qkv_z.as_f32_mut(), m, total_qkvz, embd, s.stream), "gdn_qkvz");
+                    cuda_check(fc_gemv_q8_1(gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.qx_cur.ptr, s.cur.as_f32(), s.ba.as_f32_mut(), m, 2 * n_v, embd, s.stream), "gdn_ba");
                     cuda_check(fc_gdn_conv_silu_l2(s.qkv_z.as_f32(), gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), s.qkv_conv.as_f32_mut(), m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv");
                     cuda_check(fc_gdn_beta_alpha(s.ba.as_f32(), gw.ssm_dt.f32_ptr(), gw.ssm_a.f32_ptr(), s.beta.as_f32_mut(), s.gdn_gate.as_f32_mut(), m, n_v, s.stream), "gdn_beta_alpha");
                     cuda_check(fc_gdn_recurrence(s.qkv_conv.as_f32(), s.gdn_gate.as_f32(), s.beta.as_f32(), *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
@@ -432,9 +440,10 @@ impl<'a> Qwen4Engine<'a> {
                 let nkv = hp.n_head_kv as c_int;
                 let hd = hp.head_dim as c_int;
                 unsafe {
-                    cuda_check(fc_gemv(aw.attn_q.ptr(), aw.attn_q.dt(), s.cur.as_f32(), s.q_full.as_f32_mut(), m, nh * 2 * hd, embd, s.stream), "attn_q");
-                    cuda_check(fc_gemv(aw.attn_k.ptr(), aw.attn_k.dt(), s.cur.as_f32(), s.k_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "attn_k");
-                    cuda_check(fc_gemv(aw.attn_v.ptr(), aw.attn_v.dt(), s.cur.as_f32(), s.v_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "attn_v");
+                    cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_attn");
+                    cuda_check(fc_gemv_q8_1(aw.attn_q.ptr(), aw.attn_q.dt(), s.qx_cur.ptr, s.cur.as_f32(), s.q_full.as_f32_mut(), m, nh * 2 * hd, embd, s.stream), "attn_q");
+                    cuda_check(fc_gemv_q8_1(aw.attn_k.ptr(), aw.attn_k.dt(), s.qx_cur.ptr, s.cur.as_f32(), s.k_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "attn_k");
+                    cuda_check(fc_gemv_q8_1(aw.attn_v.ptr(), aw.attn_v.dt(), s.qx_cur.ptr, s.cur.as_f32(), s.v_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "attn_v");
                     if use_dpos {
                         cuda_check(fc_attn_prep_qk_store_kv_dpos(
                             s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
@@ -482,23 +491,24 @@ impl<'a> Qwen4Engine<'a> {
         let shexp_inter = hp.n_ff_shexp as c_int;
         unsafe {
             cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "moe_router_mm");
+            cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_moe");
             cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "moe_router_topk");
-            cuda_check(fc_moe_gate_up_swiglu(
+            cuda_check(fc_moe_gate_up_swiglu_q8_1(
                 lw.ffn_gate_exps.ptr(), lw.ffn_gate_exps.dt(),
                 lw.ffn_up_exps.ptr(), lw.ffn_up_exps.dt(),
-                s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(),
+                s.qx_cur.ptr, s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(), s.qh_moe.ptr,
                 m, top_k, inter, embd, s.stream,
             ), "moe_gate_up");
-            cuda_check(fc_dense_gate_up_swiglu(
+            cuda_check(fc_dense_gate_up_swiglu_q8_1(
                 lw.ffn_gate_shexp.ptr(), lw.ffn_gate_shexp.dt(),
                 lw.ffn_up_shexp.ptr(), lw.ffn_up_shexp.dt(),
-                s.cur.as_f32(), s.shexp_h.as_f32_mut(),
+                s.qx_cur.ptr, s.cur.as_f32(), s.shexp_h.as_f32_mut(),
                 m, shexp_inter, embd, s.stream,
             ), "shexp_gate_up");
             cuda_check(fc_gemv(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "shexp_down");
-            cuda_check(fc_moe_down_combine_scratch(
+            cuda_check(fc_moe_down_combine_q8_1(
                 lw.ffn_down_exps.ptr(), lw.ffn_down_exps.dt(),
-                s.moe_h.as_f32(), s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                s.qh_moe.ptr, s.moe_h.as_f32(), s.expert_ids.as_i32(), s.expert_wts.as_f32(),
                 s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
                 s.shexp_scalar.as_f32_mut(), s.block_out.as_f32_mut(),
                 m, top_k, embd, inter, embd, s.stream,

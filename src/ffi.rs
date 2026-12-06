@@ -215,6 +215,38 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+        pub fn fc_quantize_q8_1(x: *const f32, qx_out: *mut c_void, m: c_int, k: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_gemv_q8_1(
+        w: *const c_void, ggml_type: c_int,
+        qx: *const c_void, x_fb: *const f32, y: *mut f32,
+        m: c_int, n: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_moe_gate_up_swiglu_q8_1(
+        w_gate: *const c_void, gate_type: c_int,
+        w_up: *const c_void, up_type: c_int,
+        qx: *const c_void, x_fb: *const f32, expert_ids: *const i32,
+        h_out: *mut f32, qh_out: *mut c_void,
+        m: c_int, top_k: c_int, inter: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_moe_down_combine_q8_1(
+        w_down: *const c_void, down_type: c_int,
+        qh_in: *const c_void, h_fb: *const f32, expert_ids: *const i32, expert_weights: *const f32,
+        shexp_out: *const f32, shexp_gate_w: *const f32, cur_x: *const f32,
+        shexp_scalar_scratch: *mut f32, y_out: *mut f32,
+        m: c_int, top_k: c_int, n: c_int, inter: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_dense_gate_up_swiglu_q8_1(
+        w_gate: *const c_void, gate_type: c_int,
+        w_up: *const c_void, up_type: c_int,
+        qx: *const c_void, x_fb: *const f32, h_out: *mut f32,
+        m: c_int, inter: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_hc_norm_q8_1(
+        res_hc: *const f32, w_norm: *const f32,
+        xn_out: *mut f32, qx_xn_out: *mut c_void,
+        m: c_int, embd: c_int, hc: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+
     pub fn fc_argmax_f32(
         logits: *const f32, out_idx: *mut i32, n_vocab: c_int,
         stream: *mut c_void,
