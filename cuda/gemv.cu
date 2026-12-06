@@ -1592,6 +1592,78 @@ __global__ void k_moe_down_reduce_combine(
     y_out[(size_t)tok * N + j] = sum + shexp_out[(size_t)tok * N + j] * shexp_gate_scalar[tok];
 }
 
+__global__ void k_hc_scale_silu_split_q8_1(
+    const float* __restrict__ lo_inject,
+    FcBlockQ8_1* __restrict__ qlo_out,
+    float* __restrict__ inject_out,
+    int lr, int hc, int has_inject
+) {
+    const int tok = blockIdx.x;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int stride = has_inject ? (lr + hc) : lr;
+    const float inv_hc = 1.0f / (float)hc;
+    const float* src = lo_inject + (size_t)tok * stride;
+
+    const int d = (wid << 5) + lane;
+    const float val = fc_silu(src[d] * inv_hc);
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+    const float sc = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q = __float2int_rn(val * id);
+    const float sum_f = fc_warp_sum((float)q);
+    FcBlockQ8_1* dst = qlo_out + (size_t)tok * (lr >> 5) + wid;
+    dst->qs[lane] = (int8_t)q;
+    if (lane == 0) dst->ds = __halves2half2(__float2half(sc), __float2half(sc * sum_f));
+
+    if (has_inject && inject_out != nullptr && wid == 0 && lane < hc) {
+        inject_out[(size_t)tok * hc + lane] = src[lr + lane] * inv_hc;
+    }
+}
+
+// HIP_V5A: Branch-free pre-quantized hc_up_pre_mix for FIXED_M in {1,4,5,6,7,8}!
+
+__global__ void k_hc_up_pre_mix_qlo_gen(
+    const uint8_t* __restrict__ W_up, size_t row_stride,
+    const FcBlockQ8_1* __restrict__ qlo,
+    const float* __restrict__ xn,
+    float* __restrict__ mixed,
+    int M, int embd, int hc
+) {
+    const int d_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    const int m0 = blockIdx.y * 8;
+    if (d_idx >= embd || m0 >= M) return;
+    const int m_cnt = min(8, M - m0);
+    const int lane = threadIdx.x;
+    const int sub = lane & 3, b_in_w = lane >> 2;
+    float my_sum = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t row_idx = (size_t)c * embd + d_idx;
+        const uint8_t* blk = W_up + row_idx * row_stride + b_in_w * 34;
+        const float d_w = __half2float(*(const __half*)blk);
+        const int qw0 = fc_load_i32_from_u16(blk + 2 + sub * 8);
+        const int qw1 = fc_load_i32_from_u16(blk + 2 + sub * 8 + 4);
+        float my_gate = 0.0f;
+        for (int t = 0; t < m_cnt; ++t) {
+            const FcBlockQ8_1* xb = qlo + (m0 + t) * 8 + b_in_w;
+            const int* xp = (const int*)xb->qs;
+            int sumi = __dp4a(qw0, xp[sub * 2 + 0], 0);
+            sumi     = __dp4a(qw1, xp[sub * 2 + 1], sumi);
+            const float g = fc_warp_sum((d_w * __low2float(xb->ds)) * (float)sumi);
+            if (lane == t) my_gate = g;
+        }
+        if (lane < m_cnt) {
+            my_sum += xn[(size_t)(m0 + lane) * hc * embd + row_idx] * fc_sigmoid(my_gate);
+        }
+    }
+    if (lane < m_cnt) {
+        mixed[(size_t)(m0 + lane) * embd + d_idx] = my_sum * (1.0f / (float)hc);
+    }
+}
+
+
 extern "C" {
 
 extern void fc_init_argmax_scratch_dev(int dev);
@@ -2072,4 +2144,90 @@ int fc_hc_norm_q8_1(
     return (int)cudaGetLastError();
 }
 
-} // extern "C"
+
+extern int fc_hc_combine(float*, const float*, const float*, int, int, int, void*);
+
+int fc_hc_combine_norm_q8_1(
+    float* res_hc, const float* block_out, const float* inject,
+    const float* w_norm, float* xn_out, void* qx_out,
+    int M, int embd, int hc, float eps, void* stream
+) {
+    int rc = fc_hc_combine(res_hc, block_out, inject, M, embd, hc, stream);
+    if (rc != 0) return rc;
+    return fc_hc_norm_q8_1(res_hc, w_norm, xn_out, qx_out, M, embd, hc, eps, stream);
+}
+
+int fc_hc_scale_silu_split_q8_1(
+    const float* lo_inject, void* qlo_out, float* inject_out,
+    int M, int lr, int hc, int has_inject, void* stream
+) {
+    k_hc_scale_silu_split_q8_1<<<M, 256, 0, (cudaStream_t)stream>>>(
+        lo_inject, (FcBlockQ8_1*)qlo_out, inject_out, lr, hc, has_inject
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_hc_up_pre_mix_qlo(
+    const void* W_up, int up_type,
+    const void* qlo_ptr, const float* xn, float* mixed,
+    int M, int embd, int hc, int lr, void* stream
+) {
+    if (up_type != FC_TYPE_Q8_0 || lr != 256) return -2;
+    size_t rb = host_row_bytes(up_type, lr);
+    dim3 block(32, 4);
+    dim3 g_gen((embd + 3) / 4, (M + 7) / 8);
+    k_hc_up_pre_mix_qlo_gen<<<g_gen, block, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)W_up, rb, (const FcBlockQ8_1*)qlo_ptr, xn, mixed, M, embd, hc
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_moe_down_combine_hc_norm_q8_1(
+    const void* W_down, int down_type,
+    const void* qh_in, const float* h_fb,
+    const int32_t* expert_ids, const float* expert_weights,
+    const float* shexp_out, const float* shexp_gate_w, const float* cur_x,
+    float* shexp_scalar_scratch, float* block_out_fb,
+    float* res_hc, const float* inject,
+    const float* next_w_norm, float* next_xn, void* next_qx,
+    int M, int top_k, int N, int inter, int K, int hc, float eps,
+    void* stream
+) {
+    int rc = fc_moe_down_combine_q8_1(
+        W_down, down_type, qh_in, h_fb, expert_ids, expert_weights,
+        shexp_out, shexp_gate_w, cur_x, shexp_scalar_scratch, block_out_fb,
+        M, top_k, N, inter, K, stream
+    );
+    if (rc != 0) return rc;
+    if (next_w_norm != nullptr) {
+        return fc_hc_combine_norm_q8_1(res_hc, block_out_fb, inject, next_w_norm, next_xn, next_qx, M, N, hc, eps, stream);
+    }
+    return fc_hc_combine(res_hc, block_out_fb, inject, M, N, hc, stream);
+}
+
+int fc_gemv_q8_1_dual(
+    const void* W0, int dt0, float* y0, int N0,
+    const void* W1, int dt1, float* y1, int N1,
+    const void* qx_ptr, const float* x_fb,
+    int M, int K, void* stream
+) {
+    int rc = fc_gemv_q8_1(W0, dt0, qx_ptr, x_fb, y0, M, N0, K, stream);
+    if (rc != 0) return rc;
+    return fc_gemv_q8_1(W1, dt1, qx_ptr, x_fb, y1, M, N1, K, stream);
+}
+
+int fc_gemv_q8_1_triple(
+    const void* W0, int dt0, float* y0, int N0,
+    const void* W1, int dt1, float* y1, int N1,
+    const void* W2, int dt2, float* y2, int N2,
+    const void* qx_ptr, const float* x_fb,
+    int M, int K, void* stream
+) {
+    int rc = fc_gemv_q8_1(W0, dt0, qx_ptr, x_fb, y0, M, N0, K, stream);
+    if (rc != 0) return rc;
+    rc = fc_gemv_q8_1(W1, dt1, qx_ptr, x_fb, y1, M, N1, K, stream);
+    if (rc != 0) return rc;
+    return fc_gemv_q8_1(W2, dt2, qx_ptr, x_fb, y2, M, N2, K, stream);
+}
+
+} // extern "C" 

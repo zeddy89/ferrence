@@ -501,7 +501,10 @@ __global__ void k_dflash2_selector_walk(
                 if (s_scores[j] > best_s) { best_s = s_scores[j]; best_k = j; }
             }
             const int32_t chosen = cand_ids[step * top_k + best_k];
+            float denom = 0.0f;
+            for (int j = 0; j < top_k; ++j) denom += expf(s_scores[j] - best_s);
             draft_out[step] = chosen;
+            ((float*)draft_out)[n_draft + step] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
             s_prev = chosen;
         }
         __syncthreads();
@@ -733,12 +736,212 @@ __global__ void k_dflash2_selector_walk_dmeta(
             int best_k = 0; float best_s = s_scores[0];
             for (int j = 1; j < top_k; ++j) if (s_scores[j] > best_s) { best_s = s_scores[j]; best_k = j; }
             const int32_t chosen = cand_ids[step * top_k + best_k];
+            float denom = 0.0f;
+            for (int j = 0; j < top_k; ++j) denom += expf(s_scores[j] - best_s);
             draft_out[step] = chosen;
+            ((float*)draft_out)[n_draft + step] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
             s_prev = chosen;
         }
         __syncthreads();
     }
 }
+
+__global__ void k_rms_norm_q8_1_f32(
+    const float* __restrict__ x, const float* __restrict__ w,
+    float* __restrict__ y, FcBlockQ8_1* __restrict__ qx, int D, float eps
+) {
+    const int tok = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const float* xr = x + (size_t)tok * D;
+    float* yr = y + (size_t)tok * D;
+    FcBlockQ8_1* qd = qx + (size_t)tok * (D >> 5);
+    __shared__ float s_sum[8];
+    __shared__ float s_inv;
+    if (D == 2048) {
+        float r[8], ss = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int d = ((wid + it * 8) << 5) + lane;
+            float v = xr[d]; r[it] = v; ss += v * v;
+        }
+        ss = fc_warp_sum(ss);
+        if (lane == 0) s_sum[wid] = ss;
+        __syncthreads();
+        if (tid == 0) s_inv = rsqrtf((s_sum[0]+s_sum[1]+s_sum[2]+s_sum[3]+s_sum[4]+s_sum[5]+s_sum[6]+s_sum[7]) / 2048.0f + eps);
+        __syncthreads();
+        const float inv = s_inv;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int b = wid + it * 8;
+            const int d = (b << 5) + lane;
+            const float val = r[it] * inv * w[d];
+            if (y != nullptr) yr[d] = val;
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+            const float sc = amax / 127.0f;
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int q = __float2int_rn(val * id);
+            const float sf = fc_warp_sum((float)q);
+            qd[b].qs[lane] = (int8_t)q;
+            if (lane == 0) qd[b].ds = __halves2half2(__float2half(sc), __float2half(sc * sf));
+        }
+        return;
+    }
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += 256) { float v = xr[i]; ss += v * v; }
+    ss = fc_warp_sum(ss);
+    if (lane == 0) s_sum[wid] = ss;
+    __syncthreads();
+    if (tid == 0) s_inv = rsqrtf((s_sum[0]+s_sum[1]+s_sum[2]+s_sum[3]+s_sum[4]+s_sum[5]+s_sum[6]+s_sum[7]) / (float)D + eps);
+    __syncthreads();
+    const float inv = s_inv;
+    const int nb = D >> 5;
+    for (int b = wid; b < nb; b += 8) {
+        const int d = (b << 5) + lane;
+        const float val = xr[d] * inv * w[d];
+        if (y != nullptr) yr[d] = val;
+        float amax = fabsf(val);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        const float sc = amax / 127.0f;
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = __float2int_rn(val * id);
+        const float sf = fc_warp_sum((float)q);
+        qd[b].qs[lane] = (int8_t)q;
+        if (lane == 0) qd[b].ds = __halves2half2(__float2half(sc), __float2half(sc * sf));
+    }
+}
+
+__global__ void k_dflash2_dyn_conv_q8_1(
+    const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
+    FcBlockQ8_1* __restrict__ qx_out, int B, int embd, int kern, int group_size, int side
+) {
+    const int b = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
+    const int ch = (b << 5) + lane;
+    if (ch >= embd || t >= B) return;
+    const int n_groups = embd / group_size;
+    const int grp = ch / group_size;
+    const int dyn_stride = 2 * kern * n_groups;
+    const float* dyn_t = dyn + (size_t)t * dyn_stride + side * kern * n_groups;
+    const float* base_s = base + (size_t)side * kern * embd;
+    float val = 0.0f;
+    for (int tap = 0; tap < kern; ++tap) {
+        if (t >= tap) val += (dyn_t[tap * n_groups + grp] + base_s[tap * embd + ch]) * x[(size_t)(t - tap) * embd + ch];
+    }
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+    const float sc = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q = __float2int_rn(val * id);
+    const float sf = fc_warp_sum((float)q);
+    FcBlockQ8_1* qd = qx_out + (size_t)t * (embd >> 5) + b;
+    qd->qs[lane] = (int8_t)q;
+    if (lane == 0) qd->ds = __halves2half2(__float2half(sc), __float2half(sc * sf));
+}
+
+__global__ void k_dflash2_dyn_conv_add(
+    const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
+    float* __restrict__ inout, int B, int embd, int kern, int group_size, int side
+) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t  = blockIdx.y;
+    if (ch >= embd || t >= B) return;
+    const int n_groups = embd / group_size;
+    const int grp = ch / group_size;
+    const int dyn_stride = 2 * kern * n_groups;
+    const float* dyn_t = dyn + (size_t)t * dyn_stride + side * kern * n_groups;
+    const float* base_s = base + (size_t)side * kern * embd;
+    float acc = 0.0f;
+    for (int tap = 0; tap < kern; ++tap) {
+        if (t >= tap) acc += (dyn_t[tap * n_groups + grp] + base_s[tap * embd + ch]) * x[(size_t)(t - tap) * embd + ch];
+    }
+    inout[(size_t)t * embd + ch] += acc;
+}
+
+template <bool USE_DMETA>
+__global__ void k_dflash_gqa_attn_128_q8_1(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_cache_f16, const __half* __restrict__ v_cache_f16,
+    const float* __restrict__ k_blk, const float* __restrict__ v_blk,
+    FcBlockQ8_1* __restrict__ qx_out,
+    int ctx_len_imm, const int32_t* __restrict__ d_meta,
+    int max_ctx, int swa_window, int n_head, int n_kv, int causal
+) {
+    constexpr int D = 128, E = 4, NW = 4;
+    const int h = blockIdx.x, tok = blockIdx.y, lane = threadIdx.x, wid = threadIdx.y;
+    const int kv_h = h / (n_head / n_kv);
+    const int ctx_len = USE_DMETA ? d_meta[1] : ctx_len_imm;
+    const int cur_pos = ctx_len + tok;
+    const int ctx_beg = max(0, cur_pos - swa_window + 1);
+    const int ctx_cnt = max(0, ctx_len - ctx_beg);
+    const int blk_cnt = causal ? (tok + 1) : gridDim.y;
+    const int tot_cnt = ctx_cnt + blk_cnt;
+
+    const float* q_ptr = q + ((size_t)tok * n_head + h) * D;
+    const float scale = rsqrtf((float)D);
+    float q_reg[E], acc[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) { q_reg[e] = q_ptr[e * 32 + lane] * scale; acc[e] = 0.0f; }
+
+    float m_max = -FLT_MAX, l_sum = 0.0f;
+    for (int idx = wid; idx < tot_cnt; idx += NW) {
+        float dot = 0.0f, v_reg[E];
+        if (idx < ctx_cnt) {
+            const int slot = (ctx_beg + idx) % max_ctx;
+            const __half* kp = k_cache_f16 + ((size_t)slot * n_kv + kv_h) * D;
+            const __half* vp = v_cache_f16 + ((size_t)slot * n_kv + kv_h) * D;
+#pragma unroll
+            for (int e = 0; e < E; ++e) { dot += q_reg[e] * __half2float(kp[e * 32 + lane]); v_reg[e] = __half2float(vp[e * 32 + lane]); }
+        } else {
+            const int b = idx - ctx_cnt;
+            const float* kp = k_blk + ((size_t)b * n_kv + kv_h) * D;
+            const float* vp = v_blk + ((size_t)b * n_kv + kv_h) * D;
+#pragma unroll
+            for (int e = 0; e < E; ++e) { dot += q_reg[e] * kp[e * 32 + lane]; v_reg[e] = vp[e * 32 + lane]; }
+        }
+        const float score = fc_warp_sum(dot);
+        const float new_max = fmaxf(m_max, score);
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+        const float p_wt = expf(score - new_max);
+        l_sum = l_sum * alpha + p_wt; m_max = new_max;
+#pragma unroll
+        for (int e = 0; e < E; ++e) acc[e] = acc[e] * alpha + p_wt * v_reg[e];
+    }
+    __shared__ float s_m[NW], s_l[NW], s_acc[NW][D];
+    if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+#pragma unroll
+    for (int e = 0; e < E; ++e) s_acc[wid][e * 32 + lane] = acc[e];
+    __syncthreads();
+    if (wid == 0) {
+        float g_m = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) if (s_l[w] > 0.0f) g_m = fmaxf(g_m, s_m[w]);
+        float g_l = 0.0f, sc[NW];
+#pragma unroll
+        for (int w = 0; w < NW; ++w) { sc[w] = (s_l[w] > 0.0f) ? expf(s_m[w] - g_m) : 0.0f; g_l += s_l[w] * sc[w]; }
+        const float inv_l = 1.0f / g_l;
+        FcBlockQ8_1* qd = qx_out + ((size_t)tok * n_head + h) * E;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            const int idx = e * 32 + lane;
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) tot += s_acc[w][idx] * sc[w];
+            const float val = tot * inv_l;
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+            const float dsc = amax / 127.0f;
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int qv = __float2int_rn(val * id);
+            const float sf = fc_warp_sum((float)qv);
+            qd[e].qs[lane] = (int8_t)qv;
+            if (lane == 0) qd[e].ds = __halves2half2(__float2half(dsc), __float2half(dsc * sf));
+        }
+    }
+}
+
 
 extern "C" {
 
@@ -919,5 +1122,30 @@ int fc_dflash2_select_draft_dmeta(
     );
     return (int)cudaGetLastError();
 }
+
+
+int fc_rms_norm_q8_1_f32(const float* x, const float* w, float* y, void* qx, int M, int D, float eps, void* stream) {
+    k_rms_norm_q8_1_f32<<<M, 256, 0, (cudaStream_t)stream>>>(x, w, y, (FcBlockQ8_1*)qx, D, eps);
+    return (int)cudaGetLastError();
+}
+int fc_dflash2_dyn_conv_q8_1(const float* x, const float* dyn, const float* base, void* qx_out, int B, int embd, int kern, int group_size, int side, void* stream) {
+    dim3 grid(embd >> 5, B);
+    k_dflash2_dyn_conv_q8_1<<<grid, 32, 0, (cudaStream_t)stream>>>(x, dyn, base, (FcBlockQ8_1*)qx_out, B, embd, kern, group_size, side);
+    return (int)cudaGetLastError();
+}
+int fc_dflash2_dyn_conv_add(const float* x, const float* dyn, const float* base, float* inout, int B, int embd, int kern, int group_size, int side, void* stream) {
+    dim3 grid((embd + 255) / 256, B);
+    k_dflash2_dyn_conv_add<<<grid, 256, 0, (cudaStream_t)stream>>>(x, dyn, base, inout, B, embd, kern, group_size, side);
+    return (int)cudaGetLastError();
+}
+int fc_dflash_gqa_attn_q8_1(const float* q, const void* kc, const void* vc, const float* kb, const float* vb, void* qx_out, int B, int ctx_len, int max_ctx, int swa, int nh, int nkv, int causal, void* stream) {
+    k_dflash_gqa_attn_128_q8_1<false><<<dim3(nh, B), dim3(32, 4), 0, (cudaStream_t)stream>>>(q, (const __half*)kc, (const __half*)vc, kb, vb, (FcBlockQ8_1*)qx_out, ctx_len, nullptr, max_ctx, swa, nh, nkv, causal);
+    return (int)cudaGetLastError();
+}
+int fc_dflash_gqa_attn_dmeta_q8_1(const float* q, const void* kc, const void* vc, const float* kb, const float* vb, void* qx_out, int B, const int32_t* d_meta, int max_ctx, int swa, int nh, int nkv, int causal, void* stream) {
+    k_dflash_gqa_attn_128_q8_1<true><<<dim3(nh, B), dim3(32, 4), 0, (cudaStream_t)stream>>>(q, (const __half*)kc, (const __half*)vc, kb, vb, (FcBlockQ8_1*)qx_out, 0, d_meta, max_ctx, swa, nh, nkv, causal);
+    return (int)cudaGetLastError();
+}
+
 
 } // extern "C"
