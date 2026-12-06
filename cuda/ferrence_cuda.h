@@ -200,6 +200,11 @@ int fc_gdn_recurrence(
     int M, int n_k_heads, int n_v_heads, int head_dim,
     void* stream
 );
+int fc_gdn_recurrence_split(
+    const float* qkv_conv, const float* gate, const float* beta,
+    const float* state_in, float* state_out, float* out,
+    int M, int n_k_heads, int n_v_heads, int head_dim, void* stream
+);
 
 // GDN output gated norm: out[t, h, d] = rms_norm(in[t, h], ssm_norm, eps)[d] * sigmoid(qkv_z[t, 8192 + h*128 + d])
 int fc_gdn_norm_sigmoid_gate(

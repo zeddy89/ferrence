@@ -367,11 +367,12 @@ __global__ void k_gdn_beta_alpha(
 // Each warp owns 4 columns (cols_per_warp=4, lanes_per_col=8, rows_per_lane=16).
 // 4 warps/CTA -> 16 cols/CTA -> 8 CTAs per head -> 32 * 8 = 256 CTAs total!
 // Grid: (n_v_heads=32, 8), Block: (32, 4)
-__global__ void k_gdn_recurrence_128(
+__global__ void k_gdn_recurrence_128_io(
     const float* __restrict__ qkv_conv, // [M, 8192]
     const float* __restrict__ gate,     // [M, 32]
     const float* __restrict__ beta,     // [M, 32]
-    float* __restrict__ state,          // [32, 128 (col), 128 (row)]
+    const float* __restrict__ state_in, // [32, 128 (col), 128 (row)]
+    float* __restrict__ state_out,      // [32, 128 (col), 128 (row)] (may alias state_in)
     float* __restrict__ out,            // [M, 32, 128]
     int M, int n_k_heads, int n_v_heads
 ) {
@@ -387,11 +388,12 @@ __global__ void k_gdn_recurrence_128(
     const int lane_in_col = lane % lanes_per_col;
     const int col = (blockIdx.y * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
 
-    float* st_col = state + ((size_t)h * S_v + col) * S_v;
+    const float* st_in_col = state_in + ((size_t)h * S_v + col) * S_v;
+    float* st_out_col = state_out + ((size_t)h * S_v + col) * S_v;
     float s_shard[rows_per_lane];
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
-        s_shard[r] = st_col[r * lanes_per_col + lane_in_col];
+        s_shard[r] = st_in_col[r * lanes_per_col + lane_in_col];
     }
 
     const float scale = rsqrtf((float)S_v);
@@ -441,7 +443,7 @@ __global__ void k_gdn_recurrence_128(
 
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
-        st_col[r * lanes_per_col + lane_in_col] = s_shard[r];
+        st_out_col[r * lanes_per_col + lane_in_col] = s_shard[r];
     }
 }
 
@@ -1255,8 +1257,21 @@ int fc_gdn_recurrence(
     (void)head_dim; // specialized for 128
     dim3 grid(n_v_heads, 8);
     dim3 block(32, 4);
-    k_gdn_recurrence_128<<<grid, block, 0, (cudaStream_t)stream>>>(
-        qkv_conv, gate, beta, state, out, M, n_k_heads, n_v_heads
+    k_gdn_recurrence_128_io<<<grid, block, 0, (cudaStream_t)stream>>>(
+        qkv_conv, gate, beta, state, state, out, M, n_k_heads, n_v_heads
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_gdn_recurrence_split(
+    const float* qkv_conv, const float* gate, const float* beta,
+    const float* state_in, float* state_out, float* out, int M, int n_k_heads, int n_v_heads, int head_dim, void* stream
+) {
+    (void)head_dim;
+    dim3 grid(n_v_heads, 8);
+    dim3 block(32, 4);
+    k_gdn_recurrence_128_io<<<grid, block, 0, (cudaStream_t)stream>>>(
+        qkv_conv, gate, beta, state_in, state_out, out, M, n_k_heads, n_v_heads
     );
     return (int)cudaGetLastError();
 }

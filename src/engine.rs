@@ -134,6 +134,7 @@ enum LayerState {
 pub struct VerifyRollbackBufs {
     gdn_snap_s0: DevBuf,
     gdn_snap_s1: DevBuf,
+    spec_ssm_ptrs: Vec<Option<*mut f32>>,
     conv_snaps: Vec<Option<DevBuf>>,     // per layer [8192, 3]
     saved_qkv_raw: Vec<Option<DevBuf>>,  // per layer [8, 8192]
     saved_qkv_conv: Vec<Option<DevBuf>>, // per layer [8, 8192]
@@ -172,6 +173,15 @@ pub struct Qwen4Engine<'a> {
     pub pos: usize,
     pub max_ctx: usize,
     pub verify: Option<VerifyRollbackBufs>,
+}
+
+#[derive(Clone, Copy)]
+struct GdnVerifyRec {
+    qkv_z: *mut f32,
+    qkv_conv: *mut f32,
+    gdn_gate: *mut f32,
+    beta: *mut f32,
+    spec_ssm_out: *mut f32,
 }
 
 impl<'a> Qwen4Engine<'a> {
@@ -312,7 +322,7 @@ impl<'a> Qwen4Engine<'a> {
         for il in 0..self.weights.split_layer {
             Self::run_layer_inner(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                self.ple_conv_state.as_ref(), 1, 0, true,
+                self.ple_conv_state.as_ref(), 1, 0, true, None,
             );
         }
         unsafe {
@@ -331,7 +341,7 @@ impl<'a> Qwen4Engine<'a> {
         for il in self.weights.split_layer..self.hp.n_layer {
             Self::run_layer_inner(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                None, 1, 0, true,
+                None, 1, 0, true, None,
             );
         }
         Self::run_hc_mix(
@@ -419,6 +429,7 @@ impl<'a> Qwen4Engine<'a> {
         m: c_int,
         pos_start: c_int,
         use_dpos: bool,
+            gdn_rec: Option<GdnVerifyRec>,
     ) {
         let embd = hp.n_embd as c_int;
         let hc = hp.hc as c_int;
@@ -454,13 +465,22 @@ impl<'a> Qwen4Engine<'a> {
                 let n_v = hp.ssm_dt_rank as c_int;
                 let hd = hp.ssm_d_state as c_int;
                 unsafe {
+                    let (qkv_z_p, qkv_c_p, gate_p, beta_p) = if let Some(vr) = gdn_rec {
+                        (vr.qkv_z, vr.qkv_conv, vr.gdn_gate, vr.beta)
+                    } else {
+                        (s.qkv_z.as_f32_mut(), s.qkv_conv.as_f32_mut(), s.gdn_gate.as_f32_mut(), s.beta.as_f32_mut())
+                    };
                     cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_gdn");
-                    cuda_check(fc_gemv_q8_1(gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), s.qx_cur.ptr, s.cur.as_f32(), s.qkv_z.as_f32_mut(), m, total_qkvz, embd, s.stream), "gdn_qkvz");
+                    cuda_check(fc_gemv_q8_1(gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), s.qx_cur.ptr, s.cur.as_f32(), qkv_z_p, m, total_qkvz, embd, s.stream), "gdn_qkvz");
                     cuda_check(fc_gemv_q8_1(gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.qx_cur.ptr, s.cur.as_f32(), s.ba.as_f32_mut(), m, 2 * n_v, embd, s.stream), "gdn_ba");
-                    cuda_check(fc_gdn_conv_silu_l2(s.qkv_z.as_f32(), gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), s.qkv_conv.as_f32_mut(), m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv");
-                    cuda_check(fc_gdn_beta_alpha(s.ba.as_f32(), gw.ssm_dt.f32_ptr(), gw.ssm_a.f32_ptr(), s.beta.as_f32_mut(), s.gdn_gate.as_f32_mut(), m, n_v, s.stream), "gdn_beta_alpha");
-                    cuda_check(fc_gdn_recurrence(s.qkv_conv.as_f32(), s.gdn_gate.as_f32(), s.beta.as_f32(), *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
-                    cuda_check(fc_gdn_norm_sigmoid_gate(s.gdn_out.as_f32(), s.qkv_z.as_f32(), gw.ssm_norm.f32_ptr(), s.gdn_normed.as_f32_mut(), m, n_v, hd, qkv_dim, total_qkvz, hp.rms_eps, s.stream), "gdn_norm_gate");
+                    cuda_check(fc_gdn_conv_silu_l2(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv");
+                    cuda_check(fc_gdn_beta_alpha(s.ba.as_f32(), gw.ssm_dt.f32_ptr(), gw.ssm_a.f32_ptr(), beta_p, gate_p, m, n_v, s.stream), "gdn_beta_alpha");
+                    if let Some(vr) = gdn_rec {
+                        cuda_check(fc_gdn_recurrence_split(qkv_c_p, gate_p, beta_p, *ssm_ptr, vr.spec_ssm_out, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr_split");
+                    } else {
+                        cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
+                    }
+                    cuda_check(fc_gdn_norm_sigmoid_gate(s.gdn_out.as_f32(), qkv_z_p, gw.ssm_norm.f32_ptr(), s.gdn_normed.as_f32_mut(), m, n_v, hd, qkv_dim, total_qkvz, hp.rms_eps, s.stream), "gdn_norm_gate");
                     cuda_check(fc_gemv(gw.ssm_out.ptr(), gw.ssm_out.dt(), s.gdn_normed.as_f32(), s.block_out.as_f32_mut(), m, embd, d_inner, s.stream), "gdn_out");
                 }
             }
@@ -601,7 +621,7 @@ impl<'a> Qwen4Engine<'a> {
         for il in 0..self.weights.split_layer {
             Self::run_layer_inner(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                self.ple_conv_state.as_ref(), m_i, pos_start, false,
+                self.ple_conv_state.as_ref(), m_i, pos_start, false, None,
             );
         }
 
@@ -616,7 +636,7 @@ impl<'a> Qwen4Engine<'a> {
         for il in self.weights.split_layer..self.hp.n_layer {
             Self::run_layer_inner(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                None, m_i, pos_start, false,
+                None, m_i, pos_start, false, None,
             );
         }
 
@@ -680,6 +700,10 @@ impl<'a> Qwen4Engine<'a> {
         }
         let gdn_snap_s0 = DevBuf::alloc(self.weights.stage0_dev, self.gdn_pool_s0.bytes);
         let gdn_snap_s1 = DevBuf::alloc(self.weights.stage1_dev, self.gdn_pool_s1.bytes);
+        let gdn_bytes_per_layer = self.hp.ssm_dt_rank * self.hp.ssm_d_state * self.hp.ssm_d_state * 4;
+        let mut spec_ssm_ptrs = Vec::with_capacity(self.hp.n_layer);
+        let mut idx_s0 = 0usize;
+        let mut idx_s1 = 0usize;
         let mut conv_snaps = Vec::with_capacity(self.hp.n_layer);
         let mut saved_qkv_raw = Vec::with_capacity(self.hp.n_layer);
         let mut saved_qkv_conv = Vec::with_capacity(self.hp.n_layer);
@@ -696,12 +720,21 @@ impl<'a> Qwen4Engine<'a> {
                 ple_saved_normed = Some(DevBuf::alloc(dev, 8 * self.hp.hc * self.hp.n_embd * 4));
             }
             if self.hp.is_recr[il] {
+                let sp = if il < self.weights.split_layer {
+                    let p = unsafe { (gdn_snap_s0.ptr as *mut u8).add(idx_s0 * gdn_bytes_per_layer) as *mut f32 };
+                    idx_s0 += 1; p
+                } else {
+                    let p = unsafe { (gdn_snap_s1.ptr as *mut u8).add(idx_s1 * gdn_bytes_per_layer) as *mut f32 };
+                    idx_s1 += 1; p
+                };
+                spec_ssm_ptrs.push(Some(sp));
                 conv_snaps.push(Some(DevBuf::alloc(dev, 8192 * 3 * 4)));
                 saved_qkv_raw.push(Some(DevBuf::alloc(dev, 8 * 12288 * 4)));
                 saved_qkv_conv.push(Some(DevBuf::alloc(dev, 8 * 8192 * 4)));
                 saved_gate.push(Some(DevBuf::alloc(dev, 8 * 32 * 4)));
                 saved_beta.push(Some(DevBuf::alloc(dev, 8 * 32 * 4)));
             } else {
+                spec_ssm_ptrs.push(None);
                 conv_snaps.push(None);
                 saved_qkv_raw.push(None);
                 saved_qkv_conv.push(None);
@@ -717,7 +750,7 @@ impl<'a> Qwen4Engine<'a> {
         let target_features = DevBuf::alloc(s1d, self.s0.max_batch * tap_layers.len() * self.hp.n_embd * 4);
 
         self.verify = Some(VerifyRollbackBufs {
-            gdn_snap_s0, gdn_snap_s1, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
+            gdn_snap_s0, gdn_snap_s1, spec_ssm_ptrs, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
             ple_snap, ple_saved_normed, verify_logits, verify_argmax, verify_argmax_host, target_features, tap_layers,
             graph_v8_s0: std::ptr::null_mut(),
             graph_v8_s1: std::ptr::null_mut(),
@@ -743,7 +776,7 @@ impl<'a> Qwen4Engine<'a> {
             cuda_check(unsafe { fc_stream_sync(self.s0.stream) }, "v8 sync s0");
             cuda_check(unsafe { fc_stream_begin_capture(self.s0.stream) }, "v8 beg s0");
             unsafe {
-                cuda_check(fc_memcpy_d2d_async(vb.gdn_snap_s0.ptr, self.gdn_pool_s0.ptr, self.gdn_pool_s0.bytes, self.s0.stream), "v8 snap gdn0");
+                // V2C zero-copy: split GDN writes speculative state directly to gdn_snap_s0!
                 if let (Some(ref ps), Some(ref pcs)) = (&vb.ple_snap, &self.ple_conv_state) {
                     cuda_check(fc_memcpy_d2d_async(ps.ptr, pcs.ptr, pcs.bytes, self.s0.stream), "v8 snap ple");
                 }
@@ -764,21 +797,24 @@ impl<'a> Qwen4Engine<'a> {
                 ), "v8 emb");
             }
             for il in 0..self.weights.split_layer {
+                let rec = if self.hp.is_recr[il] {
+                    Some(GdnVerifyRec {
+                        qkv_z: vb.saved_qkv_raw[il].as_ref().unwrap().as_f32_mut(),
+                        qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
+                        gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
+                        beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
+                        spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                    })
+                } else { None };
                 Self::run_layer_inner(
                     &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                    self.ple_conv_state.as_ref(), m_i, 0, true,
+                    self.ple_conv_state.as_ref(), m_i, 0, true, rec,
                 );
-                unsafe {
-                    if self.hp.ple_layer == Some(il) {
-                        if let Some(ref psv) = vb.ple_saved_normed {
+                if self.hp.ple_layer == Some(il) {
+                    if let Some(ref psv) = vb.ple_saved_normed {
+                        unsafe {
                             cuda_check(fc_memcpy_d2d_async(psv.ptr, self.s0.ple_normed.ptr, m * self.hp.hc * self.hp.n_embd * 4, self.s0.stream), "v8 sv ple");
                         }
-                    }
-                    if self.hp.is_recr[il] {
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_raw[il].as_ref().unwrap().ptr, self.s0.qkv_z.ptr, m * 12288 * 4, self.s0.stream), "v8 sv qkv0");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_conv[il].as_ref().unwrap().ptr, self.s0.qkv_conv.ptr, m * 8192 * 4, self.s0.stream), "v8 sv conv0");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_gate[il].as_ref().unwrap().ptr, self.s0.gdn_gate.ptr, m * 32 * 4, self.s0.stream), "v8 sv gate0");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_beta[il].as_ref().unwrap().ptr, self.s0.beta.ptr, m * 32 * 4, self.s0.stream), "v8 sv beta0");
                     }
                 }
             }
@@ -792,7 +828,7 @@ impl<'a> Qwen4Engine<'a> {
             cuda_check(unsafe { fc_stream_sync(self.s1.stream) }, "v8 sync s1");
             cuda_check(unsafe { fc_stream_begin_capture(self.s1.stream) }, "v8 beg s1");
             unsafe {
-                cuda_check(fc_memcpy_d2d_async(vb.gdn_snap_s1.ptr, self.gdn_pool_s1.ptr, self.gdn_pool_s1.bytes, self.s1.stream), "v8 snap gdn1");
+                // V2C zero-copy: split GDN writes speculative state directly to gdn_snap_s1!
                 for il in self.weights.split_layer..self.hp.n_layer {
                     if let (LayerState::Gdn { conv_state, .. }, Some(ref csnap)) = (&self.layer_states[il], &vb.conv_snaps[il]) {
                         cuda_check(fc_memcpy_d2d_async(csnap.ptr, conv_state.ptr, conv_state.bytes, self.s1.stream), "v8 snap conv1");
@@ -811,18 +847,19 @@ impl<'a> Qwen4Engine<'a> {
                         ), "v8 tap");
                     }
                 }
+                let rec = if self.hp.is_recr[il] {
+                    Some(GdnVerifyRec {
+                        qkv_z: vb.saved_qkv_raw[il].as_ref().unwrap().as_f32_mut(),
+                        qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
+                        gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
+                        beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
+                        spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                    })
+                } else { None };
                 Self::run_layer_inner(
                     &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                    None, m_i, 0, true,
+                    None, m_i, 0, true, rec,
                 );
-                if self.hp.is_recr[il] {
-                    unsafe {
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_raw[il].as_ref().unwrap().ptr, self.s1.qkv_z.ptr, m * 12288 * 4, self.s1.stream), "v8 sv qkv1");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_conv[il].as_ref().unwrap().ptr, self.s1.qkv_conv.ptr, m * 8192 * 4, self.s1.stream), "v8 sv conv1");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_gate[il].as_ref().unwrap().ptr, self.s1.gdn_gate.ptr, m * 32 * 4, self.s1.stream), "v8 sv gate1");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_beta[il].as_ref().unwrap().ptr, self.s1.beta.ptr, m * 32 * 4, self.s1.stream), "v8 sv beta1");
-                    }
-                }
             }
             Self::run_hc_mix(
                 &self.s1, &self.hp,
@@ -895,7 +932,7 @@ impl<'a> Qwen4Engine<'a> {
         if snapshot_and_record {
             unsafe {
                 cuda_check(fc_set_device(self.weights.stage0_dev), "snap s0");
-                cuda_check(fc_memcpy_d2d_async(vb.gdn_snap_s0.ptr, self.gdn_pool_s0.ptr, self.gdn_pool_s0.bytes, self.s0.stream), "snap gdn0");
+                // V2C zero-copy: split GDN writes spec state directly to gdn_snap_s0
                 if let (Some(ref ps), Some(ref pcs)) = (&vb.ple_snap, &self.ple_conv_state) {
                     cuda_check(fc_memcpy_d2d_async(ps.ptr, pcs.ptr, pcs.bytes, self.s0.stream), "snap ple");
                 }
@@ -905,7 +942,7 @@ impl<'a> Qwen4Engine<'a> {
                     }
                 }
                 cuda_check(fc_set_device(self.weights.stage1_dev), "snap s1");
-                cuda_check(fc_memcpy_d2d_async(vb.gdn_snap_s1.ptr, self.gdn_pool_s1.ptr, self.gdn_pool_s1.bytes, self.s1.stream), "snap gdn1");
+                // V2C zero-copy: split GDN writes spec state directly to gdn_snap_s1
                 for il in self.weights.split_layer..self.hp.n_layer {
                     if let (LayerState::Gdn { conv_state, .. }, Some(ref csnap)) = (&self.layer_states[il], &vb.conv_snaps[il]) {
                         cuda_check(fc_memcpy_d2d_async(csnap.ptr, conv_state.ptr, conv_state.bytes, self.s1.stream), "snap conv1");
@@ -928,22 +965,23 @@ impl<'a> Qwen4Engine<'a> {
             ), "df emb");
         }
         for il in 0..self.weights.split_layer {
+            let rec = if snapshot_and_record && self.hp.is_recr[il] {
+                Some(GdnVerifyRec {
+                    qkv_z: vb.saved_qkv_raw[il].as_ref().unwrap().as_f32_mut(),
+                    qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
+                    gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
+                    beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
+                    spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                })
+            } else { None };
             Self::run_layer_inner(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                self.ple_conv_state.as_ref(), m_i, pos_start, false,
+                self.ple_conv_state.as_ref(), m_i, pos_start, false, rec,
             );
-            if snapshot_and_record {
-                unsafe {
-                    if self.hp.ple_layer == Some(il) {
-                        if let Some(ref psv) = vb.ple_saved_normed {
-                            cuda_check(fc_memcpy_d2d_async(psv.ptr, self.s0.ple_normed.ptr, m * self.hp.hc * self.hp.n_embd * 4, self.s0.stream), "save ple_n");
-                        }
-                    }
-                    if self.hp.is_recr[il] {
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_raw[il].as_ref().unwrap().ptr, self.s0.qkv_z.ptr, m * 12288 * 4, self.s0.stream), "sv qkv0");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_conv[il].as_ref().unwrap().ptr, self.s0.qkv_conv.ptr, m * 8192 * 4, self.s0.stream), "sv conv0");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_gate[il].as_ref().unwrap().ptr, self.s0.gdn_gate.ptr, m * 32 * 4, self.s0.stream), "sv gate0");
-                        cuda_check(fc_memcpy_d2d_async(vb.saved_beta[il].as_ref().unwrap().ptr, self.s0.beta.ptr, m * 32 * 4, self.s0.stream), "sv beta0");
+            if snapshot_and_record && self.hp.ple_layer == Some(il) {
+                if let Some(ref psv) = vb.ple_saved_normed {
+                    unsafe {
+                        cuda_check(fc_memcpy_d2d_async(psv.ptr, self.s0.ple_normed.ptr, m * self.hp.hc * self.hp.n_embd * 4, self.s0.stream), "save ple_n");
                     }
                 }
             }
@@ -968,18 +1006,19 @@ impl<'a> Qwen4Engine<'a> {
                     ), "df tap");
                 }
             }
+            let rec = if snapshot_and_record && self.hp.is_recr[il] {
+                Some(GdnVerifyRec {
+                    qkv_z: vb.saved_qkv_raw[il].as_ref().unwrap().as_f32_mut(),
+                    qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
+                    gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
+                    beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
+                    spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                })
+            } else { None };
             Self::run_layer_inner(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                None, m_i, pos_start, false,
+                None, m_i, pos_start, false, rec,
             );
-            if snapshot_and_record && self.hp.is_recr[il] {
-                unsafe {
-                    cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_raw[il].as_ref().unwrap().ptr, self.s1.qkv_z.ptr, m * 12288 * 4, self.s1.stream), "sv qkv1");
-                    cuda_check(fc_memcpy_d2d_async(vb.saved_qkv_conv[il].as_ref().unwrap().ptr, self.s1.qkv_conv.ptr, m * 8192 * 4, self.s1.stream), "sv conv1");
-                    cuda_check(fc_memcpy_d2d_async(vb.saved_gate[il].as_ref().unwrap().ptr, self.s1.gdn_gate.ptr, m * 32 * 4, self.s1.stream), "sv gate1");
-                    cuda_check(fc_memcpy_d2d_async(vb.saved_beta[il].as_ref().unwrap().ptr, self.s1.beta.ptr, m * 32 * 4, self.s1.stream), "sv beta1");
-                }
-            }
         }
 
         // Final output_hc + LM head + argmax (either all M tokens for verify, or last token only for prefill!)
@@ -1029,23 +1068,29 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Exact rollback after an M=8 verify step when only `n_commit` (1..=8) tokens were accepted!
     pub fn rollback_verify(&mut self, block_len: usize, n_commit: usize) {
+        let vb = self.verify.as_ref().unwrap();
         if n_commit == block_len {
-            return; // All 8 accepted -> state is already exact!
+            // All accepted: commit speculative GDN pools into main pools async!
+            unsafe {
+                cuda_check(fc_set_device(self.weights.stage0_dev), "cm s0");
+                cuda_check(fc_memcpy_d2d_async(self.gdn_pool_s0.ptr, vb.gdn_snap_s0.ptr, self.gdn_pool_s0.bytes, self.s0.stream), "cm gdn0");
+                cuda_check(fc_set_device(self.weights.stage1_dev), "cm s1");
+                cuda_check(fc_memcpy_d2d_async(self.gdn_pool_s1.ptr, vb.gdn_snap_s1.ptr, self.gdn_pool_s1.bytes, self.s1.stream), "cm gdn1");
+            }
+            return;
         }
         let drop_n = block_len - n_commit;
         self.pos -= drop_n;
         self.history_tokens.truncate(self.history_tokens.len() - drop_n);
 
-        let vb = self.verify.as_ref().unwrap();
         let nc = n_commit as c_int;
         let n_k = self.hp.ssm_n_group as c_int;
         let n_v = self.hp.ssm_dt_rank as c_int;
         let hd = self.hp.ssm_d_state as c_int;
 
         unsafe {
-            // Stage 0 restore + replay n_commit steps
+            // Stage 0 replay n_commit steps (ZERO 30MB gdn_pool restore copy!)
             cuda_check(fc_set_device(self.weights.stage0_dev), "rb s0");
-            cuda_check(fc_memcpy_d2d_async(self.gdn_pool_s0.ptr, vb.gdn_snap_s0.ptr, self.gdn_pool_s0.bytes, self.s0.stream), "rb gdn0");
             if let (Some(ref ps), Some(ref pcs), Some(ref psv)) = (&vb.ple_snap, &self.ple_conv_state, &vb.ple_saved_normed) {
                 cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, self.s0.stream), "rb ple");
                 cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, 8192, 9, 8192, self.s0.stream), "rb ple adv");
@@ -1066,7 +1111,7 @@ impl<'a> Qwen4Engine<'a> {
 
             // Stage 1 restore + replay n_commit steps (runs concurrently with Stage 0!)
             cuda_check(fc_set_device(self.weights.stage1_dev), "rb s1");
-            cuda_check(fc_memcpy_d2d_async(self.gdn_pool_s1.ptr, vb.gdn_snap_s1.ptr, self.gdn_pool_s1.bytes, self.s1.stream), "rb gdn1");
+            // ZERO 30MB gdn_pool_s1 restore copy!
             for il in self.weights.split_layer..self.hp.n_layer {
                 if let LayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[il] {
                     let csnap = vb.conv_snaps[il].as_ref().unwrap();

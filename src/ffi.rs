@@ -149,6 +149,11 @@ extern "C" {
         m: c_int, n_k_heads: c_int, n_v_heads: c_int, head_dim: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_gdn_recurrence_split(
+        qkv_conv: *const f32, gate: *const f32, beta: *const f32,
+        state_in: *const f32, state_out: *mut f32, out: *mut f32,
+        m: c_int, n_k_heads: c_int, n_v_heads: c_int, head_dim: c_int, stream: *mut c_void,
+    ) -> c_int;
 
     pub fn fc_gdn_norm_sigmoid_gate(
         gdn_out: *const f32, qkv_z: *const f32, ssm_norm: *const f32, out: *mut f32,
