@@ -158,6 +158,8 @@ impl<'a> Qwen4Engine<'a> {
         use_l2_persist: bool,
     ) -> Result<Self> {
         let weights = ModelWeights::load(gguf, &hp, split_layer)?;
+        cuda_check(unsafe { fc_init_scratch(weights.stage0_dev) }, "init_scratch s0");
+        cuda_check(unsafe { fc_init_scratch(weights.stage1_dev) }, "init_scratch s1");
         let s0 = StageScratch::new(weights.stage0_dev, &hp, max_batch, false);
         let s1 = StageScratch::new(weights.stage1_dev, &hp, max_batch, true);
 

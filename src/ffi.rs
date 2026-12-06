@@ -186,7 +186,8 @@ extern "C" {
     pub fn fc_event_sync(ev: *mut c_void) -> c_int;
     pub fn fc_event_elapsed_ms(start: *mut c_void, end: *mut c_void) -> f32;
 
-        pub fn fc_set_l2_persist(dev: c_int, stream: *mut c_void, base_ptr: *mut c_void, num_bytes: usize) -> c_int;
+        pub fn fc_init_scratch(dev: c_int) -> c_int;
+    pub fn fc_set_l2_persist(dev: c_int, stream: *mut c_void, base_ptr: *mut c_void, num_bytes: usize) -> c_int;
     pub fn fc_stream_begin_capture(stream: *mut c_void) -> c_int;
     pub fn fc_stream_end_capture(stream: *mut c_void, graph_exec_out: *mut *mut c_void) -> c_int;
     pub fn fc_graph_launch(graph_exec: *mut c_void, stream: *mut c_void) -> c_int;

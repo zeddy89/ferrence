@@ -265,6 +265,7 @@ float fc_event_elapsed_ms(void* start, void* end);
 
 
 // CUDA Graphs & Hardware L2 Persistence (V3)
+int fc_init_scratch(int dev);
 int fc_set_l2_persist(int dev, void* stream, void* base_ptr, size_t num_bytes);
 int fc_stream_begin_capture(void* stream);
 int fc_stream_end_capture(void* stream, void** graph_exec_out);
