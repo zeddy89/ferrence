@@ -25,6 +25,9 @@ struct Args {
     /// Optional DFlash2 draft GGUF for block-diffusion speculative decoding
     #[arg(long)]
     dflash: Option<PathBuf>,
+    /// Optional DFlash2 draft vocab shortlist size (0 = full 248320; lossless because target checks full vocab!)
+    #[arg(long, default_value_t = 0)]
+    draft_vocab: usize,
     /// Prompt text
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
@@ -123,8 +126,12 @@ fn main() -> Result<()> {
     let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, reverse_stages)?;
     if let Some(ref addr) = args.serve {
         if let Some(ref df_path) = args.dflash {
-            let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab)?;
+            let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
             eng.enable_dflash_verify(df.target_layers.clone());
+            if !args.no_graphs {
+                let (lm_ptr, lm_dt) = eng.lm_head_info();
+                df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
+            }
             return server::serve(addr, &mut eng, &tok, Some(&mut df));
         }
         return server::serve(addr, &mut eng, &tok, None);
@@ -148,11 +155,14 @@ fn main() -> Result<()> {
 
     if let Some(ref df_path) = args.dflash {
         let mut df = dflash::DFlash2Drafter::load(
-            df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab,
+            df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab,
         )?;
         eng.enable_dflash_verify(df.target_layers.clone());
         let (lm_ptr, lm_dt) = eng.lm_head_info();
         let s1_stream = eng.stage1_stream();
+        if !args.no_graphs {
+            df.capture_draft_graph(lm_ptr, lm_dt, s1_stream);
+        }
 
         let mut tps_samples = Vec::new();
         for rep in 0..args.reps {

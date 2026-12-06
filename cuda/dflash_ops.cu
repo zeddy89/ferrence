@@ -562,6 +562,184 @@ __global__ void k_conv_state_advance(
     }
 }
 
+
+// V7C: Device-resident meta[3] = {pos_start, ctx_len, anchor_tok} variants for 100% Static DFlash2 CUDA Graph!
+__global__ void k_dflash_qk_norm_rope_dmeta(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const int32_t* __restrict__ d_meta,
+    int n_head, int n_kv, int head_dim,
+    float rope_base, float eps
+) {
+    const int bidx = blockIdx.x;
+    const int tok  = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int pos  = d_meta[0] + tok;
+    const int half = head_dim / 2;
+    const bool is_q = (bidx < n_head);
+    const int h = is_q ? bidx : (bidx - n_head);
+    float* vec = is_q ? (q + ((size_t)tok * n_head + h) * head_dim)
+                      : (k + ((size_t)tok * n_kv + h) * head_dim);
+    const float* wn = is_q ? q_norm : k_norm;
+    __shared__ float s_buf[128];
+    __shared__ float s_ws[2];
+    float ss = 0.0f;
+    for (int i = tid; i < head_dim; i += blockDim.x) {
+        float v = vec[i];
+        s_buf[i] = v;
+        ss += v * v;
+    }
+    ss = fc_warp_sum(ss);
+    if ((tid & 31) == 0) s_ws[tid >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((s_ws[0] + s_ws[1]) / (float)head_dim + eps);
+    for (int i = tid; i < head_dim; i += blockDim.x) s_buf[i] = s_buf[i] * inv * wn[i];
+    __syncthreads();
+    if (tid < half) {
+        const float freq = powf(rope_base, -2.0f * (float)tid / (float)head_dim);
+        const float theta = (float)pos * freq;
+        float sn, cs; sincosf(theta, &sn, &cs);
+        const float x0 = s_buf[tid], x1 = s_buf[tid + half];
+        vec[tid]        = x0 * cs - x1 * sn;
+        vec[tid + half] = x0 * sn + x1 * cs;
+    }
+}
+
+__global__ void k_dflash_gqa_attn_128_dmeta(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_cache_f16,
+    const __half* __restrict__ v_cache_f16,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    float* __restrict__ out,
+    const int32_t* __restrict__ d_meta,
+    int max_ctx, int swa_window, int n_head, int n_kv, int causal
+) {
+    constexpr int D = 128;
+    constexpr int E = 4;
+    constexpr int NW = 4;
+    const int h = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int wid = threadIdx.y;
+    const int kv_h = h / (n_head / n_kv);
+    const int ctx_len = d_meta[1];
+
+    const int cur_pos = ctx_len + tok;
+    const int ctx_beg = max(0, cur_pos - swa_window + 1);
+    const int ctx_cnt = max(0, ctx_len - ctx_beg);
+    const int blk_cnt = causal ? (tok + 1) : gridDim.y;
+    const int tot_cnt = ctx_cnt + blk_cnt;
+
+    const float* q_ptr = q + ((size_t)tok * n_head + h) * D;
+    const float scale = rsqrtf((float)D);
+    float q_reg[E], acc[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) { q_reg[e] = q_ptr[e * 32 + lane] * scale; acc[e] = 0.0f; }
+
+    float m_max = -FLT_MAX, l_sum = 0.0f;
+    for (int idx = wid; idx < tot_cnt; idx += NW) {
+        float dot = 0.0f, v_reg[E];
+        if (idx < ctx_cnt) {
+            const int slot = (ctx_beg + idx) % max_ctx;
+            const __half* kp = k_cache_f16 + ((size_t)slot * n_kv + kv_h) * D;
+            const __half* vp = v_cache_f16 + ((size_t)slot * n_kv + kv_h) * D;
+#pragma unroll
+            for (int e = 0; e < E; ++e) { dot += q_reg[e] * __half2float(kp[e * 32 + lane]); v_reg[e] = __half2float(vp[e * 32 + lane]); }
+        } else {
+            const int b = idx - ctx_cnt;
+            const float* kp = k_blk + ((size_t)b * n_kv + kv_h) * D;
+            const float* vp = v_blk + ((size_t)b * n_kv + kv_h) * D;
+#pragma unroll
+            for (int e = 0; e < E; ++e) { dot += q_reg[e] * kp[e * 32 + lane]; v_reg[e] = vp[e * 32 + lane]; }
+        }
+        const float score = fc_warp_sum(dot);
+        const float new_max = fmaxf(m_max, score);
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+        const float p_wt = expf(score - new_max);
+        l_sum = l_sum * alpha + p_wt;
+        m_max = new_max;
+#pragma unroll
+        for (int e = 0; e < E; ++e) acc[e] = acc[e] * alpha + p_wt * v_reg[e];
+    }
+    __shared__ float s_m[NW], s_l[NW], s_acc[NW][D];
+    if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+#pragma unroll
+    for (int e = 0; e < E; ++e) s_acc[wid][e * 32 + lane] = acc[e];
+    __syncthreads();
+    if (wid == 0) {
+        float g_m = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) if (s_l[w] > 0.0f) g_m = fmaxf(g_m, s_m[w]);
+        float g_l = 0.0f, sc[NW];
+#pragma unroll
+        for (int w = 0; w < NW; ++w) { sc[w] = (s_l[w] > 0.0f) ? expf(s_m[w] - g_m) : 0.0f; g_l += s_l[w] * sc[w]; }
+        const float inv_l = 1.0f / g_l;
+        float* o_ptr = out + ((size_t)tok * n_head + h) * D;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            const int idx = e * 32 + lane;
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) tot += s_acc[w][idx] * sc[w];
+            o_ptr[idx] = tot * inv_l;
+        }
+    }
+}
+
+__global__ void k_dflash2_selector_walk_dmeta(
+    const uint8_t* __restrict__ sel_prev_q8,
+    const uint8_t* __restrict__ sel_next_q8,
+    const float* __restrict__ gate,
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ cand_vals,
+    const int32_t* __restrict__ d_meta,
+    int32_t* __restrict__ draft_out,
+    int n_draft, int top_k, int rank
+) {
+    const int k = threadIdx.y;
+    const int lane = threadIdx.x;
+    const size_t rb = (size_t)(rank / 32) * 34;
+    __shared__ float s_prev_row[256];
+    __shared__ float s_scores[16];
+    __shared__ int32_t s_prev;
+    if (k == 0 && lane == 0) s_prev = d_meta[2];
+    __syncthreads();
+    for (int step = 0; step < n_draft; ++step) {
+        const uint8_t* prow = sel_prev_q8 + (size_t)s_prev * rb;
+        const float* g_row = gate + (size_t)step * rank;
+        if (k < 8) {
+            const uint8_t* blk = prow + k * 34;
+            const float sc = fc_load_f16_unaligned(blk);
+            s_prev_row[k * 32 + lane] = sc * (float)((int8_t)blk[2 + lane]) * g_row[k * 32 + lane];
+        }
+        __syncthreads();
+        if (k < top_k) {
+            const int32_t cid = cand_ids[step * top_k + k];
+            const uint8_t* nrow = sel_next_q8 + (size_t)cid * rb;
+            float acc = 0.0f;
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t* blk = nrow + b * 34;
+                const float sc = fc_load_f16_unaligned(blk);
+                acc += sc * (float)((int8_t)blk[2 + lane]) * s_prev_row[b * 32 + lane];
+            }
+            const float dot = fc_warp_sum(acc);
+            if (lane == 0) s_scores[k] = cand_vals[step * top_k + k] + dot;
+        }
+        __syncthreads();
+        if (k == 0 && lane == 0) {
+            int best_k = 0; float best_s = s_scores[0];
+            for (int j = 1; j < top_k; ++j) if (s_scores[j] > best_s) { best_s = s_scores[j]; best_k = j; }
+            const int32_t chosen = cand_ids[step * top_k + best_k];
+            draft_out[step] = chosen;
+            s_prev = chosen;
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" {
 
 static size_t df_row_bytes(int t, int K) {
@@ -693,6 +871,53 @@ int fc_conv_state_advance(
 
 int fc_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
     return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t)stream);
+}
+
+
+int fc_dflash_qk_norm_rope_dmeta(
+    float* q, float* k, const float* q_norm, const float* k_norm,
+    int M, const int32_t* d_meta, int n_head, int n_kv, int head_dim,
+    float rope_base, float eps, void* stream
+) {
+    dim3 grid(n_head + n_kv, M);
+    k_dflash_qk_norm_rope_dmeta<<<grid, 64, 0, (cudaStream_t)stream>>>(
+        q, k, q_norm, k_norm, d_meta, n_head, n_kv, head_dim, rope_base, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_dflash_gqa_attn_dmeta(
+    const float* q, const void* k_cache_f16, const void* v_cache_f16,
+    const float* k_blk, const float* v_blk, float* out,
+    int B, const int32_t* d_meta, int max_ctx, int swa_window,
+    int n_head, int n_kv, int causal, void* stream
+) {
+    dim3 grid(n_head, B);
+    dim3 block(32, 4);
+    k_dflash_gqa_attn_128_dmeta<<<grid, block, 0, (cudaStream_t)stream>>>(
+        q, (const __half*)k_cache_f16, (const __half*)v_cache_f16, k_blk, v_blk, out,
+        d_meta, max_ctx, swa_window, n_head, n_kv, causal
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_dflash2_select_draft_dmeta(
+    const float* logits_draft, const void* sel_prev_q8, const void* sel_next_q8,
+    const float* gate, const int32_t* d_meta,
+    int32_t* part_ids, float* part_vals, int32_t* cand_ids, float* cand_vals, int32_t* draft_out,
+    int n_draft, int n_vocab, int top_k, int rank, void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    dim3 g1(32, n_draft);
+    k_topk16_stage1<<<g1, 256, 0, s>>>(logits_draft, part_ids, part_vals, n_vocab);
+    k_topk16_stage2<<<n_draft, 256, 0, s>>>(part_ids, part_vals, cand_ids, cand_vals);
+    dim3 block_w(32, 16);
+    k_dflash2_selector_walk_dmeta<<<1, block_w, 0, s>>>(
+        (const uint8_t*)sel_prev_q8, (const uint8_t*)sel_next_q8,
+        gate, cand_ids, cand_vals, d_meta, draft_out,
+        n_draft, top_k, rank
+    );
+    return (int)cudaGetLastError();
 }
 
 } // extern "C"

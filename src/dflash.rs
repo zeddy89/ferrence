@@ -60,6 +60,7 @@ pub struct DFlash2Drafter {
     pub causal: bool,
     pub max_ctx: usize,
     pub n_vocab: usize,
+    pub draft_vocab: usize,
     // Weights (all on Stage 1 = RTX 5080!)
     tok_embd_copy: DevBuf,
     tok_embd_dtype: GgmlType,
@@ -98,6 +99,9 @@ pub struct DFlash2Drafter {
     part_vals: DevBuf,    // [7 * 512] f32
     cand_ids: DevBuf,     // [7 * 16] i32
     cand_vals: DevBuf,    // [7 * 16] f32
+    d_meta: DevBuf,       // [3] i32 = {pos_start, ctx_len, anchor_tok}
+    meta_host: PinnedHostBuf,
+    graph_draft: *mut c_void,
     pub ctx_len: usize,
 }
 
@@ -109,6 +113,7 @@ impl DFlash2Drafter {
         max_ctx: usize,
         max_batch: usize,
         n_vocab: usize,
+        draft_vocab: usize,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let g = GgufModel::open(dflash_path, None)?;
@@ -189,6 +194,7 @@ impl DFlash2Drafter {
             dev, target_layers, block_size, mask_token_id,
             n_layer, embd, n_ff, n_head, n_kv, head_dim, rope_base, rms_eps,
             conv_kern, conv_group, sel_rank, sel_top_k, swa_window, causal, max_ctx, n_vocab,
+            draft_vocab: if draft_vocab > 0 && draft_vocab < n_vocab { draft_vocab } else { n_vocab },
             tok_embd_copy, tok_embd_dtype, fc_w, enc_norm, output_norm, sel_hidden, sel_prev, sel_next, layers,
             inp_g: f(max_batch * embd),
             inp_g_norm: f(max_batch * embd),
@@ -217,6 +223,9 @@ impl DFlash2Drafter {
             part_vals: f(n_draft * 512),
             cand_ids: f(n_draft * sel_top_k),
             cand_vals: f(n_draft * sel_top_k),
+            d_meta: DevBuf::alloc_zero(dev, 3 * 4),
+            meta_host: PinnedHostBuf::alloc(3 * 4),
+            graph_draft: std::ptr::null_mut(),
             ctx_len: 0,
         })
     }
@@ -254,6 +263,104 @@ impl DFlash2Drafter {
         self.ctx_len = pos_start + m;
     }
 
+    pub fn capture_draft_graph(
+        &mut self,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) {
+        let t0 = Instant::now();
+        let b = self.block_size as c_int;
+        let n_draft = (self.block_size - 1) as c_int;
+        let embd = self.embd as c_int;
+        let n_ff = self.n_ff as c_int;
+        let q_dim = (self.n_head * self.head_dim) as c_int;
+        let kv_dim = (self.n_kv * self.head_dim) as c_int;
+        let dyn_dim = (2 * self.conv_kern * (self.embd / self.conv_group)) as c_int;
+        let dv = self.draft_vocab as c_int;
+
+        let mut g: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            cuda_check(fc_set_device(self.dev), "df cap set_dev");
+            cuda_check(fc_stream_sync(stream), "df cap sync");
+            cuda_check(fc_stream_begin_capture(stream), "df cap beg");
+
+            cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df cap h2d toks");
+            cuda_check(fc_memcpy_h2d_async(self.d_meta.ptr, self.meta_host.ptr, 3 * 4, stream), "df cap h2d meta");
+            cuda_check(fc_embed_lookup_plain(
+                self.tok_embd_copy.ptr, self.tok_embd_dtype as c_int,
+                self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
+            ), "df cap embd");
+
+            for lw in &self.layers {
+                cuda_check(fc_rms_norm_f32(self.inp_l.as_f32(), lw.attn_norm.f32_ptr(), self.h_norm.as_f32_mut(), b, embd, self.rms_eps, stream), "df cap anorm");
+                cuda_check(fc_gemv(lw.attn_conv_proj.ptr(), lw.attn_conv_proj.dt(), self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df cap aconv_p");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
+                ), "df cap aconv0");
+
+                cuda_check(fc_quantize_q8_1(self.h_conv.as_f32(), self.qx_tmp.ptr, b, embd, stream), "df cap q_hc");
+                cuda_check(fc_gemv_q8_1(lw.wq.ptr(), lw.wq.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.q_buf.as_f32_mut(), b, q_dim, embd, stream), "df cap wq");
+                cuda_check(fc_gemv_q8_1(lw.wk.ptr(), lw.wk.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.k_buf.as_f32_mut(), b, kv_dim, embd, stream), "df cap wk");
+                cuda_check(fc_gemv_q8_1(lw.wv.ptr(), lw.wv.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.v_buf.as_f32_mut(), b, kv_dim, embd, stream), "df cap wv");
+
+                cuda_check(fc_dflash_qk_norm_rope_dmeta(
+                    self.q_buf.as_f32_mut(), self.k_buf.as_f32_mut(), lw.q_norm.f32_ptr(), lw.k_norm.f32_ptr(),
+                    b, self.d_meta.as_i32(), self.n_head as c_int, self.n_kv as c_int, self.head_dim as c_int,
+                    self.rope_base, self.rms_eps, stream,
+                ), "df cap qk_rope");
+                cuda_check(fc_dflash_gqa_attn_dmeta(
+                    self.q_buf.as_f32(), lw.k_cache.ptr, lw.v_cache.ptr,
+                    self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.as_f32_mut(),
+                    b, self.d_meta.as_i32(), self.max_ctx as c_int, self.swa_window as c_int,
+                    self.n_head as c_int, self.n_kv as c_int, if self.causal { 1 } else { 0 }, stream,
+                ), "df cap attn");
+                cuda_check(fc_gemv(lw.wo.ptr(), lw.wo.dt(), self.attn_ctx.as_f32(), self.attn_out.as_f32_mut(), b, embd, q_dim, stream), "df cap wo");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.attn_out.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 1, stream,
+                ), "df cap aconv1");
+                cuda_check(fc_add_inplace_f32(self.inp_l.as_f32_mut(), self.h_conv.as_f32(), b * embd, stream), "df cap add1");
+
+                cuda_check(fc_rms_norm_f32(self.inp_l.as_f32(), lw.ffn_norm.f32_ptr(), self.h_norm.as_f32_mut(), b, embd, self.rms_eps, stream), "df cap fnorm");
+                cuda_check(fc_gemv(lw.ffn_conv_proj.ptr(), lw.ffn_conv_proj.dt(), self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df cap fconv_p");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
+                ), "df cap fconv0");
+                cuda_check(fc_dense_gate_up_swiglu(
+                    lw.ffn_gate.ptr(), lw.ffn_gate.dt(), lw.ffn_up.ptr(), lw.ffn_up.dt(),
+                    self.h_conv.as_f32(), self.ffn_h.as_f32_mut(), b, n_ff, embd, stream,
+                ), "df cap ffn_gu");
+                cuda_check(fc_gemv(lw.ffn_down.ptr(), lw.ffn_down.dt(), self.ffn_h.as_f32(), self.ffn_out.as_f32_mut(), b, embd, n_ff, stream), "df cap ffn_d");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.ffn_out.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 1, stream,
+                ), "df cap fconv1");
+                cuda_check(fc_add_inplace_f32(self.inp_l.as_f32_mut(), self.h_conv.as_f32(), b * embd, stream), "df cap add2");
+            }
+
+            let inp_pos1 = self.inp_l.as_f32().add(self.embd);
+            let embd_pos1 = self.embd_out.as_f32_mut();
+            cuda_check(fc_rms_norm_f32(inp_pos1, self.output_norm.f32_ptr(), embd_pos1, n_draft, embd, self.rms_eps, stream), "df cap out_norm");
+            cuda_check(fc_gemv(target_lm_head_ptr, target_lm_head_dt, embd_pos1, self.logits_7.as_f32_mut(), n_draft, dv, embd, stream), "df cap lm_head");
+            cuda_check(fc_gemv(self.sel_hidden.ptr(), self.sel_hidden.dt(), embd_pos1, self.sel_gate.as_f32_mut(), n_draft, self.sel_rank as c_int, embd, stream), "df cap sel_hid");
+            cuda_check(fc_dflash2_select_draft_dmeta(
+                self.logits_7.as_f32(), self.sel_prev.ptr(), self.sel_next.ptr(), self.sel_gate.as_f32(),
+                self.d_meta.as_i32(),
+                self.part_ids.as_i32_mut(), self.part_vals.as_f32_mut(),
+                self.cand_ids.as_i32_mut(), self.cand_vals.as_f32_mut(),
+                self.draft_out.as_i32_mut(),
+                n_draft, dv, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
+            ), "df cap select");
+            cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 4, stream), "df cap d2h");
+            cuda_check(fc_stream_end_capture(stream, &mut g), "df cap end");
+        }
+        self.graph_draft = g;
+        println!("Captured static DFlash2 Draft CUDA Graph (draft_vocab={}) in {:.2} ms", self.draft_vocab, t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
     /// Run 5-layer DFlash2 denoising on `[anchor, MASK x 7]` + shared `output.weight` + GPU selector walk -> returns 7 draft tokens!
     pub fn draft_block(
         &mut self,
@@ -263,6 +370,23 @@ impl DFlash2Drafter {
         target_lm_head_dt: c_int,
         stream: *mut c_void,
     ) -> [i32; 7] {
+        if !self.graph_draft.is_null() {
+            unsafe {
+                let hp = self.blk_toks_host.ptr as *mut i32;
+                *hp = anchor_tok;
+                for i in 1..self.block_size { *hp.add(i) = self.mask_token_id; }
+                let mp = self.meta_host.ptr as *mut i32;
+                *mp.add(0) = pos_start as i32;
+                *mp.add(1) = self.ctx_len as i32;
+                *mp.add(2) = anchor_tok;
+                cuda_check(fc_set_device(self.dev), "df gl set_dev");
+                cuda_check(fc_graph_launch(self.graph_draft, stream), "df gl launch");
+                cuda_check(fc_stream_sync(stream), "df gl sync");
+                let mut res = [0i32; 7];
+                std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
+                return res;
+            }
+        }
         let b = self.block_size as c_int; // 8
         let n_draft = (self.block_size - 1) as c_int; // 7
         let embd = self.embd as c_int;
@@ -341,7 +465,7 @@ impl DFlash2Drafter {
             cuda_check(fc_rms_norm_f32(inp_pos1, self.output_norm.f32_ptr(), embd_pos1, n_draft, embd, self.rms_eps, stream), "df out_norm");
 
             // Shared target LM head on 7 positions (single-weight-read Q6_K tile!)
-            cuda_check(fc_gemv(target_lm_head_ptr, target_lm_head_dt, embd_pos1, self.logits_7.as_f32_mut(), n_draft, self.n_vocab as c_int, embd, stream), "df lm_head");
+            cuda_check(fc_gemv(target_lm_head_ptr, target_lm_head_dt, embd_pos1, self.logits_7.as_f32_mut(), n_draft, self.draft_vocab as c_int, embd, stream), "df lm_head");
             // Selector hidden gate [7, 256]
             cuda_check(fc_gemv(self.sel_hidden.ptr(), self.sel_hidden.dt(), embd_pos1, self.sel_gate.as_f32_mut(), n_draft, self.sel_rank as c_int, embd, stream), "df sel_hid");
             // Exact top-16 + 7-step bigram lattice walk on GPU -> 7 int32 draft IDs!
@@ -351,7 +475,7 @@ impl DFlash2Drafter {
                 self.part_ids.as_i32_mut(), self.part_vals.as_f32_mut(),
                 self.cand_ids.as_i32_mut(), self.cand_vals.as_f32_mut(),
                 self.draft_out.as_i32_mut(),
-                n_draft, self.n_vocab as c_int, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
+                n_draft, self.draft_vocab as c_int, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df select");
 
             cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 4, stream), "df d2h draft");
@@ -359,6 +483,17 @@ impl DFlash2Drafter {
             let mut res = [0i32; 7];
             std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
             res
+        }
+    }
+}
+
+impl Drop for DFlash2Drafter {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.graph_draft.is_null() {
+                let _ = fc_set_device(self.dev);
+                let _ = fc_graph_exec_destroy(self.graph_draft);
+            }
         }
     }
 }

@@ -356,6 +356,13 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub fn reset(&mut self) {
+        // Sync non-blocking s0/s1 streams so any trailing async rollback finishes before cudaMemset!
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "rst dev0");
+            cuda_check(fc_stream_sync(self.s0.stream), "rst sync0");
+            cuda_check(fc_set_device(self.weights.stage1_dev), "rst dev1");
+            cuda_check(fc_stream_sync(self.s1.stream), "rst sync1");
+        }
         self.history_tokens.clear();
         self.pos = 0;
         cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "set_dev s0");
@@ -1073,10 +1080,8 @@ impl<'a> Qwen4Engine<'a> {
                     ), "rb gdn_rep1");
                 }
             }
-            cuda_check(fc_set_device(self.weights.stage0_dev), "rb sync0 dev");
-            cuda_check(fc_stream_sync(self.s0.stream), "rb sync0");
-            cuda_check(fc_set_device(self.weights.stage1_dev), "rb sync1 dev");
-            cuda_check(fc_stream_sync(self.s1.stream), "rb sync1");
+            // V7E: Zero-sync async rollback! Stage0 runs in parallel with Stage1 rb + inject_context + draft_block!
+            // Both s0.stream and s1.stream are strict FIFO streams, so subsequent launches wait automatically on GPU.
         }
     }
 
