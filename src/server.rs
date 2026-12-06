@@ -1,3 +1,4 @@
+use crate::dflash::DFlash2Drafter;
 use crate::engine::Qwen4Engine;
 use crate::tokenizer::BpeTokenizer;
 use anyhow::Result;
@@ -168,7 +169,7 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-pub fn serve(addr: &str, eng: &mut Qwen4Engine, tok: &BpeTokenizer) -> Result<()> {
+pub fn serve(addr: &str, eng: &mut Qwen4Engine, tok: &BpeTokenizer, mut dflash: Option<&mut DFlash2Drafter>) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     println!("Ferrence OpenAI HTTP/SSE server listening on http://{addr}");
     println!("  Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions");
@@ -252,7 +253,115 @@ pub fn serve(addr: &str, eng: &mut Qwen4Engine, tok: &BpeTokenizer) -> Result<()
         eng.reset();
         let prompt_ids = tok.encode(&prompt);
         let need_logits = temp > 1e-5;
+        let use_df = dflash.is_some() && !need_logits;
         let t_pre = Instant::now();
+
+        if use_df {
+            let df = dflash.as_deref_mut().unwrap();
+            df.reset();
+            let (lm_ptr, lm_dt) = eng.lm_head_info();
+            let s1_stream = eng.stage1_stream();
+            let mut off = 0usize;
+            let mut next_tok = 0i32;
+            while off < prompt_ids.len() {
+                let end = (off + 64).min(prompt_ids.len());
+                let pos0 = eng.pos;
+                let out = match eng.forward_dflash_step(&prompt_ids[off..end], false, false) {
+                    Ok(v) => v,
+                    Err(e) => { write_json(&mut stream, "500 Internal Server Error", &format!(r#"{{"error":"{e}"}}"#)); break; }
+                };
+                df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
+                next_tok = out[0];
+                off = end;
+            }
+            let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+            let req_id = format!("ferrence-{now}");
+            if is_stream {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Access-Control-Allow-Origin: *
+Connection: close
+
+");
+                let _ = stream.flush();
+            }
+            let mut full_text = String::new();
+            let mut gen_count = 0usize;
+            let t_dec = Instant::now();
+
+            let eos_id = eng.hp.eos_token_id;
+            let mut emit_tok = |t: i32, gc: &mut usize, st: &mut TcpStream| -> bool {
+                if t == eos_id || t == 248046 || t == 248044 { return false; }
+                let piece = tok.decode_token(t);
+                *gc += 1;
+                if is_stream {
+                    let chunk = if is_chat {
+                        serde_json::json!({"id": req_id, "object": "chat.completion.chunk", "created": now, "model": model_name, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": serde_json::Value::Null}]})
+                    } else {
+                        serde_json::json!({"id": req_id, "object": "text_completion", "created": now, "model": model_name, "choices": [{"index": 0, "text": piece, "finish_reason": serde_json::Value::Null}]})
+                    };
+                    if st.write_all(format!("data: {chunk}
+
+").as_bytes()).is_err() { return false; }
+                    let _ = st.flush();
+                } else {
+                    full_text.push_str(&piece);
+                }
+                true
+            };
+
+            let mut alive = emit_tok(next_tok, &mut gen_count, &mut stream);
+            while alive && gen_count < max_tokens && eng.pos + 8 <= eng.max_ctx {
+                let pos0 = eng.pos;
+                let drafts = df.draft_block(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                let mut block = [0i32; 8];
+                block[0] = next_tok;
+                block[1..8].copy_from_slice(&drafts);
+                let target_next = match eng.forward_dflash_step(&block, true, true) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let mut n_match = 0usize;
+                for i in 0..7 {
+                    if target_next[i] == drafts[i] { n_match += 1; } else { break; }
+                }
+                let n_commit = n_match + 1;
+                eng.rollback_verify(8, n_commit);
+                df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
+                for i in 0..n_commit {
+                    if gen_count >= max_tokens { alive = false; break; }
+                    if !emit_tok(target_next[i], &mut gen_count, &mut stream) { alive = false; break; }
+                }
+                next_tok = target_next[n_commit - 1];
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let tps = if gen_count > 1 { (gen_count - 1) as f64 / dec_s } else { 0.0 };
+            println!("[HTTP DFlash2] {} {} | prompt={} ({:.1}ms) gen={} ({:.2} tok/s)", method, path, prompt_ids.len(), pre_ms, gen_count, tps);
+            if is_stream {
+                let done_chunk = if is_chat {
+                    serde_json::json!({"id": req_id, "object": "chat.completion.chunk", "created": now, "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "timings": {"prompt_ms": pre_ms, "predicted_per_second": tps}})
+                } else {
+                    serde_json::json!({"id": req_id, "object": "text_completion", "created": now, "model": model_name, "choices": [{"index": 0, "text": "", "finish_reason": "stop"}], "timings": {"prompt_ms": pre_ms, "predicted_per_second": tps}})
+                };
+                let _ = stream.write_all(format!("data: {done_chunk}
+
+data: [DONE]
+
+").as_bytes());
+                let _ = stream.flush();
+            } else {
+                let usage = Usage { prompt_tokens: prompt_ids.len(), completion_tokens: gen_count, total_tokens: prompt_ids.len() + gen_count };
+                let resp = if is_chat {
+                    serde_json::json!({"id": req_id, "object": "chat.completion", "created": now, "model": model_name, "choices": [{"index": 0, "message": {"role": "assistant", "content": full_text}, "finish_reason": "stop"}], "usage": usage, "timings": {"prompt_ms": pre_ms, "predicted_per_second": tps}})
+                } else {
+                    serde_json::json!({"id": req_id, "object": "text_completion", "created": now, "model": model_name, "choices": [{"index": 0, "text": full_text, "finish_reason": "stop"}], "usage": usage, "timings": {"prompt_ms": pre_ms, "predicted_per_second": tps}})
+                };
+                write_json(&mut stream, "200 OK", &resp.to_string());
+            }
+            continue;
+        }
+
         let (greedy_tok, logits_opt) = match eng.prefill(&prompt_ids, need_logits) {
             Ok(r) => r,
             Err(e) => {

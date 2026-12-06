@@ -680,10 +680,7 @@ int fc_dflash2_select_draft(
     return (int)cudaGetLastError();
 }
 
-int fc_argmax_batch_f32(const float* logits, int32_t* out_ids, int M, int n_vocab, void* stream) {
-    k_argmax_batch_f32<<<M, 256, 0, (cudaStream_t)stream>>>(logits, out_ids, n_vocab);
-    return (int)cudaGetLastError();
-}
+// fc_argmax_batch_f32 moved to cuda/qwen4_ops.cu (64-CTA 2-stage parallel)
 
 int fc_conv_state_advance(
     float* conv_state, const float* saved, int n_commit, int dim, int hist, int stride, void* stream

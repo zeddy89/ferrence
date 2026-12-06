@@ -373,6 +373,10 @@ int fc_argmax_batch_f32(const float* logits, int32_t* out_ids, int M, int n_voca
 int fc_conv_state_advance(float* conv_state, const float* saved, int n_commit, int dim, int hist, int stride, void* stream);
 int fc_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);
 
+
+int fc_attn_prep_qk_store_kv_dpos_m(const float* q_full, const float* k_in, const float* v_in, const float* q_norm, const float* k_norm, float* q_out, float* gate_out, void* k_cache_f16, void* v_cache_f16, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, int rope_dim, float rope_base, float eps, void* stream);
+int fc_attn_gqa_causal_gated_dpos_m(const float* q, const float* gate, const void* k_cache_f16, const void* v_cache_f16, float* out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream);
+
 #ifdef __cplusplus
 }
 #endif

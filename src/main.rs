@@ -122,7 +122,12 @@ fn main() -> Result<()> {
     };
     let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, reverse_stages)?;
     if let Some(ref addr) = args.serve {
-        return server::serve(addr, &mut eng, &tok);
+        if let Some(ref df_path) = args.dflash {
+            let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab)?;
+            eng.enable_dflash_verify(df.target_layers.clone());
+            return server::serve(addr, &mut eng, &tok, Some(&mut df));
+        }
+        return server::serve(addr, &mut eng, &tok, None);
     }
     if args.bench_m8 {
         let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];

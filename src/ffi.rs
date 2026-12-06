@@ -260,6 +260,9 @@ extern "C" {
     pub fn fc_conv_state_advance(conv_state: *mut f32, saved: *const f32, n_commit: c_int, dim: c_int, hist: c_int, stride: c_int, stream: *mut c_void) -> c_int;
     pub fn fc_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
 
+        pub fn fc_attn_prep_qk_store_kv_dpos_m(q_full: *const f32, k_in: *const f32, v_in: *const f32, q_norm: *const f32, k_norm: *const f32, q_out: *mut f32, gate_out: *mut f32, k_cache_f16: *mut c_void, v_cache_f16: *mut c_void, d_pos: *const i32, m: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int, rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void) -> c_int;
+    pub fn fc_attn_gqa_causal_gated_dpos_m(q: *const f32, gate: *const f32, k_cache_f16: *const c_void, v_cache_f16: *const c_void, out: *mut f32, d_pos: *const i32, m: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int, stream: *mut c_void) -> c_int;
+
     pub fn fc_argmax_f32(
         logits: *const f32, out_idx: *mut i32, n_vocab: c_int,
         stream: *mut c_void,
