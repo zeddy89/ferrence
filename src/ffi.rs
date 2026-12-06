@@ -1,0 +1,261 @@
+#![allow(dead_code)]
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_int, c_void};
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct FerrenceDeviceInfo {
+    pub device_id: c_int,
+    pub name: [c_char; 128],
+    pub sm_major: c_int,
+    pub sm_minor: c_int,
+    pub multi_processor_count: c_int,
+    pub total_mem_bytes: usize,
+    pub free_mem_bytes: usize,
+    pub l2_cache_bytes: usize,
+    pub persisting_l2_max_bytes: usize,
+}
+
+impl FerrenceDeviceInfo {
+    pub fn name_str(&self) -> String {
+        unsafe { CStr::from_ptr(self.name.as_ptr()) }.to_string_lossy().into_owned()
+    }
+}
+
+extern "C" {
+    pub fn fc_device_count() -> c_int;
+    pub fn fc_device_info(dev: c_int, out: *mut FerrenceDeviceInfo) -> c_int;
+    pub fn fc_set_device(dev: c_int) -> c_int;
+    pub fn fc_malloc(ptr: *mut *mut c_void, bytes: usize) -> c_int;
+    pub fn fc_free(ptr: *mut c_void) -> c_int;
+    pub fn fc_malloc_host(ptr: *mut *mut c_void, bytes: usize) -> c_int;
+    pub fn fc_free_host(ptr: *mut c_void) -> c_int;
+    pub fn fc_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    pub fn fc_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    pub fn fc_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    pub fn fc_memset(dst: *mut c_void, val: c_int, bytes: usize) -> c_int;
+    pub fn fc_stream_create(stream: *mut *mut c_void) -> c_int;
+    pub fn fc_stream_destroy(stream: *mut c_void) -> c_int;
+    pub fn fc_stream_sync(stream: *mut c_void) -> c_int;
+    pub fn fc_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+    pub fn fc_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+    pub fn fc_memset_async(dst: *mut c_void, val: c_int, bytes: usize, stream: *mut c_void) -> c_int;
+    pub fn fc_device_sync() -> c_int;
+    pub fn fc_last_error_string() -> *const c_char;
+
+    pub fn fc_gemv(
+        w: *const c_void, ggml_type: c_int,
+        x: *const f32, y: *mut f32,
+        m: c_int, n: c_int, k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_moe_gate_up_swiglu(
+        w_gate: *const c_void, gate_type: c_int,
+        w_up: *const c_void, up_type: c_int,
+        x: *const f32, expert_ids: *const i32,
+        h_out: *mut f32,
+        m: c_int, top_k: c_int, inter: c_int, k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_moe_down_combine(
+        w_down: *const c_void, down_type: c_int,
+        h_in: *const f32, expert_ids: *const i32, expert_weights: *const f32,
+        shexp_out: *const f32, shexp_gate_w: *const f32, cur_x: *const f32,
+        y_out: *mut f32,
+        m: c_int, top_k: c_int, n: c_int, inter: c_int, k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_dense_gate_up_swiglu(
+        w_gate: *const c_void, gate_type: c_int,
+        w_up: *const c_void, up_type: c_int,
+        x: *const f32, h_out: *mut f32,
+        m: c_int, inter: c_int, k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_embed_lookup_hc(
+        tok_embd: *const c_void, dtype: c_int,
+        token_ids: *const i32, res_hc: *mut f32,
+        m: c_int, embd: c_int, hc: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_hc_norm(
+        res_hc: *const f32, w_norm: *const f32, xn_out: *mut f32,
+        m: c_int, embd: c_int, hc: c_int, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_hc_scale_silu_split(
+        lo_inject: *const f32, lo_out: *mut f32, inject_out: *mut f32,
+        m: c_int, lr: c_int, hc: c_int, has_inject: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_hc_pre_mix(
+        xn: *const f32, gate: *const f32, mixed: *mut f32,
+        m: c_int, embd: c_int, hc: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_hc_combine(
+        res_hc: *mut f32, block_out: *const f32, inject: *const f32,
+        m: c_int, embd: c_int, hc: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_ple_gate_norm(
+        key_in: *const f32, val_in: *const f32, res_hc: *const f32,
+        w_norm_key: *const f32, w_norm_qry: *const f32, w_norm_conv: *const f32,
+        gated_out: *mut f32, normed_out: *mut f32,
+        m: c_int, embd: c_int, hc: c_int, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_ple_dilated_conv_add(
+        res_hc: *mut f32, gated: *const f32, normed: *const f32,
+        w_conv_f16: *const c_void, ple_conv_state: *mut f32,
+        m: c_int, hc_dim: c_int, kern: c_int, dil: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_gdn_conv_silu_l2(
+        qkv_z: *const f32, conv_w: *const f32, conv_state: *mut f32, qkv_out: *mut f32,
+        m: c_int, qkv_dim: c_int, total_qkvz_dim: c_int,
+        n_k_heads: c_int, head_dim: c_int, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_gdn_beta_alpha(
+        ba: *const f32, ssm_dt: *const f32, ssm_a: *const f32,
+        beta_out: *mut f32, gate_out: *mut f32,
+        m: c_int, n_v_heads: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_gdn_recurrence(
+        qkv_conv: *const f32, gate: *const f32, beta: *const f32,
+        state: *mut f32, out: *mut f32,
+        m: c_int, n_k_heads: c_int, n_v_heads: c_int, head_dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_gdn_norm_sigmoid_gate(
+        gdn_out: *const f32, qkv_z: *const f32, ssm_norm: *const f32, out: *mut f32,
+        m: c_int, n_v_heads: c_int, head_dim: c_int, z_offset: c_int, qkvz_stride: c_int, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_attn_prep_qk_store_kv(
+        q_full: *const f32, k_in: *const f32, v_in: *const f32,
+        q_norm: *const f32, k_norm: *const f32,
+        q_out: *mut f32, gate_out: *mut f32,
+        k_cache_f16: *mut c_void, v_cache_f16: *mut c_void,
+        m: c_int, pos_start: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        rope_dim: c_int, rope_base: f32, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_attn_gqa_causal_gated(
+        q: *const f32, gate: *const f32,
+        k_cache_f16: *const c_void, v_cache_f16: *const c_void,
+        out: *mut f32,
+        m: c_int, pos_start: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_moe_router_topk(
+        logits: *const f32, expert_ids: *mut i32, expert_weights: *mut f32,
+        m: c_int, n_expert: c_int, top_k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+        pub fn fc_event_create(ev: *mut *mut c_void) -> c_int;
+    pub fn fc_event_destroy(ev: *mut c_void) -> c_int;
+    pub fn fc_event_record(ev: *mut c_void, stream: *mut c_void) -> c_int;
+    pub fn fc_event_sync(ev: *mut c_void) -> c_int;
+    pub fn fc_event_elapsed_ms(start: *mut c_void, end: *mut c_void) -> f32;
+
+    pub fn fc_argmax_f32(
+        logits: *const f32, out_idx: *mut i32, n_vocab: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+}
+
+pub fn cuda_check(rc: c_int, ctx: &str) {
+    if rc != 0 {
+        let msg = unsafe { CStr::from_ptr(fc_last_error_string()) }.to_string_lossy();
+        panic!("CUDA error in {ctx}: rc={rc} ({msg})");
+    }
+}
+
+pub struct DevBuf {
+    pub dev: c_int,
+    pub ptr: *mut c_void,
+    pub bytes: usize,
+}
+
+impl DevBuf {
+    pub fn alloc(dev: c_int, bytes: usize) -> Self {
+        cuda_check(unsafe { fc_set_device(dev) }, "set_device");
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let alloc_bytes = bytes.max(16);
+        cuda_check(unsafe { fc_malloc(&mut ptr, alloc_bytes) }, "fc_malloc");
+        Self { dev, ptr, bytes }
+    }
+
+    pub fn alloc_zero(dev: c_int, bytes: usize) -> Self {
+        let b = Self::alloc(dev, bytes);
+        cuda_check(unsafe { fc_memset(b.ptr, 0, b.bytes.max(16)) }, "fc_memset");
+        b
+    }
+
+    pub fn upload(dev: c_int, data: &[u8]) -> Self {
+        let b = Self::alloc(dev, data.len());
+        cuda_check(
+            unsafe { fc_memcpy_h2d(b.ptr, data.as_ptr() as *const c_void, data.len()) },
+            "fc_memcpy_h2d",
+        );
+        b
+    }
+
+    pub fn as_f32(&self) -> *const f32 { self.ptr as *const f32 }
+    pub fn as_f32_mut(&self) -> *mut f32 { self.ptr as *mut f32 }
+    pub fn as_i32(&self) -> *const i32 { self.ptr as *const i32 }
+    pub fn as_i32_mut(&self) -> *mut i32 { self.ptr as *mut i32 }
+}
+
+impl Drop for DevBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = fc_set_device(self.dev);
+                let _ = fc_free(self.ptr);
+            }
+        }
+    }
+}
+
+pub struct PinnedHostBuf {
+    pub ptr: *mut c_void,
+    pub bytes: usize,
+}
+
+impl PinnedHostBuf {
+    pub fn alloc(bytes: usize) -> Self {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_malloc_host(&mut ptr, bytes.max(16)) }, "fc_malloc_host");
+        Self { ptr, bytes }
+    }
+}
+
+impl Drop for PinnedHostBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { let _ = fc_free_host(self.ptr); }
+        }
+    }
+}

@@ -1,0 +1,1 @@
+{"run":"V1","desc":"Dual-GPU pipeline bring-up (RTX 5080 0..23 + RTX 4080 23..40+head), naive 1-warp/row GEMV, exact FP32 activations","median_tps":92.07,"ms_per_tok":10.86,"prefill_tps":281.7,"load_s":2.44,"parity_cos_vs_llama_cuda":0.9956,"parity_fp32_l0":"71.1542 vs 71.1540","stage0_ms":6.067,"hop_ms":0.024,"stage1_ms":5.733}

@@ -1,0 +1,257 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    int device_id;
+    char name[128];
+    int sm_major;
+    int sm_minor;
+    int multi_processor_count;
+    size_t total_mem_bytes;
+    size_t free_mem_bytes;
+    size_t l2_cache_bytes;
+    size_t persisting_l2_max_bytes;
+} FerrenceDeviceInfo;
+
+// Runtime wrappers
+int fc_device_count(void);
+int fc_device_info(int dev, FerrenceDeviceInfo* out);
+int fc_set_device(int dev);
+int fc_malloc(void** ptr, size_t bytes);
+int fc_free(void* ptr);
+int fc_malloc_host(void** ptr, size_t bytes);
+int fc_free_host(void* ptr);
+int fc_memcpy_h2d(void* dst, const void* src, size_t bytes);
+int fc_memcpy_d2h(void* dst, const void* src, size_t bytes);
+int fc_memcpy_d2d(void* dst, const void* src, size_t bytes);
+int fc_memset(void* dst, int val, size_t bytes);
+int fc_stream_create(void** stream);
+int fc_stream_destroy(void* stream);
+int fc_stream_sync(void* stream);
+int fc_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream);
+int fc_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream);
+int fc_memset_async(void* dst, int val, size_t bytes, void* stream);
+int fc_device_sync(void);
+const char* fc_last_error_string(void);
+
+// Quantized GEMV / small-M GEMM: y[M, N] = x[M, K] @ W[N, K]^T
+// ggml_type: 0=F32, 1=F16, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K, 20=IQ4_NL, 30=BF16
+int fc_gemv(
+    const void* W, int ggml_type,
+    const float* x, float* y,
+    int M, int N, int K,
+    void* stream
+);
+
+// Fused MoE top-K gate + up + SwiGLU:
+// h[M, top_k, inter] = silu(W_gate[exp] @ x[t]) * (W_up[exp] @ x[t])
+int fc_moe_gate_up_swiglu(
+    const void* W_gate, int gate_type,
+    const void* W_up, int up_type,
+    const float* x,
+    const int32_t* expert_ids,
+    float* h_out,
+    int M, int top_k, int inter, int K,
+    void* stream
+);
+
+// Fused MoE down projection + weighted reduction + shared expert gated add:
+// y[M, N] = sum_{k=0..top_k-1} w[t,k] * (W_down[exp_k] @ h[t,k]) + shexp_out[t] * sigmoid(dot(shexp_gate_w, x[t]))
+int fc_moe_down_combine(
+    const void* W_down, int down_type,
+    const float* h_in,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const float* shexp_out,
+    const float* shexp_gate_w, // F32 [K]
+    const float* cur_x,        // F32 [M, K]
+    float* y_out,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+);
+
+// Fused shared-expert SwiGLU: h[M, inter] = silu(W_gate @ x) * (W_up @ x)
+int fc_dense_gate_up_swiglu(
+    const void* W_gate, int gate_type,
+    const void* W_up, int up_type,
+    const float* x,
+    float* h_out,
+    int M, int inter, int K,
+    void* stream
+);
+
+// Token embedding lookup -> replicate across hc streams into res_hc[M, hc, embd]
+int fc_embed_lookup_hc(
+    const void* tok_embd, int dtype,
+    const int32_t* token_ids,
+    float* res_hc,
+    int M, int embd, int hc,
+    void* stream
+);
+
+// Hyper-Connections ops
+int fc_hc_norm(
+    const float* res_hc, // [M, hc, embd]
+    const float* w_norm, // [hc, embd]
+    float* xn_out,       // [M, hc * embd]
+    int M, int embd, int hc, float eps,
+    void* stream
+);
+
+// Scale lo_inject[M, lr + (has_inject?hc:0)] by 1/hc, split into contiguous lo_out[M, lr] (with SiLU) and inject_out[M, hc]
+int fc_hc_scale_silu_split(
+    const float* lo_inject,
+    float* lo_out,
+    float* inject_out, // nullable when has_inject == 0
+    int M, int lr, int hc, int has_inject,
+    void* stream
+);
+
+// mixed[M, embd] = (1/hc) * sum_c xn[M, c, embd] * sigmoid(gate[M, c, embd])
+int fc_hc_pre_mix(
+    const float* xn,
+    const float* gate,
+    float* mixed,
+    int M, int embd, int hc,
+    void* stream
+);
+
+// res_hc[t, c, d] += block_out[t, d] * (2 * sigmoid(inject[t, c]))
+int fc_hc_combine(
+    float* res_hc,
+    const float* block_out,
+    const float* inject, // contiguous [M, hc]
+    int M, int embd, int hc,
+    void* stream
+);
+
+// PLE Layer 1 ops
+// Step 1: grouped RMSNorm on key & res_hc, signed-sqrt gate, gated = val * gate, grouped RMSNorm on gated -> normed
+int fc_ple_gate_norm(
+    const float* key_in,      // [M, hc, embd]
+    const float* val_in,      // [M, embd]
+    const float* res_hc,      // [M, hc, embd]
+    const float* w_norm_key,  // [hc, embd]
+    const float* w_norm_qry,  // [hc, embd]
+    const float* w_norm_conv, // [hc, embd]
+    float* gated_out,         // [M, hc, embd]
+    float* normed_out,        // [M, hc, embd]
+    int M, int embd, int hc, float eps,
+    void* stream
+);
+
+// Step 2: dilated depthwise causal conv (kern=4, dil=3, hist=9) + silu + res_hc += gated + conv_out
+int fc_ple_dilated_conv_add(
+    float* res_hc,            // [M, hc_dim] in/out
+    const float* gated,       // [M, hc_dim]
+    const float* normed,      // [M, hc_dim]
+    const void* w_conv_f16,   // F16 [hc_dim, 4] (ne0=4, ne1=hc_dim)
+    float* ple_conv_state,    // [hc_dim, 9] in/out
+    int M, int hc_dim, int kern, int dil,
+    void* stream
+);
+
+// GDN Linear Attention ops
+// Causal depthwise conv1d (k=4) + SiLU + L2 norm on Q (16x128) & K (16x128)
+int fc_gdn_conv_silu_l2(
+    const float* qkv_z,       // [M, 12288] (first 8192 = qkv)
+    const float* conv_w,      // [8192, 4] F32 (ne0=4, ne1=8192)
+    float* conv_state,        // [8192, 3] F32 in/out
+    float* qkv_out,           // [M, 8192] F32
+    int M, int qkv_dim, int total_qkvz_dim,
+    int n_k_heads, int head_dim, float eps,
+    void* stream
+);
+
+// Beta & Alpha activation: beta = sigmoid(ba[0..32]), gate = softplus(ba[32..64] + dt) * ssm_a
+int fc_gdn_beta_alpha(
+    const float* ba,          // [M, 64]
+    const float* ssm_dt,      // [32]
+    const float* ssm_a,       // [32]
+    float* beta_out,          // [M, 32]
+    float* gate_out,          // [M, 32]
+    int M, int n_v_heads,
+    void* stream
+);
+
+// Recurrent Gated Delta Net step (state layout: [n_v_heads, head_dim (col), head_dim (row)])
+int fc_gdn_recurrence(
+    const float* qkv_conv,    // [M, 8192] (Q: 0..2048, K: 2048..4096, V: 4096..8192)
+    const float* gate,        // [M, 32]
+    const float* beta,        // [M, 32]
+    float* state,             // [32, 128, 128] in/out
+    float* out,               // [M, 4096]
+    int M, int n_k_heads, int n_v_heads, int head_dim,
+    void* stream
+);
+
+// GDN output gated norm: out[t, h, d] = rms_norm(in[t, h], ssm_norm, eps)[d] * sigmoid(qkv_z[t, 8192 + h*128 + d])
+int fc_gdn_norm_sigmoid_gate(
+    const float* gdn_out,     // [M, 4096]
+    const float* qkv_z,       // [M, 12288]
+    const float* ssm_norm,    // [128]
+    float* out,               // [M, 4096]
+    int M, int n_v_heads, int head_dim, int z_offset, int qkvz_stride, float eps,
+    void* stream
+);
+
+// Full Attention ops
+// Extract interleaved Q/gate from q_full [M, 8192], apply Q/K RMSNorm + partial half-split IMRoPE (rope_dim=64), store K/V to FP16 KV cache
+int fc_attn_prep_qk_store_kv(
+    const float* q_full,      // [M, n_head * 2 * head_dim]
+    const float* k_in,        // [M, n_head_kv * head_dim]
+    const float* v_in,        // [M, n_head_kv * head_dim]
+    const float* q_norm,      // [head_dim]
+    const float* k_norm,      // [head_dim]
+    float* q_out,             // [M, n_head * head_dim]
+    float* gate_out,          // [M, n_head * head_dim]
+    void* k_cache_f16,        // [max_ctx, n_head_kv, head_dim] F16
+    void* v_cache_f16,        // [max_ctx, n_head_kv, head_dim] F16
+    int M, int pos_start, int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps,
+    void* stream
+);
+
+// Causal GQA attention + fused sigmoid(gate) output gating
+int fc_attn_gqa_causal_gated(
+    const float* q,           // [M, n_head, head_dim]
+    const float* gate,        // [M, n_head, head_dim]
+    const void* k_cache_f16,  // [max_ctx, n_head_kv, head_dim] F16
+    const void* v_cache_f16,  // [max_ctx, n_head_kv, head_dim] F16
+    float* out,               // [M, n_head, head_dim]
+    int M, int pos_start, int n_head, int n_head_kv, int head_dim,
+    void* stream
+);
+
+// MoE Router: softmax over n_expert, select top_k, renormalize weights
+int fc_moe_router_topk(
+    const float* logits,      // [M, n_expert]
+    int32_t* expert_ids,      // [M, top_k]
+    float* expert_weights,    // [M, top_k]
+    int M, int n_expert, int top_k,
+    void* stream
+);
+
+// Fast GPU argmax over n_vocab floats -> writes single int32_t to out_idx (device ptr)
+int fc_argmax_f32(
+    const float* logits,
+    int32_t* out_idx,
+    int n_vocab,
+    void* stream
+);
+
+
+int fc_event_create(void** ev);
+int fc_event_destroy(void* ev);
+int fc_event_record(void* ev, void* stream);
+int fc_event_sync(void* ev);
+float fc_event_elapsed_ms(void* start, void* end);
+
+#ifdef __cplusplus
+}
+#endif
