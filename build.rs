@@ -8,6 +8,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=cuda/ferrence_cuda.h");
     println!("cargo:rerun-if-changed=cuda/prefill_blas_impl.cuh");
+    println!("cargo:rerun-if-changed=cuda/attn_flash.cuh");
+    println!("cargo:rerun-if-changed=cuda/dflash_attn_flash.cuh");
 
     if use_hip {
         let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
@@ -21,6 +23,7 @@ fn main() {
         ];
         println!("cargo:rerun-if-changed=hip/hip_compat.h");
         println!("cargo:rerun-if-changed=hip/quant_common.cuh");
+        println!("cargo:rerun-if-changed=hip/attn_wmma.cuh");
         let mut objs = Vec::new();
         for f in &hip_files {
             println!("cargo:rerun-if-changed={f}");

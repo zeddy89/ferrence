@@ -370,6 +370,40 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     pub fn fc_dflash_gqa_attn_dmeta_q8_1(q: *const f32, kc: *const c_void, vc: *const c_void, kb: *const f32, vb: *const f32, qx_out: *mut c_void, b: c_int, d_meta: *const i32, max_ctx: c_int, swa: c_int, nh: c_int, nkv: c_int, causal: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_attn_prep_qk_store_kv_q8(
+        q_full: *const f32, k_in: *const f32, v_in: *const f32,
+        q_norm: *const f32, k_norm: *const f32,
+        q_out: *mut f32, gate_out: *mut f32,
+        k_cache_q8: *mut c_void, v_cache_q8: *mut c_void,
+        m: c_int, pos_start: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_prep_qk_store_kv_dpos_m_q8(
+        q_full: *const f32, k_in: *const f32, v_in: *const f32,
+        q_norm: *const f32, k_norm: *const f32,
+        q_out: *mut f32, gate_out: *mut f32,
+        k_cache_q8: *mut c_void, v_cache_q8: *mut c_void,
+        d_pos: *const i32, m: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_gqa_causal_gated_kvq8(
+        q: *const f32, gate: *const f32,
+        k_cache_q8: *const c_void, v_cache_q8: *const c_void,
+        out: *mut f32, m: c_int, pos_start: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_gqa_causal_gated_dpos_m_kvq8(
+        q: *const f32, gate: *const f32,
+        k_cache_q8: *const c_void, v_cache_q8: *const c_void,
+        out: *mut f32, d_pos: *const i32, m: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_gqa_causal_gated_q8_1_kvq8(
+        q: *const f32, gate: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void,
+        qx_out: *mut c_void, m: c_int, pos_start: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_gqa_causal_gated_dpos_m_q8_1_kvq8(
+        q: *const f32, gate: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void,
+        qx_out: *mut c_void, d_pos: *const i32, m: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int, stream: *mut c_void,
+    ) -> c_int;
 
     pub fn fc_argmax_f32(
         logits: *const f32, out_idx: *mut i32, n_vocab: c_int,

@@ -33,6 +33,9 @@ struct Args {
     /// Prompt text
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
+    /// Optional path to read prompt text from a file (avoids OS argv length limit for 64K-256K prompts)
+    #[arg(long)]
+    prompt_file: Option<PathBuf>,
     /// Max tokens to generate
     #[arg(long, default_value_t = 32)]
     max_tokens: usize,
@@ -84,6 +87,12 @@ struct Args {
     /// Host RAM budget (MiB) for hybrid KV+GDN+PLE+DFlash2 prefix cache in --serve mode (0 disables)
     #[arg(long, default_value_t = 2048)]
     prefix_cache_mb: usize,
+    /// KV cache quantization: f16 (512 B/row) or q8 (272 B/row, 2x long-ctx bandwidth & half VRAM/RAM)
+    #[arg(long, default_value = "f16")]
+    kv_quant: String,
+    /// Served model IDs reported by GET /v1/models (repeatable; defaults to qwen4-35b-a3b)
+    #[arg(long = "served-model-name")]
+    served_model_names: Vec<String>,
 }
 
 fn main() -> Result<()> {
@@ -121,6 +130,9 @@ fn main() -> Result<()> {
 
     let prompt_ids: Vec<i32> = if let Some(ref raw) = args.token_ids {
         raw.split(',').filter(|s| !s.is_empty()).map(|s| s.trim().parse::<i32>().unwrap()).collect()
+    } else if let Some(ref pf) = args.prompt_file {
+        let txt = std::fs::read_to_string(pf)?;
+        tok.encode(&txt)
     } else {
         tok.encode(&args.prompt)
     };
@@ -134,7 +146,12 @@ fn main() -> Result<()> {
     } else {
         (args.split_layer, args.reverse_stages)
     };
-    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, reverse_stages)?;
+    let kv_q8 = match args.kv_quant.as_str() {
+        "q8" | "q8_0" => true,
+        "f16" | "fp16" => false,
+        other => anyhow::bail!("Unsupported --kv-quant {other} (expected f16 or q8)"),
+    };
+    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, reverse_stages, kv_q8)?;
     if let Some(ref addr) = args.serve {
         if let Some(ref df_path) = args.dflash {
             let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
@@ -143,9 +160,11 @@ fn main() -> Result<()> {
                 let (lm_ptr, lm_dt) = eng.lm_head_info();
                 df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
             }
-            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma, args.prefix_cache_mb);
+            let served = if args.served_model_names.is_empty() { vec!["qwen4-35b-a3b".to_string()] } else { args.served_model_names.clone() };
+            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served);
         }
-        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma, args.prefix_cache_mb);
+        let served = if args.served_model_names.is_empty() { vec!["qwen4-35b-a3b".to_string()] } else { args.served_model_names.clone() };
+        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served);
     }
     if args.bench_m8 {
         let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];
@@ -197,7 +216,7 @@ fn main() -> Result<()> {
             let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
             if rep == 0 {
-                print!("Output: {}", args.prompt);
+                if args.prompt_file.is_some() { print!("Output: "); } else { print!("Output: {}", args.prompt); }
                 let _ = std::io::stdout().flush();
             }
             let mut generated = Vec::with_capacity(args.max_tokens);
@@ -313,7 +332,7 @@ fn main() -> Result<()> {
         }
 
         if rep == 0 {
-            print!("Output: {}", args.prompt);
+            if args.prompt_file.is_some() { print!("Output: "); } else { print!("Output: {}", args.prompt); }
             let _ = std::io::stdout().flush();
         }
         let mut generated = Vec::with_capacity(args.max_tokens);

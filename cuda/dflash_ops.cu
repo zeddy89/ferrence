@@ -1,5 +1,6 @@
 #include "ferrence_cuda.h"
 #include "quant_common.cuh"
+#include "dflash_attn_flash.cuh"
 #include <float.h>
 
 // 1. Target feature tap: mean over hc streams -> feat_out[t * (n_taps * embd) + tap_idx * embd + d]
@@ -1139,10 +1140,40 @@ int fc_dflash2_dyn_conv_add(const float* x, const float* dyn, const float* base,
     return (int)cudaGetLastError();
 }
 int fc_dflash_gqa_attn_q8_1(const float* q, const void* kc, const void* vc, const float* kb, const float* vb, void* qx_out, int B, int ctx_len, int max_ctx, int swa, int nh, int nkv, int causal, void* stream) {
+    if (nh == 16 && nkv == 2 && B == 8) {
+        int dev = 0; cudaGetDevice(&dev);
+        if (!g_df_part_m[dev]) fc_init_dflash_attn_scratch_dev(dev);
+        cudaStream_t st = (cudaStream_t)stream;
+        k_dflash_gqa_splitk_p1<false><<<dim3(nkv, FC_DF_NS_MAX), dim3(32, 8), 0, st>>>(
+            q, (const __half*)kc, (const __half*)vc, kb, vb,
+            g_df_part_m[dev], g_df_part_l[dev], g_df_part_o[dev],
+            ctx_len, nullptr, max_ctx, swa, nh, nkv, causal
+        );
+        k_dflash_gqa_splitk_p2_q8_1<false><<<dim3(nh, B), 32, 0, st>>>(
+            g_df_part_m[dev], g_df_part_l[dev], g_df_part_o[dev],
+            (FcBlockQ8_1*)qx_out, ctx_len, nullptr, swa, nh
+        );
+        return (int)cudaGetLastError();
+    }
     k_dflash_gqa_attn_128_q8_1<false><<<dim3(nh, B), dim3(32, 4), 0, (cudaStream_t)stream>>>(q, (const __half*)kc, (const __half*)vc, kb, vb, (FcBlockQ8_1*)qx_out, ctx_len, nullptr, max_ctx, swa, nh, nkv, causal);
     return (int)cudaGetLastError();
 }
 int fc_dflash_gqa_attn_dmeta_q8_1(const float* q, const void* kc, const void* vc, const float* kb, const float* vb, void* qx_out, int B, const int32_t* d_meta, int max_ctx, int swa, int nh, int nkv, int causal, void* stream) {
+    if (nh == 16 && nkv == 2 && B == 8) {
+        int dev = 0; cudaGetDevice(&dev);
+        if (!g_df_part_m[dev]) fc_init_dflash_attn_scratch_dev(dev);
+        cudaStream_t st = (cudaStream_t)stream;
+        k_dflash_gqa_splitk_p1<true><<<dim3(nkv, FC_DF_NS_MAX), dim3(32, 8), 0, st>>>(
+            q, (const __half*)kc, (const __half*)vc, kb, vb,
+            g_df_part_m[dev], g_df_part_l[dev], g_df_part_o[dev],
+            0, d_meta, max_ctx, swa, nh, nkv, causal
+        );
+        k_dflash_gqa_splitk_p2_q8_1<true><<<dim3(nh, B), 32, 0, st>>>(
+            g_df_part_m[dev], g_df_part_l[dev], g_df_part_o[dev],
+            (FcBlockQ8_1*)qx_out, 0, d_meta, swa, nh
+        );
+        return (int)cudaGetLastError();
+    }
     k_dflash_gqa_attn_128_q8_1<true><<<dim3(nh, B), dim3(32, 4), 0, (cudaStream_t)stream>>>(q, (const __half*)kc, (const __half*)vc, kb, vb, (FcBlockQ8_1*)qx_out, 0, d_meta, max_ctx, swa, nh, nkv, causal);
     return (int)cudaGetLastError();
 }

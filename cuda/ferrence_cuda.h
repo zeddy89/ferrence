@@ -401,6 +401,42 @@ int fc_dflash2_select_draft_dmeta(
     int n_draft, int n_vocab, int top_k, int rank, void* stream
 );
 
+
+int fc_attn_prep_qk_store_kv_q8(
+    const float* q_full, const float* k_in, const float* v_in,
+    const float* q_norm, const float* k_norm,
+    float* q_out, float* gate_out,
+    void* k_cache_q8, void* v_cache_q8,
+    int M, int pos_start, int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps, void* stream
+);
+int fc_attn_prep_qk_store_kv_dpos_m_q8(
+    const float* q_full, const float* k_in, const float* v_in,
+    const float* q_norm, const float* k_norm,
+    float* q_out, float* gate_out,
+    void* k_cache_q8, void* v_cache_q8,
+    const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps, void* stream
+);
+int fc_attn_gqa_causal_gated_kvq8(
+    const float* q, const float* gate,
+    const void* k_cache_q8, const void* v_cache_q8,
+    float* out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
+);
+int fc_attn_gqa_causal_gated_dpos_m_kvq8(
+    const float* q, const float* gate,
+    const void* k_cache_q8, const void* v_cache_q8,
+    float* out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
+);
+int fc_attn_gqa_causal_gated_q8_1_kvq8(
+    const float* q, const float* gate, const void* k_cache_q8, const void* v_cache_q8,
+    void* qx_out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
+);
+int fc_attn_gqa_causal_gated_dpos_m_q8_1_kvq8(
+    const float* q, const float* gate, const void* k_cache_q8, const void* v_cache_q8,
+    void* qx_out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -3308,9 +3308,15 @@ __global__ void k_gemm_q8_0_multi(
 extern "C" {
 
 extern void fc_init_argmax_scratch_dev(int dev);
+extern void fc_init_attn_splitk_scratch_dev(int dev);
+extern void fc_init_dflash_attn_scratch_dev(int dev);
+extern void fc_init_attn_wmma_scratch_dev(int dev);
 int fc_init_scratch(int dev) {
     ensure_dev_scratch(dev);
     fc_init_argmax_scratch_dev(dev);
+    fc_init_attn_splitk_scratch_dev(dev);
+    fc_init_dflash_attn_scratch_dev(dev);
+    fc_init_attn_wmma_scratch_dev(dev);
     return (int)cudaGetLastError();
 }
 

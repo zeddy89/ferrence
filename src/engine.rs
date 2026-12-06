@@ -126,8 +126,9 @@ enum LayerState {
         ssm_ptr: *mut f32,  // points into contiguous L2-persisting gdn_pool_s0 / s1!
     },
     FullAttn {
-        k_cache: DevBuf,    // [max_ctx, 2, 256] f16
-        v_cache: DevBuf,    // [max_ctx, 2, 256] f16
+        k_cache: DevBuf,    // [max_ctx, 2, 256] f16 (512 B/row) or Q8_0 (272 B/row)
+        v_cache: DevBuf,    // [max_ctx, 2, 256] f16 (512 B/row) or Q8_0 (272 B/row)
+        kv_q8: bool,
     },
 }
 
@@ -206,6 +207,7 @@ pub struct Qwen4Engine<'a> {
     pub history_tokens: Vec<i32>,
     pub pos: usize,
     pub max_ctx: usize,
+    pub kv_q8: bool,
     pub verify: Option<VerifyRollbackBufs>,
 }
 
@@ -239,6 +241,7 @@ impl<'a> Qwen4Engine<'a> {
         use_graphs: bool,
         use_l2_persist: bool,
         reverse_stages: bool,
+        kv_q8: bool,
     ) -> Result<Self> {
         let weights = ModelWeights::load(gguf, &hp, split_layer, reverse_stages)?;
         cuda_check(unsafe { fc_init_scratch(weights.stage0_dev) }, "init_scratch s0");
@@ -299,10 +302,11 @@ impl<'a> Qwen4Engine<'a> {
                 };
                 layer_states.push(LayerState::Gdn { conv_state, ssm_ptr });
             } else {
-                let kv_bytes = max_ctx * hp.n_head_kv * hp.head_dim * 2;
+                let kv_row_bytes = if kv_q8 { 272 } else { hp.head_dim * 2 };
+                let kv_bytes = max_ctx * hp.n_head_kv * kv_row_bytes;
                 let k_cache = DevBuf::alloc_zero(dev, kv_bytes);
                 let v_cache = DevBuf::alloc_zero(dev, kv_bytes);
-                layer_states.push(LayerState::FullAttn { k_cache, v_cache });
+                layer_states.push(LayerState::FullAttn { k_cache, v_cache, kv_q8 });
             }
         }
 
@@ -339,6 +343,7 @@ impl<'a> Qwen4Engine<'a> {
             history_tokens: Vec::with_capacity(max_ctx),
             pos: 0,
             max_ctx,
+            kv_q8,
             verify: None,
         };
 
@@ -484,7 +489,8 @@ impl<'a> Qwen4Engine<'a> {
             }
             v
         });
-        let kv_bytes = pos * self.hp.n_head_kv * self.hp.head_dim * 2;
+        let kv_row_bytes = if self.kv_q8 { 272 } else { self.hp.head_dim * 2 };
+        let kv_bytes = pos * self.hp.n_head_kv * kv_row_bytes;
         let mut gdn_convs = Vec::new();
         let mut attn_kv = Vec::new();
         for (il, st) in self.layer_states.iter().enumerate() {
@@ -497,7 +503,7 @@ impl<'a> Qwen4Engine<'a> {
                     }
                     gdn_convs.push((il, cv));
                 }
-                LayerState::FullAttn { k_cache, v_cache } => {
+                LayerState::FullAttn { k_cache, v_cache, .. } => {
                     let mut kb = vec![0u8; kv_bytes];
                     let mut vb = vec![0u8; kv_bytes];
                     if kv_bytes > 0 {
@@ -544,7 +550,7 @@ impl<'a> Qwen4Engine<'a> {
         if restore_kv {
             for (il, kb, vb) in &st.attn_kv {
                 if kb.is_empty() { continue; }
-                if let LayerState::FullAttn { k_cache, v_cache } = &self.layer_states[*il] {
+                if let LayerState::FullAttn { k_cache, v_cache, .. } = &self.layer_states[*il] {
                     unsafe {
                         cuda_check(fc_set_device(k_cache.dev), "rest kv dev");
                         cuda_check(fc_memcpy_h2d(k_cache.ptr, kb.as_ptr() as *const c_void, kb.len()), "rest k");
@@ -706,10 +712,11 @@ impl<'a> Qwen4Engine<'a> {
                     }
                 }
             }
-            (MixerWeights::FullAttn(aw), LayerState::FullAttn { k_cache, v_cache }) => {
+            (MixerWeights::FullAttn(aw), LayerState::FullAttn { k_cache, v_cache, kv_q8 }) => {
                 let nh = hp.n_head as c_int;
                 let nkv = hp.n_head_kv as c_int;
                 let hd = hp.head_dim as c_int;
+                let use_kv_q8 = *kv_q8;
                 unsafe {
                     if m >= 16 {
                         cuda_check(fc_blas_gemm(aw.attn_q.ptr(), aw.attn_q.dt(), s.cur.as_f32(), s.q_full.as_f32_mut(), m, nh * 2 * hd, embd, s.stream), "blas_attn_q");
@@ -725,50 +732,100 @@ impl<'a> Qwen4Engine<'a> {
                         ), "attn_qkv");
                     }
                     if use_dpos {
-                        cuda_check(fc_attn_prep_qk_store_kv_dpos_m(
-                            s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
-                            aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
-                            s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
-                            k_cache.ptr, v_cache.ptr,
-                            s.d_pos.as_i32(), m, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
-                        ), "attn_prep_dpos_m");
-                        if aw.attn_output.dt() == 8 && m < 16 {
-                            cuda_check(fc_attn_gqa_causal_gated_dpos_m_q8_1(
-                                s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                        if use_kv_q8 {
+                            cuda_check(fc_attn_prep_qk_store_kv_dpos_m_q8(
+                                s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
                                 k_cache.ptr, v_cache.ptr,
-                                s.attn_gated.ptr,
-                                s.d_pos.as_i32(), m, nh, nkv, hd, s.stream,
-                            ), "attn_gqa_dpos_m_q8");
+                                s.d_pos.as_i32(), m, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                            ), "attn_prep_dpos_m_q8");
+                            if aw.attn_output.dt() == 8 && m < 16 {
+                                cuda_check(fc_attn_gqa_causal_gated_dpos_m_q8_1_kvq8(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.ptr,
+                                    s.d_pos.as_i32(), m, nh, nkv, hd, s.stream,
+                                ), "attn_gqa_dpos_m_q8_kvq8");
+                            } else {
+                                cuda_check(fc_attn_gqa_causal_gated_dpos_m_kvq8(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.as_f32_mut(),
+                                    s.d_pos.as_i32(), m, nh, nkv, hd, s.stream,
+                                ), "attn_gqa_dpos_m_kvq8");
+                            }
                         } else {
-                            cuda_check(fc_attn_gqa_causal_gated_dpos_m(
-                                s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                            cuda_check(fc_attn_prep_qk_store_kv_dpos_m(
+                                s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
                                 k_cache.ptr, v_cache.ptr,
-                                s.attn_gated.as_f32_mut(),
-                                s.d_pos.as_i32(), m, nh, nkv, hd, s.stream,
-                            ), "attn_gqa_dpos_m");
+                                s.d_pos.as_i32(), m, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                            ), "attn_prep_dpos_m");
+                            if aw.attn_output.dt() == 8 && m < 16 {
+                                cuda_check(fc_attn_gqa_causal_gated_dpos_m_q8_1(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.ptr,
+                                    s.d_pos.as_i32(), m, nh, nkv, hd, s.stream,
+                                ), "attn_gqa_dpos_m_q8");
+                            } else {
+                                cuda_check(fc_attn_gqa_causal_gated_dpos_m(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.as_f32_mut(),
+                                    s.d_pos.as_i32(), m, nh, nkv, hd, s.stream,
+                                ), "attn_gqa_dpos_m");
+                            }
                         }
                     } else {
-                        cuda_check(fc_attn_prep_qk_store_kv(
-                            s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
-                            aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
-                            s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
-                            k_cache.ptr, v_cache.ptr,
-                            m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
-                        ), "attn_prep");
-                        if aw.attn_output.dt() == 8 && m < 16 {
-                            cuda_check(fc_attn_gqa_causal_gated_q8_1(
-                                s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                        if use_kv_q8 {
+                            cuda_check(fc_attn_prep_qk_store_kv_q8(
+                                s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
                                 k_cache.ptr, v_cache.ptr,
-                                s.attn_gated.ptr,
-                                m, pos_start, nh, nkv, hd, s.stream,
-                            ), "attn_gqa_q8");
+                                m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                            ), "attn_prep_q8");
+                            if aw.attn_output.dt() == 8 && m < 16 {
+                                cuda_check(fc_attn_gqa_causal_gated_q8_1_kvq8(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.ptr,
+                                    m, pos_start, nh, nkv, hd, s.stream,
+                                ), "attn_gqa_q8_kvq8");
+                            } else {
+                                cuda_check(fc_attn_gqa_causal_gated_kvq8(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.as_f32_mut(),
+                                    m, pos_start, nh, nkv, hd, s.stream,
+                                ), "attn_gqa_kvq8");
+                            }
                         } else {
-                            cuda_check(fc_attn_gqa_causal_gated(
-                                s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                            cuda_check(fc_attn_prep_qk_store_kv(
+                                s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
                                 k_cache.ptr, v_cache.ptr,
-                                s.attn_gated.as_f32_mut(),
-                                m, pos_start, nh, nkv, hd, s.stream,
-                            ), "attn_gqa");
+                                m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                            ), "attn_prep");
+                            if aw.attn_output.dt() == 8 && m < 16 {
+                                cuda_check(fc_attn_gqa_causal_gated_q8_1(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.ptr,
+                                    m, pos_start, nh, nkv, hd, s.stream,
+                                ), "attn_gqa_q8");
+                            } else {
+                                cuda_check(fc_attn_gqa_causal_gated(
+                                    s.q_rot.as_f32(), s.attn_gate.as_f32(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    s.attn_gated.as_f32_mut(),
+                                    m, pos_start, nh, nkv, hd, s.stream,
+                                ), "attn_gqa");
+                            }
                         }
                     }
                     if m >= 16 {
@@ -892,6 +949,10 @@ impl<'a> Qwen4Engine<'a> {
                 *(self.tok_host_buf.ptr as *mut i32) = tokens[0];
                 *(self.pos_host_buf.ptr as *mut i32) = self.pos as i32;
                 cuda_check(fc_set_device(self.weights.stage0_dev), "g set s0");
+                if !self.hop_ev.is_null() {
+                    cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "g ev rec s1->s0");
+                    cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "g ev wait s1->s0");
+                }
                 cuda_check(fc_graph_launch(self.graph_s0, self.s0.stream), "launch s0");
                 if !self.hop_ev.is_null() {
                     cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "ev rec s0");
@@ -917,6 +978,10 @@ impl<'a> Qwen4Engine<'a> {
 
         cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "set_dev s0");
         unsafe {
+            if !self.hop_ev.is_null() {
+                cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "ev rec s1->s0");
+                cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "ev wait s1->s0");
+            }
             cuda_check(fc_memcpy_h2d_async(self.s0.tok_ids.ptr, self.tok_host_buf.ptr, m * 4, self.s0.stream), "h2d tok");
             if self.hp.ple_layer.is_some() {
                 cuda_check(fc_memcpy_h2d_async(self.s0.ple_emb.ptr, self.ple_host_buf.ptr, m * self.hp.n_embd * 4, self.s0.stream), "h2d ple");
@@ -1279,6 +1344,10 @@ impl<'a> Qwen4Engine<'a> {
             unsafe {
                 *(self.pos_host_buf.ptr as *mut i32) = pos_start;
                 cuda_check(fc_set_device(self.weights.stage0_dev), "vml set s0");
+                if !self.hop_ev.is_null() {
+                    cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "vml ev rec s1->s0");
+                    cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "vml ev wait s1->s0");
+                }
                 cuda_check(fc_graph_launch(vb.graphs_s0[m], self.s0.stream), "vml s0");
                 if !self.hop_ev.is_null() {
                     cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "vml ev rec");
@@ -1311,6 +1380,10 @@ impl<'a> Qwen4Engine<'a> {
         // === Stage 0 ===
         cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "df s0");
         unsafe {
+            if !self.hop_ev.is_null() {
+                cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "df ev rec s1->s0");
+                cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "df ev wait s1->s0");
+            }
             cuda_check(fc_memcpy_h2d_async(self.s0.tok_ids.ptr, self.tok_host_buf.ptr, m * 4, self.s0.stream), "df h2d tok");
             if self.hp.ple_layer.is_some() {
                 cuda_check(fc_memcpy_h2d_async(self.s0.ple_emb.ptr, self.ple_host_buf.ptr, m * self.hp.n_embd * 4, self.s0.stream), "df h2d ple");

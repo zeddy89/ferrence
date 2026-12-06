@@ -1,6 +1,8 @@
 #include "ferrence_cuda.h"
 #include "quant_common.cuh"
 #include <float.h>
+#include "attn_flash.cuh"
+#include "attn_wmma.cuh"
 
 // ======================== EMBEDDING LOOKUP ========================
 // Grid: (M), Block: (256)
@@ -1481,7 +1483,21 @@ int fc_attn_gqa_causal_gated(
     const void* k_cache_f16, const void* v_cache_f16,
     float* out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    (void)head_dim; // specialized for 256
+    if (n_head == 16 && n_head_kv == 2 && head_dim == 256) {
+        if (M == 1) {
+            return fc_launch_attn_decode_flash<false, false, false>(
+                q, gate, k_cache_f16, v_cache_f16, out, 1, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+            );
+        }
+        if (M >= 2 && M <= 8) {
+            return fc_launch_attn_decode_wmma<false, false, false>(
+                q, gate, k_cache_f16, v_cache_f16, out, M, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+            );
+        }
+        return fc_launch_attn_prefill_wmma<false, false>(
+            q, gate, k_cache_f16, v_cache_f16, out, M, pos_start, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
     dim3 grid(n_head, M);
     dim3 block_gqa(32, 8);
     k_attn_gqa_causal_gated_256<<<grid, block_gqa, 0, (cudaStream_t)stream>>>(
@@ -1539,7 +1555,11 @@ int fc_attn_gqa_causal_gated_dpos(
     const void* k_cache_f16, const void* v_cache_f16,
     float* out, const int32_t* d_pos, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    (void)head_dim;
+    if (n_head == 16 && n_head_kv == 2 && head_dim == 256) {
+        return fc_launch_attn_decode_flash<true, false, false>(
+            q, gate, k_cache_f16, v_cache_f16, out, 1, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
     dim3 block_gqa(32, 8);
     k_attn_gqa_causal_gated_256_dpos<<<n_head, block_gqa, 0, (cudaStream_t)stream>>>(
         q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16,
@@ -1571,7 +1591,16 @@ int fc_attn_gqa_causal_gated_dpos_m(
     const void* k_cache_f16, const void* v_cache_f16,
     float* out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    (void)head_dim;
+    if (n_head == 16 && n_head_kv == 2 && head_dim == 256 && M >= 1 && M <= 8) {
+        if (M == 1) {
+            return fc_launch_attn_decode_flash<true, false, false>(
+                q, gate, k_cache_f16, v_cache_f16, out, 1, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+            );
+        }
+        return fc_launch_attn_decode_wmma<true, false, false>(
+            q, gate, k_cache_f16, v_cache_f16, out, M, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
     dim3 grid(n_head, M);
     dim3 block_gqa(32, 8);
     k_attn_gqa_causal_gated_256_dpos<<<grid, block_gqa, 0, (cudaStream_t)stream>>>(
@@ -1597,7 +1626,21 @@ int fc_attn_gqa_causal_gated_q8_1(
     const float* q, const float* gate, const void* k_cache_f16, const void* v_cache_f16,
     void* qx_out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    (void)head_dim;
+    if (n_head == 16 && n_head_kv == 2 && head_dim == 256) {
+        if (M == 1) {
+            return fc_launch_attn_decode_flash<false, false, true>(
+                q, gate, k_cache_f16, v_cache_f16, qx_out, 1, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+            );
+        }
+        if (M >= 2 && M <= 8) {
+            return fc_launch_attn_decode_wmma<false, false, true>(
+                q, gate, k_cache_f16, v_cache_f16, qx_out, M, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+            );
+        }
+        return fc_launch_attn_prefill_wmma<false, true>(
+            q, gate, k_cache_f16, v_cache_f16, qx_out, M, pos_start, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
     dim3 grid(n_head, M);
     dim3 block(32, 4);
     k_attn_gqa_causal_gated_q8_1<false><<<grid, block, 0, (cudaStream_t)stream>>>(
@@ -1611,7 +1654,16 @@ int fc_attn_gqa_causal_gated_dpos_m_q8_1(
     const float* q, const float* gate, const void* k_cache_f16, const void* v_cache_f16,
     void* qx_out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    (void)head_dim;
+    if (n_head == 16 && n_head_kv == 2 && head_dim == 256 && M >= 1 && M <= 8) {
+        if (M == 1) {
+            return fc_launch_attn_decode_flash<true, false, true>(
+                q, gate, k_cache_f16, v_cache_f16, qx_out, 1, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+            );
+        }
+        return fc_launch_attn_decode_wmma<true, false, true>(
+            q, gate, k_cache_f16, v_cache_f16, qx_out, M, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
     dim3 grid(n_head, M);
     dim3 block(32, 4);
     k_attn_gqa_causal_gated_q8_1<true><<<grid, block, 0, (cudaStream_t)stream>>>(
@@ -1620,5 +1672,113 @@ int fc_attn_gqa_causal_gated_dpos_m_q8_1(
     );
     return (int)cudaGetLastError();
 }
+
+// ---- Q8_0 KV Cache FFI wrappers ----
+int fc_attn_prep_qk_store_kv_q8(
+    const float* q_full, const float* k_in, const float* v_in,
+    const float* q_norm, const float* k_norm,
+    float* q_out, float* gate_out,
+    void* k_cache_q8, void* v_cache_q8,
+    int M, int pos_start, int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps, void* stream
+) {
+    dim3 grid(n_head + n_head_kv, M);
+    k_attn_prep_qk_store_kv_q8<false><<<grid, 64, 0, (cudaStream_t)stream>>>(
+        q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
+        (FcKvRowQ8*)k_cache_q8, (FcKvRowQ8*)v_cache_q8,
+        pos_start, nullptr, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_attn_prep_qk_store_kv_dpos_m_q8(
+    const float* q_full, const float* k_in, const float* v_in,
+    const float* q_norm, const float* k_norm,
+    float* q_out, float* gate_out,
+    void* k_cache_q8, void* v_cache_q8,
+    const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps, void* stream
+) {
+    dim3 grid(n_head + n_head_kv, M);
+    k_attn_prep_qk_store_kv_q8<true><<<grid, 64, 0, (cudaStream_t)stream>>>(
+        q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
+        (FcKvRowQ8*)k_cache_q8, (FcKvRowQ8*)v_cache_q8,
+        0, d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_attn_gqa_causal_gated_kvq8(
+    const float* q, const float* gate,
+    const void* k_cache_q8, const void* v_cache_q8,
+    float* out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
+) {
+    (void)head_dim;
+    if (M == 1) {
+        return fc_launch_attn_decode_flash<false, true, false>(
+            q, gate, k_cache_q8, v_cache_q8, out, 1, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
+    if (M >= 2 && M <= 8) {
+        return fc_launch_attn_decode_wmma<false, true, false>(
+            q, gate, k_cache_q8, v_cache_q8, out, M, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
+    return fc_launch_attn_prefill_wmma<true, false>(
+        q, gate, k_cache_q8, v_cache_q8, out, M, pos_start, n_head, n_head_kv, (cudaStream_t)stream
+    );
+}
+
+int fc_attn_gqa_causal_gated_dpos_m_kvq8(
+    const float* q, const float* gate,
+    const void* k_cache_q8, const void* v_cache_q8,
+    float* out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
+) {
+    (void)head_dim;
+    if (M == 1) {
+        return fc_launch_attn_decode_flash<true, true, false>(
+            q, gate, k_cache_q8, v_cache_q8, out, 1, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
+    return fc_launch_attn_decode_wmma<true, true, false>(
+        q, gate, k_cache_q8, v_cache_q8, out, M, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+    );
+}
+
+int fc_attn_gqa_causal_gated_q8_1_kvq8(
+    const float* q, const float* gate, const void* k_cache_q8, const void* v_cache_q8,
+    void* qx_out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
+) {
+    (void)head_dim;
+    if (M == 1) {
+        return fc_launch_attn_decode_flash<false, true, true>(
+            q, gate, k_cache_q8, v_cache_q8, qx_out, 1, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
+    if (M >= 2 && M <= 8) {
+        return fc_launch_attn_decode_wmma<false, true, true>(
+            q, gate, k_cache_q8, v_cache_q8, qx_out, M, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
+    return fc_launch_attn_prefill_wmma<true, true>(
+        q, gate, k_cache_q8, v_cache_q8, qx_out, M, pos_start, n_head, n_head_kv, (cudaStream_t)stream
+    );
+}
+
+int fc_attn_gqa_causal_gated_dpos_m_q8_1_kvq8(
+    const float* q, const float* gate, const void* k_cache_q8, const void* v_cache_q8,
+    void* qx_out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
+) {
+    (void)head_dim;
+    if (M == 1) {
+        return fc_launch_attn_decode_flash<true, true, true>(
+            q, gate, k_cache_q8, v_cache_q8, qx_out, 1, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+        );
+    }
+    return fc_launch_attn_decode_wmma<true, true, true>(
+        q, gate, k_cache_q8, v_cache_q8, qx_out, M, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
+    );
+}
+
 
 } // extern "C" 

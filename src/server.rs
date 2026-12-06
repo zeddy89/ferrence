@@ -369,15 +369,18 @@ pub fn serve(
     verify_m: &str,
     adapt_gamma: f32,
     prefix_cache_mb: usize,
+    served_models: &[String],
 ) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     let mut prefix_cache = PrefixCache::new(prefix_cache_mb);
     println!(
-        "Ferrence OpenAI server listening on http://{addr} | DFlash2={} | PrefixCache={} MiB | MaxBatch={} | MaxCtx={}",
+        "Ferrence OpenAI server listening on http://{addr} | DFlash2={} | KV={} | PrefixCache={} MiB | MaxBatch={} | MaxCtx={} | Models={:?}",
         if dflash.is_some() { "ON" } else { "OFF" },
+        if eng.kv_q8 { "Q8_0" } else { "F16" },
         prefix_cache_mb,
         eng.max_batch(),
         eng.max_ctx,
+        served_models,
     );
     let mut rng_state: u64 = 0x9E3779B97F4A7C15;
     let mut req_counter: u64 = 0;
@@ -394,6 +397,7 @@ pub fn serve(
             let resp = json!({
                 "status": "ok",
                 "dflash2": dflash.is_some(),
+                "kv_quant": if eng.kv_q8 { "q8" } else { "f16" },
                 "max_ctx": eng.max_ctx,
                 "max_batch": eng.max_batch(),
                 "prefix_cache": {
@@ -410,14 +414,15 @@ pub fn serve(
             continue;
         }
         if method == "GET" && path == "/v1/models" {
+            let data: Vec<_> = served_models.iter().map(|id| json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "ferrence",
+                "max_model_len": eng.max_ctx
+            })).collect();
             let resp = json!({
                 "object": "list",
-                "data": [{
-                    "id": "qwen4-35b-a3b",
-                    "object": "model",
-                    "owned_by": "ferrence",
-                    "max_model_len": eng.max_ctx
-                }]
+                "data": data
             });
             write_json(&mut stream, "200 OK", &resp.to_string());
             continue;
