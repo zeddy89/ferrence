@@ -2758,6 +2758,130 @@ __global__ void k_hc_up_pre_mix_qlo_m8(
     }
 }
 
+
+// Tiled M<=8 dense gate+up+SwiGLU (Q4_K): for Q4_K_M DFlash2 draft model! Branch-free M==8 with uint4 loads!
+template <int TILE_M>
+__global__ void k_dense_gate_up_swiglu_dp4a_q4_k_tile(
+    const uint8_t* __restrict__ W_gate, size_t gate_row_bytes,
+    const uint8_t* __restrict__ W_up,   size_t up_row_bytes,
+    const FcBlockQ8_1* __restrict__ qx,
+    float* __restrict__ h_out,
+    int M, int inter, int K
+) {
+    const int j = blockIdx.x * blockDim.y + threadIdx.y;
+    const int m0 = blockIdx.y * TILE_M;
+    if (j >= inter) return;
+    const int m_cnt = min(TILE_M, M - m0);
+    const int lane = threadIdx.x;
+    const int nb = K >> 8;
+    const int nb_q8 = K >> 5;
+    const int sub = lane & 7;
+    const int c = sub >> 1;
+    const int h32 = sub & 1;
+    const int b_in_w = lane >> 3;
+
+    const uint8_t* row_g = W_gate + (size_t)j * gate_row_bytes;
+    const uint8_t* row_u = W_up   + (size_t)j * up_row_bytes;
+
+    float acc_g[TILE_M], acc_u[TILE_M];
+#pragma unroll
+    for (int t = 0; t < TILE_M; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+
+    if (m_cnt == TILE_M) {
+        for (int b = b_in_w; b < nb; b += 4) {
+            const uint8_t* bg = row_g + b * 144;
+            const float2 dmg = __half22float2(*(const __half2*)bg);
+            uint8_t gsc1, gm1, gsc2, gm2;
+            fc_get_scale_min_k4(2 * c + 0, bg + 4, gsc1, gm1);
+            fc_get_scale_min_k4(2 * c + 1, bg + 4, gsc2, gm2);
+            const uint4 gv = *(const uint4*)(bg + 16 + c * 32 + h32 * 16);
+
+            const uint8_t* bu = row_u + b * 144;
+            const float2 dmu = __half22float2(*(const __half2*)bu);
+            uint8_t usc1, um1, usc2, um2;
+            fc_get_scale_min_k4(2 * c + 0, bu + 4, usc1, um1);
+            fc_get_scale_min_k4(2 * c + 1, bu + 4, usc2, um2);
+            const uint4 uv = *(const uint4*)(bu + 16 + c * 32 + h32 * 16);
+
+#pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                const FcBlockQ8_1* x0 = qx + (size_t)(m0 + t) * nb_q8 + b * 8 + 2 * c + 0;
+                const FcBlockQ8_1* x1 = qx + (size_t)(m0 + t) * nb_q8 + b * 8 + 2 * c + 1;
+                const int* xp0 = ((const int*)x0->qs) + h32 * 4;
+                const int* xp1 = ((const int*)x1->qs) + h32 * 4;
+                const int x00 = xp0[0], x01 = xp0[1], x02 = xp0[2], x03 = xp0[3];
+                const int x10 = xp1[0], x11 = xp1[1], x12 = xp1[2], x13 = xp1[3];
+                const float2 ds0 = __half22float2(x0->ds), ds1 = __half22float2(x1->ds);
+
+                int gs0 = __dp4a((int)(gv.x & 0x0F0F0F0Fu), x00, 0); gs0 = __dp4a((int)(gv.y & 0x0F0F0F0Fu), x01, gs0);
+                gs0 = __dp4a((int)(gv.z & 0x0F0F0F0Fu), x02, gs0); gs0 = __dp4a((int)(gv.w & 0x0F0F0F0Fu), x03, gs0);
+                int gs1 = __dp4a((int)((gv.x >> 4) & 0x0F0F0F0Fu), x10, 0); gs1 = __dp4a((int)((gv.y >> 4) & 0x0F0F0F0Fu), x11, gs1);
+                gs1 = __dp4a((int)((gv.z >> 4) & 0x0F0F0F0Fu), x12, gs1); gs1 = __dp4a((int)((gv.w >> 4) & 0x0F0F0F0Fu), x13, gs1);
+                acc_g[t] += dmg.x * ((float)gsc1 * ds0.x * (float)gs0 + (float)gsc2 * ds1.x * (float)gs1);
+                if (h32 == 0) acc_g[t] -= dmg.y * ((float)gm1 * ds0.y + (float)gm2 * ds1.y);
+
+                int us0 = __dp4a((int)(uv.x & 0x0F0F0F0Fu), x00, 0); us0 = __dp4a((int)(uv.y & 0x0F0F0F0Fu), x01, us0);
+                us0 = __dp4a((int)(uv.z & 0x0F0F0F0Fu), x02, us0); us0 = __dp4a((int)(uv.w & 0x0F0F0F0Fu), x03, us0);
+                int us1 = __dp4a((int)((uv.x >> 4) & 0x0F0F0F0Fu), x10, 0); us1 = __dp4a((int)((uv.y >> 4) & 0x0F0F0F0Fu), x11, us1);
+                us1 = __dp4a((int)((uv.z >> 4) & 0x0F0F0F0Fu), x12, us1); us1 = __dp4a((int)((uv.w >> 4) & 0x0F0F0F0Fu), x13, us1);
+                acc_u[t] += dmu.x * ((float)usc1 * ds0.x * (float)us0 + (float)usc2 * ds1.x * (float)us1);
+                if (h32 == 0) acc_u[t] -= dmu.y * ((float)um1 * ds0.y + (float)um2 * ds1.y);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TILE_M; ++t) {
+            const float g = fc_warp_sum(acc_g[t]);
+            const float u = fc_warp_sum(acc_u[t]);
+            if (lane == 0) h_out[(size_t)(m0 + t) * inter + j] = fc_silu(g) * u;
+        }
+    } else {
+        for (int b = b_in_w; b < nb; b += 4) {
+            const uint8_t* bg = row_g + b * 144;
+            const float2 dmg = __half22float2(*(const __half2*)bg);
+            uint8_t gsc1, gm1, gsc2, gm2;
+            fc_get_scale_min_k4(2 * c + 0, bg + 4, gsc1, gm1);
+            fc_get_scale_min_k4(2 * c + 1, bg + 4, gsc2, gm2);
+            const uint4 gv = *(const uint4*)(bg + 16 + c * 32 + h32 * 16);
+
+            const uint8_t* bu = row_u + b * 144;
+            const float2 dmu = __half22float2(*(const __half2*)bu);
+            uint8_t usc1, um1, usc2, um2;
+            fc_get_scale_min_k4(2 * c + 0, bu + 4, usc1, um1);
+            fc_get_scale_min_k4(2 * c + 1, bu + 4, usc2, um2);
+            const uint4 uv = *(const uint4*)(bu + 16 + c * 32 + h32 * 16);
+
+            for (int t = 0; t < m_cnt; ++t) {
+                const FcBlockQ8_1* x0 = qx + (size_t)(m0 + t) * nb_q8 + b * 8 + 2 * c + 0;
+                const FcBlockQ8_1* x1 = qx + (size_t)(m0 + t) * nb_q8 + b * 8 + 2 * c + 1;
+                const int* xp0 = ((const int*)x0->qs) + h32 * 4;
+                const int* xp1 = ((const int*)x1->qs) + h32 * 4;
+                const int x00 = xp0[0], x01 = xp0[1], x02 = xp0[2], x03 = xp0[3];
+                const int x10 = xp1[0], x11 = xp1[1], x12 = xp1[2], x13 = xp1[3];
+                const float2 ds0 = __half22float2(x0->ds), ds1 = __half22float2(x1->ds);
+
+                int gs0 = __dp4a((int)(gv.x & 0x0F0F0F0Fu), x00, 0); gs0 = __dp4a((int)(gv.y & 0x0F0F0F0Fu), x01, gs0);
+                gs0 = __dp4a((int)(gv.z & 0x0F0F0F0Fu), x02, gs0); gs0 = __dp4a((int)(gv.w & 0x0F0F0F0Fu), x03, gs0);
+                int gs1 = __dp4a((int)((gv.x >> 4) & 0x0F0F0F0Fu), x10, 0); gs1 = __dp4a((int)((gv.y >> 4) & 0x0F0F0F0Fu), x11, gs1);
+                gs1 = __dp4a((int)((gv.z >> 4) & 0x0F0F0F0Fu), x12, gs1); gs1 = __dp4a((int)((gv.w >> 4) & 0x0F0F0F0Fu), x13, gs1);
+                acc_g[t] += dmg.x * ((float)gsc1 * ds0.x * (float)gs0 + (float)gsc2 * ds1.x * (float)gs1);
+                if (h32 == 0) acc_g[t] -= dmg.y * ((float)gm1 * ds0.y + (float)gm2 * ds1.y);
+
+                int us0 = __dp4a((int)(uv.x & 0x0F0F0F0Fu), x00, 0); us0 = __dp4a((int)(uv.y & 0x0F0F0F0Fu), x01, us0);
+                us0 = __dp4a((int)(uv.z & 0x0F0F0F0Fu), x02, us0); us0 = __dp4a((int)(uv.w & 0x0F0F0F0Fu), x03, us0);
+                int us1 = __dp4a((int)((uv.x >> 4) & 0x0F0F0F0Fu), x10, 0); us1 = __dp4a((int)((uv.y >> 4) & 0x0F0F0F0Fu), x11, us1);
+                us1 = __dp4a((int)((uv.z >> 4) & 0x0F0F0F0Fu), x12, us1); us1 = __dp4a((int)((uv.w >> 4) & 0x0F0F0F0Fu), x13, us1);
+                acc_u[t] += dmu.x * ((float)usc1 * ds0.x * (float)us0 + (float)usc2 * ds1.x * (float)us1);
+                if (h32 == 0) acc_u[t] -= dmu.y * ((float)um1 * ds0.y + (float)um2 * ds1.y);
+            }
+        }
+        for (int t = 0; t < m_cnt; ++t) {
+            const float g = fc_warp_sum(acc_g[t]);
+            const float u = fc_warp_sum(acc_u[t]);
+            if (lane == 0) h_out[(size_t)(m0 + t) * inter + j] = fc_silu(g) * u;
+        }
+    }
+}
+
 extern "C" {
 
 extern void fc_init_argmax_scratch_dev(int dev);
@@ -3063,12 +3187,15 @@ int fc_dense_gate_up_swiglu(
     dim3 grid((inter + 3) / 4, M);
     size_t grb = host_row_bytes(gate_type, K);
     size_t urb = host_row_bytes(up_type, K);
-    if (gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0 && M <= 64 && K <= 8192) {
+    if (((gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0) || (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K)) && M <= 64 && K <= 8192) {
         int dev = 0; cudaGetDevice(&dev);
         FcBlockQ8_1* qx = g_q8_1_buf[dev];
         if (!qx) { ensure_dev_scratch(dev); qx = g_q8_1_buf[dev]; }
         launch_quant_q8_1(x, qx, M, K, s);
-        if (M > 1) {
+        if (gate_type == FC_TYPE_Q4_K) {
+            dim3 g_tile((inter + 3) / 4, (M + 7) / 8);
+            k_dense_gate_up_swiglu_dp4a_q4_k_tile<8><<<g_tile, block, 0, s>>>((const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx, h_out, M, inter, K);
+        } else if (M > 1) {
             dim3 g_tile((inter + 3) / 4, (M + 7) / 8);
             k_dense_gate_up_swiglu_dp4a_q8_0_tile<8><<<g_tile, block, 0, s>>>((const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx, h_out, M, inter, K);
         } else {
@@ -3094,6 +3221,17 @@ int fc_gemv_q8_1(
 ) {
     size_t rb = host_row_bytes(ggml_type, K);
     cudaStream_t s = (cudaStream_t)stream;
+    if (ggml_type == FC_TYPE_Q6_K && M > 1 && (K & 511) == 0) {
+        int dev = 0; cudaGetDevice(&dev);
+        const FcBlockQ8_1* qx = (const FcBlockQ8_1*)qx_ptr;
+        int nb_q8 = K >> 5;
+        dim3 g_xs((nb_q8 + 3) / 4, M);
+        k_compute_xsum16<<<g_xs, dim3(32, 4), 0, s>>>(qx, g_xsum16_buf[dev], nb_q8);
+        dim3 b8(32, 8);
+        dim3 grid((N + 7) / 8, (M + 7) / 8);
+        k_gemm_dp4a_q6_k_smem_xsum8<<<grid, b8, 0, s>>>((const uint8_t*)W, rb, qx, g_xsum16_buf[dev], y, M, N, K);
+        return (int)cudaGetLastError();
+    }
     if (ggml_type != FC_TYPE_Q8_0 && ggml_type != FC_TYPE_Q4_K && ggml_type != FC_TYPE_Q5_K) {
         dim3 block(32, 4);
         dim3 grid((N + 3) / 4, M);
