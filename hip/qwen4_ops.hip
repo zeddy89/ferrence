@@ -1144,6 +1144,162 @@ __global__ void k_attn_gqa_causal_gated_256_dpos(
     }
 }
 
+
+// HIP_V5A: Fused GDN output RMSNorm * sigmoid(z) + inline Q8_1 quantization!
+__global__ void k_gdn_norm_sigmoid_gate_q8_1(
+    const float* __restrict__ gdn_out,
+    const float* __restrict__ qkv_z,
+    const float* __restrict__ ssm_norm,
+    FcBlockQ8_1* __restrict__ qx_out,
+    int n_v_heads, int head_dim, int z_offset, int qkvz_stride, float eps
+) {
+    const int h = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int lane = threadIdx.x;
+
+    const float* x = gdn_out + ((size_t)tok * n_v_heads + h) * head_dim;
+    const float* z = qkv_z   + (size_t)tok * qkvz_stride + z_offset + h * head_dim;
+    FcBlockQ8_1* q_dst = qx_out + ((size_t)tok * n_v_heads + h) * (head_dim >> 5);
+
+    float ss = 0.0f;
+    float r[4];
+    if (head_dim == 128) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            float v = x[(b << 5) + lane];
+            r[b] = v;
+            ss += v * v;
+        }
+        const float inv_rms = rsqrtf(fc_warp_sum(ss) / 128.0f + eps);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int i = (b << 5) + lane;
+            const float val = (r[b] * inv_rms * ssm_norm[i]) * fc_sigmoid(z[i]);
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+            const float sc = amax / 127.0f;
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int q = __float2int_rn(val * id);
+            const float sum_f = fc_warp_sum((float)q);
+            q_dst[b].qs[lane] = (int8_t)q;
+            if (lane == 0) q_dst[b].ds = __halves2half2(__float2half(sc), __float2half(sc * sum_f));
+        }
+        return;
+    }
+    for (int i = lane; i < head_dim; i += 32) { float v = x[i]; ss += v * v; }
+    const float inv_rms = rsqrtf(fc_warp_sum(ss) / (float)head_dim + eps);
+    const int nb = head_dim >> 5;
+    for (int b = 0; b < nb; ++b) {
+        const int i = (b << 5) + lane;
+        const float val = (x[i] * inv_rms * ssm_norm[i]) * fc_sigmoid(z[i]);
+        float amax = fabsf(val);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+        const float sc = amax / 127.0f;
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = __float2int_rn(val * id);
+        const float sum_f = fc_warp_sum((float)q);
+        q_dst[b].qs[lane] = (int8_t)q;
+        if (lane == 0) q_dst[b].ds = __halves2half2(__float2half(sc), __float2half(sc * sum_f));
+    }
+}
+
+// HIP_V5A: Fused GQA causal gated attention + inline Q8_1 quantization!
+template <bool USE_DPOS>
+__global__ void k_attn_gqa_causal_gated_q8_1(
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const __half* __restrict__ k_cache_f16,
+    const __half* __restrict__ v_cache_f16,
+    FcBlockQ8_1* __restrict__ qx_out,
+    int pos_start_imm, const int32_t* __restrict__ d_pos,
+    int n_head, int n_head_kv
+) {
+    constexpr int D = 256;
+    constexpr int E = 8;
+    constexpr int NW = 4;
+
+    const int h = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int wid = threadIdx.y;
+    const int kv_h = h / (n_head / n_head_kv);
+    const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
+    const int max_t = pos_start + tok;
+
+    const float* q_ptr = q + ((size_t)tok * n_head + h) * D;
+    const float* g_ptr = gate + ((size_t)tok * n_head + h) * D;
+    FcBlockQ8_1* q_dst = qx_out + ((size_t)tok * n_head + h) * E;
+    const float scale = rsqrtf((float)D);
+
+    float q_reg[E];
+    float acc[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        q_reg[e] = q_ptr[e * 32 + lane] * scale;
+        acc[e] = 0.0f;
+    }
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    for (int t = wid; t <= max_t; t += NW) {
+        const __half* k_ptr = k_cache_f16 + ((size_t)t * n_head_kv + kv_h) * D;
+        const __half* v_ptr = v_cache_f16 + ((size_t)t * n_head_kv + kv_h) * D;
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < E; ++e) dot += q_reg[e] * __half2float(k_ptr[e * 32 + lane]);
+        const float score = fc_warp_sum(dot);
+        const float new_max = fmaxf(m_max, score);
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+        const float p_wt  = expf(score - new_max);
+        l_sum = l_sum * alpha + p_wt;
+        m_max = new_max;
+#pragma unroll
+        for (int e = 0; e < E; ++e) acc[e] = acc[e] * alpha + p_wt * __half2float(v_ptr[e * 32 + lane]);
+    }
+
+    __shared__ float s_m[NW];
+    __shared__ float s_l[NW];
+    __shared__ float s_acc[NW][D];
+    if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+#pragma unroll
+    for (int e = 0; e < E; ++e) s_acc[wid][e * 32 + lane] = acc[e];
+    __syncthreads();
+
+    if (wid == 0) {
+        float g_m = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) if (s_l[w] > 0.0f) g_m = fmaxf(g_m, s_m[w]);
+        float g_l = 0.0f;
+        float w_scale[NW];
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - g_m) : 0.0f;
+            w_scale[w] = sc;
+            g_l += s_l[w] * sc;
+        }
+        const float inv_l = 1.0f / g_l;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            const int idx = e * 32 + lane;
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) tot += s_acc[w][idx] * w_scale[w];
+            const float val = (tot * inv_l) * fc_sigmoid(g_ptr[idx]);
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+            const float sc = amax / 127.0f;
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int qv = __float2int_rn(val * id);
+            const float sum_f = fc_warp_sum((float)qv);
+            q_dst[e].qs[lane] = (int8_t)qv;
+            if (lane == 0) q_dst[e].ds = __halves2half2(__float2half(sc), __float2half(sc * sum_f));
+        }
+    }
+}
+
 extern "C" {
 
 static size_t qops_row_bytes(int t, int K) {
@@ -1409,4 +1565,44 @@ int fc_attn_gqa_causal_gated_dpos_m(
     return (int)cudaGetLastError();
 }
 
-} // extern "C"
+
+int fc_gdn_norm_sigmoid_gate_q8_1(
+    const float* gdn_out, const float* qkv_z, const float* ssm_norm,
+    void* qx_out, int M, int n_v_heads, int head_dim, int z_offset, int qkvz_stride, float eps, void* stream
+) {
+    dim3 grid(n_v_heads, M);
+    k_gdn_norm_sigmoid_gate_q8_1<<<grid, 32, 0, (cudaStream_t)stream>>>(
+        gdn_out, qkv_z, ssm_norm, (FcBlockQ8_1*)qx_out, n_v_heads, head_dim, z_offset, qkvz_stride, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_attn_gqa_causal_gated_q8_1(
+    const float* q, const float* gate, const void* k_cache_f16, const void* v_cache_f16,
+    void* qx_out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
+) {
+    (void)head_dim;
+    dim3 grid(n_head, M);
+    dim3 block(32, 4);
+    k_attn_gqa_causal_gated_q8_1<false><<<grid, block, 0, (cudaStream_t)stream>>>(
+        q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16, (FcBlockQ8_1*)qx_out,
+        pos_start, nullptr, n_head, n_head_kv
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_attn_gqa_causal_gated_dpos_m_q8_1(
+    const float* q, const float* gate, const void* k_cache_f16, const void* v_cache_f16,
+    void* qx_out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
+) {
+    (void)head_dim;
+    dim3 grid(n_head, M);
+    dim3 block(32, 4);
+    k_attn_gqa_causal_gated_q8_1<true><<<grid, block, 0, (cudaStream_t)stream>>>(
+        q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16, (FcBlockQ8_1*)qx_out,
+        0, d_pos, n_head, n_head_kv
+    );
+    return (int)cudaGetLastError();
+}
+
+} // extern "C" 
