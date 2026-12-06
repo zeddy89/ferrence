@@ -374,17 +374,32 @@ __global__ void k_topk16_stage1(
     s_i[tid] = best_i;
     __syncthreads();
 
+    __shared__ float s_wv[8];
+    __shared__ int32_t s_wi[8];
+    const int lane = tid & 31, wid = tid >> 5;
     for (int k = 0; k < 16; ++k) {
-        // Reduce max across 256 threads in smem
-        for (int stride = 128; stride > 0; stride >>= 1) {
-            if (tid < stride) {
-                if (s_v[tid + stride] > s_v[tid] || (s_v[tid + stride] == s_v[tid] && s_i[tid + stride] < s_i[tid])) {
-                    s_v[tid] = s_v[tid + stride];
-                    s_i[tid] = s_i[tid + stride];
-                }
-            }
-            __syncthreads();
+        // Wave32 hardware shuffle reduction (only 2 __syncthreads instead of 8!)
+        float v = best_v; int32_t idx = best_i;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(v, off, 32);
+            int32_t oi = __shfl_xor(idx, off, 32);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
         }
+        if (lane == 0) { s_wv[wid] = v; s_wi[wid] = idx; }
+        __syncthreads();
+        if (wid == 0) {
+            float wv = (lane < 8) ? s_wv[lane] : -FLT_MAX;
+            int32_t wi = (lane < 8) ? s_wi[lane] : -1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor(wv, off, 8);
+                int32_t oi = __shfl_xor(wi, off, 8);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) { s_v[0] = wv; s_i[0] = wi; }
+        }
+        __syncthreads();
         const int32_t win_i = s_i[0];
         const float   win_v = s_v[0];
         if (tid == 0) {
@@ -422,28 +437,47 @@ __global__ void k_topk16_stage2(
     float* __restrict__ out_vals           // [M, 16]
 ) {
     const int row = blockIdx.x;
-    const int tid = threadIdx.x; // 0..255 (handles 2 elems each -> 512 total)
-    __shared__ float s_v[512];
-    __shared__ int32_t s_i[512];
-
+    const int tid = threadIdx.x; // 0..255 (each thread owns 2 elements in registers!)
+    const int lane = tid & 31, wid = tid >> 5;
     const int base = row * 512;
-    s_v[tid]       = part_vals[base + tid];
-    s_i[tid]       = part_ids[base + tid];
-    s_v[tid + 256] = part_vals[base + tid + 256];
-    s_i[tid + 256] = part_ids[base + tid + 256];
-    __syncthreads();
+    float v0 = part_vals[base + tid],       v1 = part_vals[base + tid + 256];
+    int32_t i0 = part_ids[base + tid],      i1 = part_ids[base + tid + 256];
 
-    if (tid == 0) {
-        for (int k = 0; k < 16; ++k) {
-            float bv = -FLT_MAX;
-            int bi = 0;
-            for (int j = 0; j < 512; ++j) {
-                if (s_v[j] > bv) { bv = s_v[j]; bi = j; }
-            }
-            out_ids[row * 16 + k] = s_i[bi];
-            out_vals[row * 16 + k] = bv;
-            s_v[bi] = -FLT_MAX;
+    __shared__ float s_wv[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ int32_t s_win_i;
+
+    for (int k = 0; k < 16; ++k) {
+        bool pick1 = (v1 > v0) || (v1 == v0 && i1 < i0);
+        float v = pick1 ? v1 : v0;
+        int32_t idx = pick1 ? i1 : i0;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(v, off, 32);
+            int32_t oi = __shfl_xor(idx, off, 32);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
         }
+        if (lane == 0) { s_wv[wid] = v; s_wi[wid] = idx; }
+        __syncthreads();
+        if (wid == 0) {
+            float wv = (lane < 8) ? s_wv[lane] : -FLT_MAX;
+            int32_t wi = (lane < 8) ? s_wi[lane] : -1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor(wv, off, 8);
+                int32_t oi = __shfl_xor(wi, off, 8);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                out_ids[row * 16 + k] = wi;
+                out_vals[row * 16 + k] = wv;
+                s_win_i = wi;
+            }
+        }
+        __syncthreads();
+        const int32_t win = s_win_i;
+        if (i0 == win) v0 = -FLT_MAX;
+        if (i1 == win) v1 = -FLT_MAX;
     }
 }
 
