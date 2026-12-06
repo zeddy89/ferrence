@@ -573,6 +573,185 @@ __global__ void k_hc_norm_q8_1(
     }
 }
 
+
+// ======================== V5A: SINGLE-WEIGHT-READ BATCHED GEMM (M=2..8) ========================
+// Reads each weight block ONCE from GDDR7/GDDR6X and dots against ALL M tokens in registers/L1!
+// Cuts M=8 verify & prefill DRAM traffic by up to 8x!
+// Grid: (ceil(N/4), ceil(M/8)), Block: (32, 4)
+template <int TYPE, int TILE_M>
+__global__ void k_gemm_dp4a_tile(
+    const uint8_t* __restrict__ W,
+    size_t row_stride,
+    const FcBlockQ8_1* __restrict__ qx,
+    float* __restrict__ y,
+    int M, int N, int K
+) {
+    const int row_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    const int m0 = blockIdx.y * TILE_M;
+    if (row_idx >= N) return;
+    const int m_cnt = min(TILE_M, M - m0);
+    const int lane = threadIdx.x;
+    const uint8_t* w_row = W + (size_t)row_idx * row_stride;
+    const int nb_q8 = K >> 5;
+
+    float acc[TILE_M];
+#pragma unroll
+    for (int t = 0; t < TILE_M; ++t) acc[t] = 0.0f;
+
+    if constexpr (TYPE == FC_TYPE_Q8_0) {
+        const int sub = lane & 3;
+        const int b_in_w = lane >> 2;
+        for (int b = b_in_w; b < nb_q8; b += 8) {
+            const uint8_t* blk = w_row + b * 34;
+            const float d_w = __half2float(*(const __half*)blk);
+            const int qw0 = fc_load_i32_from_u16(blk + 2 + sub * 8);
+            const int qw1 = fc_load_i32_from_u16(blk + 2 + sub * 8 + 4);
+#pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (t < m_cnt) {
+                    const FcBlockQ8_1* xb = qx + (size_t)(m0 + t) * nb_q8 + b;
+                    const float d_x = __low2float(xb->ds);
+                    const int* xp = (const int*)xb->qs;
+                    int sumi = __dp4a(qw0, xp[sub * 2 + 0], 0);
+                    sumi     = __dp4a(qw1, xp[sub * 2 + 1], sumi);
+                    acc[t] += (d_w * d_x) * (float)sumi;
+                }
+            }
+        }
+    } else if constexpr (TYPE == FC_TYPE_Q4_K) {
+        const int nb = K >> 8;
+        const int sub = lane & 7;
+        const int c = sub >> 1;
+        const int h32 = sub & 1;
+        const int b_in_w = lane >> 3;
+        for (int b = b_in_w; b < nb; b += 4) {
+            const uint8_t* blk = w_row + b * 144;
+            const float2 dm = __half22float2(*(const __half2*)blk);
+            uint8_t sc1, m1, sc2, m2;
+            fc_get_scale_min_k4(2 * c + 0, blk + 4, sc1, m1);
+            fc_get_scale_min_k4(2 * c + 1, blk + 4, sc2, m2);
+            const uint32_t* qsp = (const uint32_t*)(blk + 16 + c * 32 + h32 * 16);
+            const uint32_t v0 = qsp[0], v1 = qsp[1], v2 = qsp[2], v3 = qsp[3];
+            const int ql0 = (int)(v0 & 0x0F0F0F0Fu), qh0 = (int)((v0 >> 4) & 0x0F0F0F0Fu);
+            const int ql1 = (int)(v1 & 0x0F0F0F0Fu), qh1 = (int)((v1 >> 4) & 0x0F0F0F0Fu);
+            const int ql2 = (int)(v2 & 0x0F0F0F0Fu), qh2 = (int)((v2 >> 4) & 0x0F0F0F0Fu);
+            const int ql3 = (int)(v3 & 0x0F0F0F0Fu), qh3 = (int)((v3 >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (t < m_cnt) {
+                    const FcBlockQ8_1* x0 = qx + (size_t)(m0 + t) * nb_q8 + b * 8 + 2 * c + 0;
+                    const FcBlockQ8_1* x1 = qx + (size_t)(m0 + t) * nb_q8 + b * 8 + 2 * c + 1;
+                    const int* xp0 = ((const int*)x0->qs) + h32 * 4;
+                    const int* xp1 = ((const int*)x1->qs) + h32 * 4;
+                    int s0 = __dp4a(ql0, xp0[0], 0); s0 = __dp4a(ql1, xp0[1], s0); s0 = __dp4a(ql2, xp0[2], s0); s0 = __dp4a(ql3, xp0[3], s0);
+                    int s1 = __dp4a(qh0, xp1[0], 0); s1 = __dp4a(qh1, xp1[1], s1); s1 = __dp4a(qh2, xp1[2], s1); s1 = __dp4a(qh3, xp1[3], s1);
+                    const float2 ds0 = __half22float2(x0->ds);
+                    const float2 ds1 = __half22float2(x1->ds);
+                    acc[t] += dm.x * ((float)sc1 * ds0.x * (float)s0 + (float)sc2 * ds1.x * (float)s1);
+                    if (h32 == 0) acc[t] -= dm.y * ((float)m1 * ds0.y + (float)m2 * ds1.y);
+                }
+            }
+        }
+    } else if constexpr (TYPE == FC_TYPE_Q6_K) {
+        const int nb = K >> 8;
+        const int sub = lane & 15;
+        const int b_in_w = lane >> 4;
+        const int half_idx = sub >> 3;
+        const int q_grp = (sub >> 1) & 3;
+        const int is = sub & 1;
+        const int ql_off = half_idx * 64 + ((q_grp & 1) ? 32 : 0) + is * 16;
+        const int qh_off = 128 + half_idx * 32 + is * 16;
+        const int ql_shift = (q_grp >= 2) ? 4 : 0;
+        const int qh_shift = 2 * q_grp;
+        const int sc_idx = half_idx * 8 + is + 2 * q_grp;
+        const int qx_off = half_idx * 4 + q_grp;
+        for (int b = b_in_w; b < nb; b += 2) {
+            const uint8_t* blk = w_row + b * 210;
+            const float d = fc_load_f16_unaligned(blk + 208);
+            const int8_t sc = ((const int8_t*)(blk + 192))[sc_idx];
+            int q_u8[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t vl = (uint32_t)fc_load_i32_from_u16(blk + ql_off + u * 4);
+                const uint32_t vh = (uint32_t)fc_load_i32_from_u16(blk + qh_off + u * 4);
+                q_u8[u] = (int)(((vl >> ql_shift) & 0x0F0F0F0Fu) | (((vh >> qh_shift) & 0x03030303u) << 4));
+            }
+#pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (t < m_cnt) {
+                    const FcBlockQ8_1* xblk = qx + (size_t)(m0 + t) * nb_q8 + b * 8 + qx_off;
+                    const float d_x = __low2float(xblk->ds);
+                    const int* xp = ((const int*)xblk->qs) + is * 4;
+                    int sumi = 0;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        sumi = __dp4a(q_u8[u], xp[u], sumi);
+                        sumi -= 32 * __dp4a(0x01010101, xp[u], 0);
+                    }
+                    acc[t] += (d * d_x * (float)sc) * (float)sumi;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < TILE_M; ++t) {
+        if (t < m_cnt) {
+            const float v = fc_warp_sum(acc[t]);
+            if (lane == 0) y[(size_t)(m0 + t) * N + row_idx] = v;
+        }
+    }
+}
+
+// Single-weight-read batched F32/BF16 GEMM (for router F32 & PLE BF16 when M > 1!)
+template <int TILE_M>
+__global__ void k_gemm_f32_bf16_tile(
+    const uint8_t* __restrict__ W,
+    int ggml_type,
+    size_t row_stride,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int M, int N, int K
+) {
+    const int row_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    const int m0 = blockIdx.y * TILE_M;
+    if (row_idx >= N) return;
+    const int m_cnt = min(TILE_M, M - m0);
+    const int lane = threadIdx.x;
+    const uint8_t* w_row = W + (size_t)row_idx * row_stride;
+
+    float acc[TILE_M];
+#pragma unroll
+    for (int t = 0; t < TILE_M; ++t) acc[t] = 0.0f;
+
+    if (ggml_type == FC_TYPE_F32) {
+        const float* wf = (const float*)w_row;
+        for (int i = lane; i < K; i += 32) {
+            const float wv = wf[i];
+#pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (t < m_cnt) acc[t] += wv * x[(size_t)(m0 + t) * K + i];
+            }
+        }
+    } else if (ggml_type == FC_TYPE_BF16) {
+        const uint16_t* w16 = (const uint16_t*)w_row;
+        for (int i = lane; i < K; i += 32) {
+            const float wv = __uint_as_float(((uint32_t)w16[i]) << 16);
+#pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (t < m_cnt) acc[t] += wv * x[(size_t)(m0 + t) * K + i];
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TILE_M; ++t) {
+        if (t < m_cnt) {
+            const float v = fc_warp_sum(acc[t]);
+            if (lane == 0) y[(size_t)(m0 + t) * N + row_idx] = v;
+        }
+    }
+}
+
 extern "C" {
 
 int fc_init_scratch(int dev) {
@@ -616,6 +795,13 @@ int fc_gemv(
             return (int)cudaGetLastError();
         }
 
+        if (M > 1 && (ggml_type == FC_TYPE_Q8_0 || ggml_type == FC_TYPE_Q4_K)) {
+            dim3 block(32, 4);
+            dim3 grid((N + 3) / 4, (M + 7) / 8);
+            if (ggml_type == FC_TYPE_Q8_0) k_gemm_dp4a_tile<FC_TYPE_Q8_0, 8><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, M, N, K);
+            else                           k_gemm_dp4a_tile<FC_TYPE_Q4_K, 8><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, M, N, K);
+            return (int)cudaGetLastError();
+        }
         dim3 block(32, 4);
         dim3 grid((N + 3) / 4, M);
         if (ggml_type == FC_TYPE_Q8_0)      k_gemv_dp4a<FC_TYPE_Q8_0><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, N, K);
@@ -632,6 +818,22 @@ int fc_gemv(
         return (int)cudaGetLastError();
     }
 
+    if (M > 1 && ggml_type == FC_TYPE_Q6_K && M <= 64 && K <= 8192) {
+        int dev = 0; cudaGetDevice(&dev);
+        FcBlockQ8_1* qx = g_q8_1_buf[dev];
+        if (!qx) { ensure_dev_scratch(dev); qx = g_q8_1_buf[dev]; }
+        launch_quant_q8_1(x, qx, M, K, s);
+        dim3 block(32, 4);
+        dim3 grid((N + 3) / 4, (M + 7) / 8);
+        k_gemm_dp4a_tile<FC_TYPE_Q6_K, 8><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, M, N, K);
+        return (int)cudaGetLastError();
+    }
+    if (M > 1 && (ggml_type == FC_TYPE_F32 || ggml_type == FC_TYPE_BF16)) {
+        dim3 block(32, 4);
+        dim3 grid((N + 3) / 4, (M + 7) / 8);
+        k_gemm_f32_bf16_tile<8><<<grid, block, 0, s>>>((const uint8_t*)W, ggml_type, rb, x, y, M, N, K);
+        return (int)cudaGetLastError();
+    }
     dim3 block(32, 4);
     dim3 grid((N + 3) / 4, M);
     k_gemv<<<grid, block, 0, s>>>((const uint8_t*)W, ggml_type, rb, x, y, N, K);
@@ -815,6 +1017,13 @@ int fc_gemv_q8_1(
             else if (ggml_type == FC_TYPE_Q4_K) k_gemv_dp4a_splitk<FC_TYPE_Q4_K, 2><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, N, K);
             else                                k_gemv_dp4a_splitk<FC_TYPE_Q5_K, 2><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, N, K);
         }
+        return (int)cudaGetLastError();
+    }
+    if (M > 1 && (ggml_type == FC_TYPE_Q8_0 || ggml_type == FC_TYPE_Q4_K)) {
+        dim3 block(32, 4);
+        dim3 grid((N + 3) / 4, (M + 7) / 8);
+        if (ggml_type == FC_TYPE_Q8_0) k_gemm_dp4a_tile<FC_TYPE_Q8_0, 8><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, M, N, K);
+        else                           k_gemm_dp4a_tile<FC_TYPE_Q4_K, 8><<<grid, block, 0, s>>>((const uint8_t*)W, rb, qx, y, M, N, K);
         return (int)cudaGetLastError();
     }
     dim3 block(32, 4);

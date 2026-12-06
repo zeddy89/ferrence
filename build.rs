@@ -10,6 +10,7 @@ fn main() {
         "cuda/probe.cu",
         "cuda/gemv.cu",
         "cuda/qwen4_ops.cu",
+        "cuda/dflash_ops.cu",
     ];
 
     println!("cargo:rerun-if-changed=cuda/ferrence_cuda.h");

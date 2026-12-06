@@ -247,6 +247,19 @@ extern "C" {
         m: c_int, embd: c_int, hc: c_int, eps: f32, stream: *mut c_void,
     ) -> c_int;
 
+        pub fn fc_hc_stream_mean_tap(res_hc: *const f32, feat_out: *mut f32, m: c_int, embd: c_int, hc: c_int, n_taps: c_int, tap_idx: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_embed_lookup_plain(tok_embd: *const c_void, dtype: c_int, token_ids: *const i32, out: *mut f32, m: c_int, embd: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_rms_norm_f32(x: *const f32, w: *const f32, y: *mut f32, m: c_int, d: c_int, eps: f32, stream: *mut c_void) -> c_int;
+    pub fn fc_add_inplace_f32(dst: *mut f32, src: *const f32, n: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash2_dyn_conv(x: *const f32, dyn_w: *const f32, base: *const f32, out: *mut f32, b: c_int, embd: c_int, kern: c_int, group_size: c_int, side: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash_inject_kv(k_in: *const f32, v_in: *const f32, k_norm: *const f32, k_cache_f16: *mut c_void, v_cache_f16: *mut c_void, m: c_int, pos_start: c_int, max_ctx: c_int, n_kv: c_int, head_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash_qk_norm_rope(q_io: *mut f32, k_io: *mut f32, q_norm: *const f32, k_norm: *const f32, b: c_int, pos_start: c_int, n_head: c_int, n_kv: c_int, head_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash_gqa_attn(q: *const f32, k_cache_f16: *const c_void, v_cache_f16: *const c_void, k_blk: *const f32, v_blk: *const f32, out: *mut f32, b: c_int, ctx_len: c_int, max_ctx: c_int, swa_window: c_int, n_head: c_int, n_kv: c_int, causal: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_dflash2_select_draft(logits_draft: *const f32, sel_prev_q8: *const c_void, sel_next_q8: *const c_void, gate: *const f32, anchor_tok: i32, part_ids: *mut i32, part_vals: *mut f32, cand_ids: *mut i32, cand_vals: *mut f32, draft_out: *mut i32, n_draft: c_int, n_vocab: c_int, top_k: c_int, rank: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_argmax_batch_f32(logits: *const f32, out_ids: *mut i32, m: c_int, n_vocab: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_conv_state_advance(conv_state: *mut f32, saved: *const f32, n_commit: c_int, dim: c_int, hist: c_int, stride: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+
     pub fn fc_argmax_f32(
         logits: *const f32, out_idx: *mut i32, n_vocab: c_int,
         stream: *mut c_void,

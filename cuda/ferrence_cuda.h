@@ -358,6 +358,21 @@ int fc_hc_norm_q8_1(
     void* stream
 );
 
+
+// V5B: DFlash2 + Rollback Verify ops
+int fc_hc_stream_mean_tap(const float* res_hc, float* feat_out, int M, int embd, int hc, int n_taps, int tap_idx, void* stream);
+int fc_embed_lookup_plain(const void* tok_embd, int dtype, const int32_t* token_ids, float* out, int M, int embd, void* stream);
+int fc_rms_norm_f32(const float* x, const float* w, float* y, int M, int D, float eps, void* stream);
+int fc_add_inplace_f32(float* dst, const float* src, int n, void* stream);
+int fc_dflash2_dyn_conv(const float* x, const float* dyn, const float* base, float* out, int B, int embd, int kern, int group_size, int side, void* stream);
+int fc_dflash_inject_kv(const float* k_in, const float* v_in, const float* k_norm, void* k_cache_f16, void* v_cache_f16, int M, int pos_start, int max_ctx, int n_kv, int head_dim, float rope_base, float eps, void* stream);
+int fc_dflash_qk_norm_rope(float* q_io, float* k_io, const float* q_norm, const float* k_norm, int B, int pos_start, int n_head, int n_kv, int head_dim, float rope_base, float eps, void* stream);
+int fc_dflash_gqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f16, const float* k_blk, const float* v_blk, float* out, int B, int ctx_len, int max_ctx, int swa_window, int n_head, int n_kv, int causal, void* stream);
+int fc_dflash2_select_draft(const float* logits_draft, const void* sel_prev_q8, const void* sel_next_q8, const float* gate, int32_t anchor_tok, int32_t* part_ids, float* part_vals, int32_t* cand_ids, float* cand_vals, int32_t* draft_out, int n_draft, int n_vocab, int top_k, int rank, void* stream);
+int fc_argmax_batch_f32(const float* logits, int32_t* out_ids, int M, int n_vocab, void* stream);
+int fc_conv_state_advance(float* conv_state, const float* saved, int n_commit, int dim, int hist, int stride, void* stream);
+int fc_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);
+
 #ifdef __cplusplus
 }
 #endif

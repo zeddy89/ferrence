@@ -1,7 +1,9 @@
+mod dflash;
 mod engine;
 mod ffi;
 mod gguf;
 mod ple;
+mod server;
 mod tokenizer;
 mod weights;
 
@@ -20,6 +22,9 @@ struct Args {
     /// Optional separate PLE Engram GGUF
     #[arg(long)]
     ple: Option<PathBuf>,
+    /// Optional DFlash2 draft GGUF for block-diffusion speculative decoding
+    #[arg(long)]
+    dflash: Option<PathBuf>,
     /// Prompt text
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
@@ -56,6 +61,12 @@ struct Args {
     /// Put Stage 0 on RTX 4080 and Stage 1 (+ LM head) on RTX 5080
     #[arg(long)]
     reverse_stages: bool,
+    /// Start OpenAI-compatible HTTP/SSE server (e.g. 0.0.0.0:8088)
+    #[arg(long)]
+    serve: Option<String>,
+    /// Benchmark batched M=8 verify forward pass latency
+    #[arg(long)]
+    bench_m8: bool,
     /// Run N benchmark repetitions (resetting state each rep) and report median tok/s
     #[arg(long, default_value_t = 1)]
     reps: usize,
@@ -104,7 +115,150 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), args.split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, args.reverse_stages)?;
+    let (split_layer, reverse_stages) = if args.dflash.is_some() && !args.reverse_stages && args.split_layer == 23 {
+        (20, true) // Keep all 5 DFlash2 tap layers [20,24,28,32,36] + output.weight + DFlash2 on RTX 5080!
+    } else {
+        (args.split_layer, args.reverse_stages)
+    };
+    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, reverse_stages)?;
+    if let Some(ref addr) = args.serve {
+        return server::serve(addr, &mut eng, &tok);
+    }
+    if args.bench_m8 {
+        let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];
+        let _ = eng.forward(&block8, false)?;
+        let mut times = Vec::new();
+        for _ in 0..10 {
+            eng.reset();
+            let t0 = Instant::now();
+            let _ = eng.forward(&block8, false)?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!("M=8 TARGET VERIFY BENCH: median={:.2} ms (min={:.2}, max={:.2}) -> 4.5-tok/step ceiling = {:.1} tok/s!",
+            times[times.len()/2], times[0], times[times.len()-1], 4500.0 / times[times.len()/2]);
+        return Ok(());
+    }
+
+
+    if let Some(ref df_path) = args.dflash {
+        let mut df = dflash::DFlash2Drafter::load(
+            df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab,
+        )?;
+        eng.enable_dflash_verify(df.target_layers.clone());
+        let (lm_ptr, lm_dt) = eng.lm_head_info();
+        let s1_stream = eng.stage1_stream();
+
+        let mut tps_samples = Vec::new();
+        for rep in 0..args.reps {
+            if rep > 0 { eng.reset(); df.reset(); }
+            let t_pre = Instant::now();
+            // Chunked prefill with DFlash2 feature injection
+            let mut off = 0usize;
+            let mut next_tok = 0i32;
+            while off < prompt_ids.len() {
+                let end = (off + args.max_batch).min(prompt_ids.len());
+                let pos0 = eng.pos;
+                let out = eng.forward_dflash_step(&prompt_ids[off..end], false, false)?;
+                df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
+                next_tok = out[0];
+                off = end;
+            }
+            let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+            if rep == 0 {
+                print!("Output: {}", args.prompt);
+                let _ = std::io::stdout().flush();
+            }
+            let mut generated = Vec::with_capacity(args.max_tokens);
+            generated.push(next_tok);
+            if rep == 0 {
+                print!("{}", tok.decode_token(next_tok));
+                let _ = std::io::stdout().flush();
+            }
+
+            let mut rounds = 0usize;
+            let mut total_accepted_drafts = 0usize;
+            let mut total_drafted = 0usize;
+            let mut draft_ms_sum = 0.0f64;
+            let mut verify_ms_sum = 0.0f64;
+            let mut rb_ms_sum = 0.0f64;
+            let t_dec = Instant::now();
+
+            while generated.len() < args.max_tokens && next_tok != hp.eos_token_id && eng.pos + 8 <= eng.max_ctx {
+                let pos0 = eng.pos;
+                let td0 = Instant::now();
+                let drafts = df.draft_block(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                draft_ms_sum += td0.elapsed().as_secs_f64() * 1000.0;
+
+                let mut block = [0i32; 8];
+                block[0] = next_tok;
+                block[1..8].copy_from_slice(&drafts);
+
+                let tv0 = Instant::now();
+                let target_next = eng.forward_dflash_step(&block, true, true)?;
+                verify_ms_sum += tv0.elapsed().as_secs_f64() * 1000.0;
+
+                // Exact lossless greedy prefix acceptance!
+                let mut n_match = 0usize;
+                for i in 0..7 {
+                    if target_next[i] == drafts[i] {
+                        n_match += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let n_commit = n_match + 1; // 1..=8
+                let tr0 = Instant::now();
+                eng.rollback_verify(8, n_commit);
+                // Inject accepted n_commit features into DFlash2 KV cache
+                df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
+                rb_ms_sum += tr0.elapsed().as_secs_f64() * 1000.0;
+
+                rounds += 1;
+                total_accepted_drafts += n_match;
+                total_drafted += 7;
+
+                let mut hit_eos = false;
+                for i in 0..n_commit {
+                    let t = target_next[i];
+                    if generated.len() >= args.max_tokens { break; }
+                    generated.push(t);
+                    if rep == 0 {
+                        print!("{}", tok.decode_token(t));
+                        let _ = std::io::stdout().flush();
+                    }
+                    if t == hp.eos_token_id { hit_eos = true; break; }
+                }
+                next_tok = target_next[n_commit - 1];
+                if hit_eos { break; }
+            }
+            if rep == 0 { println!(); }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let dec_toks = generated.len().saturating_sub(1);
+            let tps = if dec_toks > 0 { dec_toks as f64 / dec_s } else { 0.0 };
+            tps_samples.push(tps);
+            let avg_step = if rounds > 0 { dec_toks as f64 / rounds as f64 } else { 0.0 };
+            let acc_pct = if total_drafted > 0 { 100.0 * total_accepted_drafts as f64 / total_drafted as f64 } else { 0.0 };
+            println!(
+                "[DFlash2 rep {}/{}] Prefill: {} tok in {:.2}ms ({:.1} t/s) | Decode: {} tok in {:.3}s ({:.2} tok/s, avg_accept={:.2}/8, draft_hit={:.1}%) | per-round: draft={:.2}ms verify={:.2}ms rb+inj={:.2}ms",
+                rep + 1, args.reps, prompt_ids.len(), pre_ms, prompt_ids.len() as f64 / (pre_ms / 1000.0),
+                dec_toks, dec_s, tps, avg_step, acc_pct,
+                draft_ms_sum / rounds.max(1) as f64,
+                verify_ms_sum / rounds.max(1) as f64,
+                rb_ms_sum / rounds.max(1) as f64,
+            );
+            if rep == 0 {
+                println!("Generated IDs ({}): {:?}", generated.len().min(32), &generated[..generated.len().min(32)]);
+            }
+        }
+        if tps_samples.len() > 1 {
+            let mut sorted = tps_samples.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            println!("DFLASH2 BENCH SUMMARY ({} reps): median={:.2} tok/s, min={:.2}, max={:.2}", sorted.len(), sorted[sorted.len()/2], sorted[0], sorted[sorted.len()-1]);
+        }
+        return Ok(());
+    }
 
     let mut tps_samples = Vec::new();
     for rep in 0..args.reps {

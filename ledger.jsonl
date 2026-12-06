@@ -5,3 +5,5 @@
 {"run":"V4","desc":"Hardware __dp4a Q8_1 kernels (Q8_0 836/618 GB/s, Q4_K 590/417 GB/s, Q5_K 599/438 GB/s) + CUDA Graphs + L2 persist","median_tps":143.52,"ms_per_tok":6.97,"prefill_tps":665.4,"parity_cos_vs_llama_cuda":0.9976}
 {"run":"V4B","desc":"Fused hc_norm_q8_1 + zero redundant quantize_q8_1 + interleaved Q4_K MoE pair (split=25)","median_tps":145.67,"ms_per_tok":6.86,"prefill_tps":668.9,"parity_cos_vs_llama_cuda":0.9976}
 {"run":"V4C","desc":"Added Q6_K __dp4a MoE down + split_layer=27 (14.32 GiB 5080 / 8.11 GiB 4080)","median_tps":146.90,"ms_per_tok":6.81,"prefill_tps":700.4,"parity_cos_vs_llama_cuda":0.9974}
+{"run":"V5A","desc":"Single-weight-read B=8 dp4a GEMM (Q8_0/Q4_K/Q6_K/F32/BF16) + native Rust OpenAI HTTP/SSE server","median_tps":147.06,"ms_per_tok":6.80,"prefill_tps":756.5,"m8_verify_ms":17.34}
+{"run":"V5B","desc":"Native 5-layer DFlash2 block-diffusion speculative decoder (GPU top-16 bigram selector + exact GDN/PLE rollback)","coding_tps":192.03,"coding_avg_accept":3.97,"math_tps":151.72,"math_avg_accept":3.18,"draft_ms":2.28,"verify_ms":18.15,"rb_inj_ms":0.22}

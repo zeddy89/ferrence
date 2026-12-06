@@ -1,0 +1,364 @@
+use crate::ffi::*;
+use crate::gguf::{GgmlType, GgufModel};
+use anyhow::{anyhow, Result};
+use std::os::raw::{c_int, c_void};
+use std::path::Path;
+use std::time::Instant;
+
+struct DfTensor {
+    buf: DevBuf,
+    dtype: GgmlType,
+}
+impl DfTensor {
+    fn load(g: &GgufModel, name: &str, dev: c_int) -> Result<Self> {
+        let (info, slice) = g.tensor_bytes(name)?;
+        Ok(Self { buf: DevBuf::upload(dev, slice), dtype: info.dtype })
+    }
+    fn ptr(&self) -> *const c_void { self.buf.ptr }
+    fn f32_ptr(&self) -> *const f32 { self.buf.as_f32() }
+    fn dt(&self) -> c_int { self.dtype as c_int }
+}
+
+struct DfLayer {
+    attn_norm: DfTensor,
+    attn_conv_base: DfTensor,
+    attn_conv_proj: DfTensor,
+    wq: DfTensor,
+    wk: DfTensor,
+    wv: DfTensor,
+    wo: DfTensor,
+    q_norm: DfTensor,
+    k_norm: DfTensor,
+    ffn_norm: DfTensor,
+    ffn_conv_base: DfTensor,
+    ffn_conv_proj: DfTensor,
+    ffn_gate: DfTensor,
+    ffn_up: DfTensor,
+    ffn_down: DfTensor,
+    k_cache: DevBuf, // [max_ctx, 2, 128] f16
+    v_cache: DevBuf, // [max_ctx, 2, 128] f16
+}
+
+pub struct DFlash2Drafter {
+    pub dev: c_int,
+    pub target_layers: Vec<usize>,
+    pub block_size: usize, // 8
+    pub mask_token_id: i32,
+    pub n_layer: usize,    // 5
+    pub embd: usize,       // 2048
+    pub n_ff: usize,       // 6144
+    pub n_head: usize,     // 16
+    pub n_kv: usize,       // 2
+    pub head_dim: usize,   // 128
+    pub rope_base: f32,    // 1e7
+    pub rms_eps: f32,      // 1e-6
+    pub conv_kern: usize,  // 2
+    pub conv_group: usize, // 16
+    pub sel_rank: usize,   // 256
+    pub sel_top_k: usize,  // 16
+    pub swa_window: usize, // 2048
+    pub causal: bool,
+    pub max_ctx: usize,
+    pub n_vocab: usize,
+    // Weights (all on Stage 1 = RTX 5080!)
+    tok_embd_copy: DevBuf,
+    tok_embd_dtype: GgmlType,
+    fc_w: DfTensor,
+    enc_norm: DfTensor,
+    output_norm: DfTensor,
+    sel_hidden: DfTensor,
+    sel_prev: DfTensor,
+    sel_next: DfTensor,
+    layers: Vec<DfLayer>,
+    // Scratch on Stage 1
+    inp_g: DevBuf,        // [max_batch, 2048]
+    inp_g_norm: DevBuf,   // [max_batch, 2048]
+    inj_k: DevBuf,        // [max_batch, 256]
+    inj_v: DevBuf,        // [max_batch, 256]
+    blk_toks: DevBuf,     // [8] i32
+    blk_toks_host: PinnedHostBuf,
+    draft_out: DevBuf,    // [7] i32
+    draft_out_host: PinnedHostBuf,
+    inp_l: DevBuf,        // [8, 2048]
+    h_norm: DevBuf,       // [8, 2048]
+    h_conv: DevBuf,       // [8, 2048]
+    dyn_buf: DevBuf,      // [8, 512]
+    q_buf: DevBuf,        // [8, 2048]
+    k_buf: DevBuf,        // [8, 256]
+    v_buf: DevBuf,        // [8, 256]
+    attn_ctx: DevBuf,     // [8, 2048]
+    attn_out: DevBuf,     // [8, 2048]
+    ffn_h: DevBuf,        // [8, 6144]
+    ffn_out: DevBuf,      // [8, 2048]
+    embd_out: DevBuf,     // [8, 2048]
+    qx_tmp: DevBuf,       // [8, 6144/32] Q8_1
+    logits_7: DevBuf,     // [7, n_vocab]
+    sel_gate: DevBuf,     // [7, 256]
+    part_ids: DevBuf,     // [7 * 512] i32
+    part_vals: DevBuf,    // [7 * 512] f32
+    cand_ids: DevBuf,     // [7 * 16] i32
+    cand_vals: DevBuf,    // [7 * 16] f32
+    pub ctx_len: usize,
+}
+
+impl DFlash2Drafter {
+    pub fn load(
+        dflash_path: &Path,
+        target_gguf: &GgufModel,
+        dev: c_int,
+        max_ctx: usize,
+        max_batch: usize,
+        n_vocab: usize,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let g = GgufModel::open(dflash_path, None)?;
+
+        let n_layer = g.kv_u32("dflash.block_count")? as usize;
+        let embd = g.kv_u32("dflash.embedding_length")? as usize;
+        let n_ff = g.kv_u32("dflash.feed_forward_length")? as usize;
+        let n_head = g.kv_u32("dflash.attention.head_count")? as usize;
+        let n_kv = g.kv_u32("dflash.attention.head_count_kv")? as usize;
+        let head_dim = g.kv_u32("dflash.attention.key_length")? as usize;
+        let rope_base = g.kv_f32("dflash.rope.freq_base")?;
+        let rms_eps = g.kv_f32("dflash.attention.layer_norm_rms_epsilon")?;
+        let block_size = g.kv_u32("dflash.block_size")? as usize;
+        let conv_kern = g.kv_u32("dflash.conv_kernel_size")? as usize;
+        let conv_group = g.kv_u32("dflash.conv_group_size")? as usize;
+        let sel_rank = g.kv_u32("dflash.selector_rank")? as usize;
+        let sel_top_k = g.kv_u32("dflash.selector_top_k")? as usize;
+        let swa_window = g.kv_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
+        let causal = match g.kv.get("dflash.attention.causal") {
+            Some(crate::gguf::GgufValue::Bool(b)) => *b,
+            _ => true,
+        };
+        let mask_token_id = g.kv_u32("tokenizer.ggml.mask_token_id").unwrap_or(248077) as i32;
+        let target_layers: Vec<usize> = g
+            .kv
+            .get("dflash.target_layers")
+            .ok_or_else(|| anyhow!("missing dflash.target_layers"))?
+            .as_u32_vec()?
+            .into_iter()
+            .map(|x| x as usize)
+            .collect();
+
+        // Duplicate target's token_embd.weight onto Stage 1 GPU (286 MB) for zero-hop embedding lookup
+        let (emb_info, emb_bytes) = target_gguf.tensor_bytes("token_embd.weight")?;
+        let tok_embd_copy = DevBuf::upload(dev, emb_bytes);
+        let tok_embd_dtype = emb_info.dtype;
+
+        let fc_w = DfTensor::load(&g, "fc.weight", dev)?;
+        let enc_norm = DfTensor::load(&g, "enc.output_norm.weight", dev)?;
+        let output_norm = DfTensor::load(&g, "output_norm.weight", dev)?;
+        let sel_hidden = DfTensor::load(&g, "selector_hidden.weight", dev)?;
+        let sel_prev = DfTensor::load(&g, "selector_predecessor.weight", dev)?;
+        let sel_next = DfTensor::load(&g, "selector_successor.weight", dev)?;
+
+        let mut layers = Vec::with_capacity(n_layer);
+        let kv_bytes = max_ctx * n_kv * head_dim * 2;
+        for il in 0..n_layer {
+            let p = format!("blk.{il}");
+            layers.push(DfLayer {
+                attn_norm: DfTensor::load(&g, &format!("{p}.attn_norm.weight"), dev)?,
+                attn_conv_base: DfTensor::load(&g, &format!("{p}.attn_conv_base"), dev)?,
+                attn_conv_proj: DfTensor::load(&g, &format!("{p}.attn_conv_proj.weight"), dev)?,
+                wq: DfTensor::load(&g, &format!("{p}.attn_q.weight"), dev)?,
+                wk: DfTensor::load(&g, &format!("{p}.attn_k.weight"), dev)?,
+                wv: DfTensor::load(&g, &format!("{p}.attn_v.weight"), dev)?,
+                wo: DfTensor::load(&g, &format!("{p}.attn_output.weight"), dev)?,
+                q_norm: DfTensor::load(&g, &format!("{p}.attn_q_norm.weight"), dev)?,
+                k_norm: DfTensor::load(&g, &format!("{p}.attn_k_norm.weight"), dev)?,
+                ffn_norm: DfTensor::load(&g, &format!("{p}.ffn_norm.weight"), dev)?,
+                ffn_conv_base: DfTensor::load(&g, &format!("{p}.ffn_conv_base"), dev)?,
+                ffn_conv_proj: DfTensor::load(&g, &format!("{p}.ffn_conv_proj.weight"), dev)?,
+                ffn_gate: DfTensor::load(&g, &format!("{p}.ffn_gate.weight"), dev)?,
+                ffn_up: DfTensor::load(&g, &format!("{p}.ffn_up.weight"), dev)?,
+                ffn_down: DfTensor::load(&g, &format!("{p}.ffn_down.weight"), dev)?,
+                k_cache: DevBuf::alloc_zero(dev, kv_bytes),
+                v_cache: DevBuf::alloc_zero(dev, kv_bytes),
+            });
+        }
+
+        let f = |n: usize| DevBuf::alloc(dev, n * 4);
+        let n_draft = block_size - 1;
+        println!(
+            "Loaded DFlash2 drafter on GPU {} in {:.2}s: {} layers, B={}, mask={}, taps={:?}, top_k={}, rank={}",
+            dev, t0.elapsed().as_secs_f64(), n_layer, block_size, mask_token_id, target_layers, sel_top_k, sel_rank
+        );
+
+        Ok(Self {
+            dev, target_layers, block_size, mask_token_id,
+            n_layer, embd, n_ff, n_head, n_kv, head_dim, rope_base, rms_eps,
+            conv_kern, conv_group, sel_rank, sel_top_k, swa_window, causal, max_ctx, n_vocab,
+            tok_embd_copy, tok_embd_dtype, fc_w, enc_norm, output_norm, sel_hidden, sel_prev, sel_next, layers,
+            inp_g: f(max_batch * embd),
+            inp_g_norm: f(max_batch * embd),
+            inj_k: f(max_batch * n_kv * head_dim),
+            inj_v: f(max_batch * n_kv * head_dim),
+            blk_toks: f(block_size),
+            blk_toks_host: PinnedHostBuf::alloc(block_size * 4),
+            draft_out: f(n_draft),
+            draft_out_host: PinnedHostBuf::alloc(n_draft * 4),
+            inp_l: f(block_size * embd),
+            h_norm: f(block_size * embd),
+            h_conv: f(block_size * embd),
+            dyn_buf: f(block_size * 2 * conv_kern * (embd / conv_group)),
+            q_buf: f(block_size * n_head * head_dim),
+            k_buf: f(block_size * n_kv * head_dim),
+            v_buf: f(block_size * n_kv * head_dim),
+            attn_ctx: f(block_size * n_head * head_dim),
+            attn_out: f(block_size * embd),
+            ffn_h: f(block_size * n_ff),
+            ffn_out: f(block_size * embd),
+            embd_out: f(block_size * embd),
+            qx_tmp: DevBuf::alloc(dev, max_batch.max(block_size) * (n_ff.max(5 * embd) / 32) * 36),
+            logits_7: f(n_draft * n_vocab),
+            sel_gate: f(n_draft * sel_rank),
+            part_ids: f(n_draft * 512),
+            part_vals: f(n_draft * 512),
+            cand_ids: f(n_draft * sel_top_k),
+            cand_vals: f(n_draft * sel_top_k),
+            ctx_len: 0,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.ctx_len = 0;
+    }
+
+    /// Inject `m` target feature rows `[m, 10240]` (already resident on Stage 1 GPU!) into DFlash2's 5-layer KV cache!
+    pub fn inject_context(&mut self, features_dev: *const f32, m: usize, pos_start: usize, stream: *mut c_void) {
+        if m == 0 { return; }
+        let m_i = m as c_int;
+        let embd = self.embd as c_int;
+        let feat_dim = (self.target_layers.len() * self.embd) as c_int; // 10240
+        let kv_dim = (self.n_kv * self.head_dim) as c_int; // 256
+        unsafe {
+            cuda_check(fc_set_device(self.dev), "df set_dev");
+            // fc.weight [10240, 2048] @ features -> inp_g [m, 2048]
+            cuda_check(fc_quantize_q8_1(features_dev, self.qx_tmp.ptr, m_i, feat_dim, stream), "df q_feat");
+            cuda_check(fc_gemv_q8_1(self.fc_w.ptr(), self.fc_w.dt(), self.qx_tmp.ptr, features_dev, self.inp_g.as_f32_mut(), m_i, embd, feat_dim, stream), "df fc");
+            cuda_check(fc_rms_norm_f32(self.inp_g.as_f32(), self.enc_norm.f32_ptr(), self.inp_g_norm.as_f32_mut(), m_i, embd, self.rms_eps, stream), "df enc_norm");
+            cuda_check(fc_quantize_q8_1(self.inp_g_norm.as_f32(), self.qx_tmp.ptr, m_i, embd, stream), "df q_inpg");
+
+            for lw in &self.layers {
+                cuda_check(fc_gemv_q8_1(lw.wk.ptr(), lw.wk.dt(), self.qx_tmp.ptr, self.inp_g_norm.as_f32(), self.inj_k.as_f32_mut(), m_i, kv_dim, embd, stream), "df inj_k");
+                cuda_check(fc_gemv_q8_1(lw.wv.ptr(), lw.wv.dt(), self.qx_tmp.ptr, self.inp_g_norm.as_f32(), self.inj_v.as_f32_mut(), m_i, kv_dim, embd, stream), "df inj_v");
+                cuda_check(fc_dflash_inject_kv(
+                    self.inj_k.as_f32(), self.inj_v.as_f32(), lw.k_norm.f32_ptr(),
+                    lw.k_cache.ptr, lw.v_cache.ptr,
+                    m_i, pos_start as c_int, self.max_ctx as c_int, self.n_kv as c_int, self.head_dim as c_int,
+                    self.rope_base, self.rms_eps, stream,
+                ), "df store_kv");
+            }
+        }
+        self.ctx_len = pos_start + m;
+    }
+
+    /// Run 5-layer DFlash2 denoising on `[anchor, MASK x 7]` + shared `output.weight` + GPU selector walk -> returns 7 draft tokens!
+    pub fn draft_block(
+        &mut self,
+        anchor_tok: i32,
+        pos_start: usize,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) -> [i32; 7] {
+        let b = self.block_size as c_int; // 8
+        let n_draft = (self.block_size - 1) as c_int; // 7
+        let embd = self.embd as c_int;
+        let n_ff = self.n_ff as c_int;
+        let q_dim = (self.n_head * self.head_dim) as c_int; // 2048
+        let kv_dim = (self.n_kv * self.head_dim) as c_int;  // 256
+        let dyn_dim = (2 * self.conv_kern * (self.embd / self.conv_group)) as c_int; // 512
+
+        unsafe {
+            let hp = self.blk_toks_host.ptr as *mut i32;
+            *hp = anchor_tok;
+            for i in 1..self.block_size {
+                *hp.add(i) = self.mask_token_id;
+            }
+            cuda_check(fc_set_device(self.dev), "df set_dev draft");
+            cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df h2d toks");
+            cuda_check(fc_embed_lookup_plain(
+                self.tok_embd_copy.ptr, self.tok_embd_dtype as c_int,
+                self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
+            ), "df embd");
+
+            for lw in &self.layers {
+                // Attention sublayer
+                cuda_check(fc_rms_norm_f32(self.inp_l.as_f32(), lw.attn_norm.f32_ptr(), self.h_norm.as_f32_mut(), b, embd, self.rms_eps, stream), "df anorm");
+                cuda_check(fc_gemv(lw.attn_conv_proj.ptr(), lw.attn_conv_proj.dt(), self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df aconv_p");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
+                ), "df aconv0");
+
+                cuda_check(fc_quantize_q8_1(self.h_conv.as_f32(), self.qx_tmp.ptr, b, embd, stream), "df q_hc");
+                cuda_check(fc_gemv_q8_1(lw.wq.ptr(), lw.wq.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.q_buf.as_f32_mut(), b, q_dim, embd, stream), "df wq");
+                cuda_check(fc_gemv_q8_1(lw.wk.ptr(), lw.wk.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.k_buf.as_f32_mut(), b, kv_dim, embd, stream), "df wk");
+                cuda_check(fc_gemv_q8_1(lw.wv.ptr(), lw.wv.dt(), self.qx_tmp.ptr, self.h_conv.as_f32(), self.v_buf.as_f32_mut(), b, kv_dim, embd, stream), "df wv");
+
+                cuda_check(fc_dflash_qk_norm_rope(
+                    self.q_buf.as_f32_mut(), self.k_buf.as_f32_mut(), lw.q_norm.f32_ptr(), lw.k_norm.f32_ptr(),
+                    b, pos_start as c_int, self.n_head as c_int, self.n_kv as c_int, self.head_dim as c_int,
+                    self.rope_base, self.rms_eps, stream,
+                ), "df qk_rope");
+                cuda_check(fc_dflash_gqa_attn(
+                    self.q_buf.as_f32(), lw.k_cache.ptr, lw.v_cache.ptr,
+                    self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.as_f32_mut(),
+                    b, self.ctx_len as c_int, self.max_ctx as c_int, self.swa_window as c_int,
+                    self.n_head as c_int, self.n_kv as c_int, if self.causal { 1 } else { 0 }, stream,
+                ), "df attn");
+                cuda_check(fc_gemv(lw.wo.ptr(), lw.wo.dt(), self.attn_ctx.as_f32(), self.attn_out.as_f32_mut(), b, embd, q_dim, stream), "df wo");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.attn_out.as_f32(), self.dyn_buf.as_f32(), lw.attn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 1, stream,
+                ), "df aconv1");
+                cuda_check(fc_add_inplace_f32(self.inp_l.as_f32_mut(), self.h_conv.as_f32(), b * embd, stream), "df add1");
+
+                // FFN sublayer
+                cuda_check(fc_rms_norm_f32(self.inp_l.as_f32(), lw.ffn_norm.f32_ptr(), self.h_norm.as_f32_mut(), b, embd, self.rms_eps, stream), "df fnorm");
+                cuda_check(fc_gemv(lw.ffn_conv_proj.ptr(), lw.ffn_conv_proj.dt(), self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df fconv_p");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.h_norm.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 0, stream,
+                ), "df fconv0");
+                cuda_check(fc_dense_gate_up_swiglu(
+                    lw.ffn_gate.ptr(), lw.ffn_gate.dt(), lw.ffn_up.ptr(), lw.ffn_up.dt(),
+                    self.h_conv.as_f32(), self.ffn_h.as_f32_mut(), b, n_ff, embd, stream,
+                ), "df ffn_gu");
+                cuda_check(fc_gemv(lw.ffn_down.ptr(), lw.ffn_down.dt(), self.ffn_h.as_f32(), self.ffn_out.as_f32_mut(), b, embd, n_ff, stream), "df ffn_d");
+                cuda_check(fc_dflash2_dyn_conv(
+                    self.ffn_out.as_f32(), self.dyn_buf.as_f32(), lw.ffn_conv_base.f32_ptr(), self.h_conv.as_f32_mut(),
+                    b, embd, self.conv_kern as c_int, self.conv_group as c_int, 1, stream,
+                ), "df fconv1");
+                cuda_check(fc_add_inplace_f32(self.inp_l.as_f32_mut(), self.h_conv.as_f32(), b * embd, stream), "df add2");
+            }
+
+            // Output norm for positions 1..7 only!
+            let inp_pos1 = self.inp_l.as_f32().add(self.embd);
+            let embd_pos1 = self.embd_out.as_f32_mut();
+            cuda_check(fc_rms_norm_f32(inp_pos1, self.output_norm.f32_ptr(), embd_pos1, n_draft, embd, self.rms_eps, stream), "df out_norm");
+
+            // Shared target LM head on 7 positions (single-weight-read Q6_K tile!)
+            cuda_check(fc_gemv(target_lm_head_ptr, target_lm_head_dt, embd_pos1, self.logits_7.as_f32_mut(), n_draft, self.n_vocab as c_int, embd, stream), "df lm_head");
+            // Selector hidden gate [7, 256]
+            cuda_check(fc_gemv(self.sel_hidden.ptr(), self.sel_hidden.dt(), embd_pos1, self.sel_gate.as_f32_mut(), n_draft, self.sel_rank as c_int, embd, stream), "df sel_hid");
+            // Exact top-16 + 7-step bigram lattice walk on GPU -> 7 int32 draft IDs!
+            cuda_check(fc_dflash2_select_draft(
+                self.logits_7.as_f32(), self.sel_prev.ptr(), self.sel_next.ptr(), self.sel_gate.as_f32(),
+                anchor_tok,
+                self.part_ids.as_i32_mut(), self.part_vals.as_f32_mut(),
+                self.cand_ids.as_i32_mut(), self.cand_vals.as_f32_mut(),
+                self.draft_out.as_i32_mut(),
+                n_draft, self.n_vocab as c_int, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
+            ), "df select");
+
+            cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 4, stream), "df d2h draft");
+            cuda_check(fc_stream_sync(stream), "df sync");
+            let mut res = [0i32; 7];
+            std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
+            res
+        }
+    }
+}
