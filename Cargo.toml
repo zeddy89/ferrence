@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 build = "build.rs"
 
+[features]
+default = ["cuda"]
+cuda = []
+hip = []
+
 [dependencies]
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
