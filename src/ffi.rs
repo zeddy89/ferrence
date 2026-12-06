@@ -95,6 +95,13 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+        pub fn fc_hc_up_pre_mix(
+        w_up: *const c_void, up_type: c_int,
+        lo: *const f32, xn: *const f32, mixed: *mut f32,
+        m: c_int, embd: c_int, hc: c_int, lr: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     pub fn fc_hc_pre_mix(
         xn: *const f32, gate: *const f32, mixed: *mut f32,
         m: c_int, embd: c_int, hc: c_int,

@@ -574,9 +574,9 @@ __global__ void k_attn_prep_qk_store_kv(
     }
 }
 
-// Causal GQA Attention + Fused Sigmoid Output Gate (online softmax, exact for all kv_len)
-// 1 warp (32 lanes) per (head, token): each lane owns 8 dims of head_dim=256!
-// Grid: (n_head, M), Block: (32)
+// Parallel 8-warp/head Causal GQA FlashDecode + Fused Sigmoid Output Gate!
+// Each of the 8 warps processes 1/8 of the KV timeline, then merges online-softmax (m, l, acc) in smem!
+// Grid: (n_head, M), Block: (32, 8)
 __global__ void k_attn_gqa_causal_gated_256(
     const float* __restrict__ q,
     const float* __restrict__ gate,
@@ -587,10 +587,12 @@ __global__ void k_attn_gqa_causal_gated_256(
 ) {
     constexpr int D = 256;
     constexpr int E = 8; // 256 / 32
+    constexpr int NW = 8;
 
     const int h = blockIdx.x;
     const int tok = blockIdx.y;
     const int lane = threadIdx.x;
+    const int wid = threadIdx.y;
     const int kv_h = h / (n_head / n_head_kv);
     const int seq_len = pos_start + tok + 1;
 
@@ -610,7 +612,7 @@ __global__ void k_attn_gqa_causal_gated_256(
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
 
-    for (int p = 0; p < seq_len; ++p) {
+    for (int p = wid; p < seq_len; p += NW) {
         const __half* k_ptr = k_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
         const __half* v_ptr = v_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
 
@@ -621,7 +623,7 @@ __global__ void k_attn_gqa_causal_gated_256(
         }
         const float score = fc_warp_sum(dot);
         const float new_max = fmaxf(m_max, score);
-        const float alpha = expf(m_max - new_max);
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float p_wt  = expf(score - new_max);
         l_sum = l_sum * alpha + p_wt;
         m_max = new_max;
@@ -631,11 +633,46 @@ __global__ void k_attn_gqa_causal_gated_256(
         }
     }
 
-    const float inv_l = 1.0f / l_sum;
+    __shared__ float s_m[NW];
+    __shared__ float s_l[NW];
+    __shared__ float s_acc[NW][D];
+
+    if (lane == 0) {
+        s_m[wid] = m_max;
+        s_l[wid] = l_sum;
+    }
 #pragma unroll
     for (int e = 0; e < E; ++e) {
-        const int idx = e * 32 + lane;
-        o_ptr[idx] = (acc[e] * inv_l) * fc_sigmoid(g_ptr[idx]);
+        s_acc[wid][e * 32 + lane] = acc[e];
+    }
+    __syncthreads();
+
+    // Warp 0 reduces across the NW warps
+    if (wid == 0) {
+        float g_m = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            if (s_l[w] > 0.0f) g_m = fmaxf(g_m, s_m[w]);
+        }
+        float g_l = 0.0f;
+        float w_scale[NW];
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - g_m) : 0.0f;
+            w_scale[w] = sc;
+            g_l += s_l[w] * sc;
+        }
+        const float inv_l = 1.0f / g_l;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            const int idx = e * 32 + lane;
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                tot += s_acc[w][idx] * w_scale[w];
+            }
+            o_ptr[idx] = (tot * inv_l) * fc_sigmoid(g_ptr[idx]);
+        }
     }
 }
 
@@ -905,7 +942,8 @@ int fc_attn_gqa_causal_gated(
 ) {
     (void)head_dim; // specialized for 256
     dim3 grid(n_head, M);
-    k_attn_gqa_causal_gated_256<<<grid, 32, 0, (cudaStream_t)stream>>>(
+    dim3 block_gqa(32, 8);
+    k_attn_gqa_causal_gated_256<<<grid, block_gqa, 0, (cudaStream_t)stream>>>(
         q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16,
         out, pos_start, n_head, n_head_kv
     );

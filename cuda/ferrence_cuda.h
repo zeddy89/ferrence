@@ -113,6 +113,17 @@ int fc_hc_scale_silu_split(
 );
 
 // mixed[M, embd] = (1/hc) * sum_c xn[M, c, embd] * sigmoid(gate[M, c, embd])
+
+// Fused hc_up GEMV + sigmoid gate + mean over hc streams -> mixed[M, embd]
+int fc_hc_up_pre_mix(
+    const void* W_up, int up_type,
+    const float* lo,     // [M, lr]
+    const float* xn,     // [M, hc * embd]
+    float* mixed,        // [M, embd]
+    int M, int embd, int hc, int lr,
+    void* stream
+);
+
 int fc_hc_pre_mix(
     const float* xn,
     const float* gate,

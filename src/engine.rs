@@ -256,8 +256,7 @@ impl<'a> Qwen4Engine<'a> {
                 if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
                 m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
             ), "hc_scale_silu");
-            cuda_check(fc_gemv(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.hc_gate.as_f32_mut(), m, hc_dim, lr, s.stream), "hc_up");
-            cuda_check(fc_hc_pre_mix(s.xn.as_f32(), s.hc_gate.as_f32(), s.cur.as_f32_mut(), m, embd, hc, s.stream), "hc_pre_mix");
+            cuda_check(fc_hc_up_pre_mix(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "hc_up_pre_mix");
         }
     }
 
