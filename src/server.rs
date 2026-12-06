@@ -1,6 +1,6 @@
 use crate::cache::PrefixCache;
 use crate::dflash::DFlash2Drafter;
-use crate::engine::Qwen4Engine;
+use crate::engine::{Qwen4Engine, TOPK_BLOCKS, TOPK_CANDIDATES, TOPK_PER_BLK};
 use crate::tokenizer::BpeTokenizer;
 use crate::tools::{
     extract_tool_schemas, render_qwen4_chat, ChatMessage, OutgoingToolCall, Qwen4OutputParser,
@@ -84,51 +84,41 @@ fn parse_stop_sequences(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn sample_logits(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut u64) -> i32 {
-    if temp <= 1e-5 {
-        let mut best_i = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        return best_i as i32;
-    }
-    let k = if top_k == 0 || top_k > 256 {
-        40
+fn rng_uniform01(rng: &mut u64) -> f32 {
+    *rng ^= *rng >> 12;
+    *rng ^= *rng << 25;
+    *rng ^= *rng >> 27;
+    let v = (*rng).wrapping_mul(0x2545F4914F6CDD1D);
+    // Strictly in [0.0, 1.0) with exact 24-bit f32 mantissa uniformity.
+    ((v >> 40) as f32) * (1.0f32 / 16777216.0f32)
+}
+
+fn resolve_top_k(top_k: usize, n_vocab: usize) -> usize {
+    if top_k == 0 || top_k > 256 {
+        40usize.min(n_vocab)
     } else {
-        top_k.min(logits.len())
-    };
-    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
-    let mut min_in_top = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if top.len() < k {
-            top.push((i, v));
-            if top.len() == k {
-                top.sort_by(|a, b| b.1.total_cmp(&a.1));
-                min_in_top = top[k - 1].1;
-            }
-        } else if v > min_in_top {
-            top[k - 1] = (i, v);
-            let mut j = k - 1;
-            while j > 0 && top[j].1 > top[j - 1].1 {
-                top.swap(j, j - 1);
-                j -= 1;
-            }
-            min_in_top = top[k - 1].1;
-        }
+        top_k.min(n_vocab)
     }
-    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+}
+
+/// Convert sorted descending top-k `(token_id, logit)` pairs into a normalized
+/// temperature + top-p (nucleus) probability distribution summing to 1.0.
+fn normalize_top_candidates(top: &[(i32, f32)], temp: f32, top_p: f32) -> Vec<(i32, f32)> {
+    debug_assert!(!top.is_empty());
     let max_l = top[0].1;
-    let mut probs: Vec<(usize, f32)> = top
+    let mut probs: Vec<(i32, f32)> = top
         .iter()
         .map(|&(id, l)| (id, ((l - max_l) / temp).exp()))
         .collect();
     let sum: f32 = probs.iter().map(|x| x.1).sum();
-    for p in &mut probs {
-        p.1 /= sum;
+    if sum > 0.0 {
+        for p in &mut probs {
+            p.1 /= sum;
+        }
+    } else {
+        probs.truncate(1);
+        probs[0].1 = 1.0;
+        return probs;
     }
 
     let mut cum = 0.0f32;
@@ -141,20 +131,173 @@ fn sample_logits(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut 
         }
     }
     probs.truncate(cut.max(1));
-    let renorm: f32 = probs.iter().map(|x| x.1).sum();
-
-    *rng ^= *rng >> 12;
-    *rng ^= *rng << 25;
-    *rng ^= *rng >> 27;
-    let u = ((*rng).wrapping_mul(0x2545F4914F6CDD1D) as f64 / u64::MAX as f64) as f32 * renorm;
-    let mut acc = 0.0f32;
-    for &(id, p) in &probs {
-        acc += p;
-        if acc >= u {
-            return id as i32;
+    if probs.len() == 1 {
+        probs[0].1 = 1.0;
+    } else {
+        let renorm: f32 = probs.iter().map(|x| x.1).sum();
+        if renorm > 0.0 {
+            for p in &mut probs {
+                p.1 /= renorm;
+            }
         }
     }
-    probs[0].0 as i32
+    probs
+}
+
+/// Exact top-k + temperature + top-p distribution from a full `[n_vocab]` logit vector.
+fn build_probs_from_full_logits(
+    logits: &[f32],
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+) -> Vec<(i32, f32)> {
+    let k = resolve_top_k(top_k, logits.len());
+    let mut top: Vec<(i32, f32)> = Vec::with_capacity(k + 1);
+    let mut min_in_top = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        let id = i as i32;
+        if top.len() < k {
+            top.push((id, v));
+            if top.len() == k {
+                top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                min_in_top = top[k - 1].1;
+            }
+        } else if v > min_in_top {
+            top[k - 1] = (id, v);
+            let mut j = k - 1;
+            while j > 0 && (top[j].1 > top[j - 1].1 || (top[j].1 == top[j - 1].1 && top[j].0 < top[j - 1].0)) {
+                top.swap(j, j - 1);
+                j -= 1;
+            }
+            min_in_top = top[k - 1].1;
+        }
+    }
+    top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    normalize_top_candidates(&top, temp, top_p)
+}
+
+/// Exact top-k + temperature + top-p distribution from GPU strided 32x16=512 candidates.
+/// Returns `None` ONLY if the exactness certificate fails (`cands[k-1].val <= floor_val`),
+/// signaling the caller to fall back to reading the full logit row for 100% exactness.
+fn build_probs_from_topk(
+    vals: &[f32],
+    ids: &[i32],
+    n_vocab: usize,
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+) -> Option<Vec<(i32, f32)>> {
+    debug_assert_eq!(vals.len(), TOPK_CANDIDATES);
+    debug_assert_eq!(ids.len(), TOPK_CANDIDATES);
+    let k = resolve_top_k(top_k, n_vocab);
+    let mut floor_val = f32::NEG_INFINITY;
+    for blk in 0..TOPK_BLOCKS {
+        let last = blk * TOPK_PER_BLK + (TOPK_PER_BLK - 1);
+        if ids[last] >= 0 && vals[last] > floor_val {
+            floor_val = vals[last];
+        }
+    }
+    let mut cands: Vec<(i32, f32)> = Vec::with_capacity(TOPK_CANDIDATES);
+    for i in 0..TOPK_CANDIDATES {
+        if ids[i] >= 0 {
+            cands.push((ids[i], vals[i]));
+        }
+    }
+    if cands.len() < k {
+        return None;
+    }
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if n_vocab > TOPK_CANDIDATES && cands[k - 1].1 <= floor_val {
+        return None;
+    }
+    cands.truncate(k);
+    Some(normalize_top_candidates(&cands, temp, top_p))
+}
+
+fn sample_from_probs(probs: &[(i32, f32)], rng: &mut u64) -> i32 {
+    let u = rng_uniform01(rng);
+    let mut acc = 0.0f32;
+    for &(id, p) in probs {
+        acc += p;
+        if acc > u {
+            return id;
+        }
+    }
+    probs.last().map_or(0, |&(id, _)| id)
+}
+
+/// Lossless Leviathan et al. speculative rejection sampling for greedy (one-hot) draft tokens.
+/// Given deterministic draft tokens `drafts[0..m_use-1]` and lazy target distributions
+/// `get_row_probs(row)` (each normalized to sum 1.0):
+/// - Accepts `d = drafts[i]` with exact probability `p_i(d)`.
+/// - On rejection, samples replacement from exact residual `p_res(x) = p_i(x) / (1 - p_i(d))` for `x != d`
+///   (using `rem_sum * u` without dividing by `1 - p_i(d)`), guaranteeing marginal `P(out == x) == p_i(x)`.
+/// - If all `m_use - 1` draft tokens accept, samples the bonus token from `p_{m_use - 1}`.
+fn spec_verify_sample_with_provider<F>(
+    m_use: usize,
+    drafts: &[i32],
+    rng: &mut u64,
+    mut get_row_probs: F,
+) -> Vec<i32>
+where
+    F: FnMut(usize) -> Vec<(i32, f32)>,
+{
+    debug_assert!(m_use >= 2 && drafts.len() >= m_use - 1);
+    let mut emitted = Vec::with_capacity(m_use);
+    for i in 0..(m_use - 1) {
+        let d = drafts[i];
+        let probs = get_row_probs(i);
+        let p_d = probs.iter().find(|&&(id, _)| id == d).map_or(0.0f32, |&(_, p)| p);
+        let u = rng_uniform01(rng);
+        if u < p_d {
+            emitted.push(d);
+        } else {
+            let rem_sum: f32 = probs
+                .iter()
+                .filter(|&&(id, _)| id != d)
+                .map(|&(_, p)| p)
+                .sum();
+            let replacement = if rem_sum <= 0.0 {
+                d
+            } else {
+                let target = rng_uniform01(rng) * rem_sum;
+                let mut acc = 0.0f32;
+                let mut chosen = d;
+                for &(id, p) in &probs {
+                    if id == d {
+                        continue;
+                    }
+                    chosen = id;
+                    acc += p;
+                    if acc > target {
+                        break;
+                    }
+                }
+                chosen
+            };
+            emitted.push(replacement);
+            return emitted;
+        }
+    }
+    let bonus_probs = get_row_probs(m_use - 1);
+    emitted.push(sample_from_probs(&bonus_probs, rng));
+    emitted
+}
+
+fn sample_logits(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut u64) -> i32 {
+    if temp <= 1e-5 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as i32;
+    }
+    let probs = build_probs_from_full_logits(logits, temp, top_k, top_p);
+    sample_from_probs(&probs, rng)
 }
 
 /// Robust HTTP/1.1 request reader supporting large bodies (multi-MB tool schemas) and chunked encoding.
@@ -533,7 +676,7 @@ pub fn serve(
         }
 
         let need_logits = req.temp > 1e-5;
-        let use_df = dflash.is_some() && !need_logits;
+        let use_df = dflash.is_some();
         let t_pre = Instant::now();
 
         // === PHASE 2: PREFIX CACHE PREPARE (Tier 0 live / Tier 1 fast or full / Cold) ===
@@ -565,7 +708,24 @@ pub fn serve(
                 } else {
                     match eng.forward_dflash_step(&prompt_ids[off..end], false, false) {
                         Ok(v) => {
-                            next_tok = v[0];
+                            next_tok = if need_logits {
+                                let (vals, ids) = eng.extract_prefill_topk();
+                                let probs = build_probs_from_topk(
+                                    &vals,
+                                    &ids,
+                                    eng.hp.n_vocab,
+                                    req.temp,
+                                    req.top_k,
+                                    req.top_p,
+                                )
+                                .unwrap_or_else(|| {
+                                    let full = eng.read_prefill_logits();
+                                    build_probs_from_full_logits(&full, req.temp, req.top_k, req.top_p)
+                                });
+                                sample_from_probs(&probs, &mut rng_state)
+                            } else {
+                                v[0]
+                            };
                             df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
                         }
                         Err(e) => {
@@ -698,6 +858,8 @@ pub fn serve(
             true
         };
 
+        let mut df_rounds = 0usize;
+        let mut df_commits = 0usize;
         if use_df {
             let df = dflash.as_deref_mut().unwrap();
             let (lm_ptr, lm_dt) = eng.lm_head_info();
@@ -727,24 +889,47 @@ pub fn serve(
                     Ok(v) => v,
                     Err(_) => break,
                 };
-                let mut n_match = 0usize;
-                for i in 0..(m_use - 1) {
-                    if target_next[i] == drafts[i] {
-                        n_match += 1;
-                    } else {
-                        break;
+                let emitted: Vec<i32> = if need_logits {
+                    let (vals, ids) = eng.extract_verify_topk(m_use);
+                    let n_vocab = eng.hp.n_vocab;
+                    spec_verify_sample_with_provider(m_use, &drafts, &mut rng_state, |row| {
+                        let off = row * TOPK_CANDIDATES;
+                        build_probs_from_topk(
+                            &vals[off..off + TOPK_CANDIDATES],
+                            &ids[off..off + TOPK_CANDIDATES],
+                            n_vocab,
+                            req.temp,
+                            req.top_k,
+                            req.top_p,
+                        )
+                        .unwrap_or_else(|| {
+                            let full = eng.read_verify_logits_row(row);
+                            build_probs_from_full_logits(&full, req.temp, req.top_k, req.top_p)
+                        })
+                    })
+                } else {
+                    let mut n_match = 0usize;
+                    for i in 0..(m_use - 1) {
+                        if target_next[i] == drafts[i] {
+                            n_match += 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
-                let n_commit = n_match + 1;
+                    target_next[..n_match + 1].to_vec()
+                };
+                let n_commit = emitted.len();
+                df_rounds += 1;
+                df_commits += n_commit;
                 eng.rollback_verify(m_use, n_commit);
                 df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
-                for i in 0..n_commit {
+                for &tok_out in &emitted {
                     if gen_count >= req.max_tokens {
                         alive = false;
                         break;
                     }
                     if !process_token(
-                        target_next[i],
+                        tok_out,
                         &mut gen_count,
                         &mut stream,
                         &mut parser,
@@ -758,7 +943,7 @@ pub fn serve(
                         break;
                     }
                 }
-                next_tok = target_next[n_commit - 1];
+                next_tok = emitted[n_commit - 1];
             }
         } else {
             for step in 0..req.max_tokens {
@@ -827,8 +1012,13 @@ pub fn serve(
             },
         };
 
+        let acc_str = if use_df && df_rounds > 0 {
+            format!(" acc={:.2}", df_commits as f64 / df_rounds as f64)
+        } else {
+            String::new()
+        };
         println!(
-            "[HTTP{}] {} {} | prompt={} (cached={} {} {:.1}ms, new={} in {:.1}ms) | gen={} ({:.2} tok/s) | finish={} tools={}",
+            "[HTTP{}] {} {} | prompt={} (cached={} {} {:.1}ms, new={} in {:.1}ms) | gen={} ({:.2} tok/s, T={:.2}{}) | finish={} tools={}",
             if use_df { " DFlash2" } else { "" },
             method,
             path,
@@ -840,6 +1030,8 @@ pub fn serve(
             pre_ms,
             gen_count,
             tps,
+            req.temp,
+            acc_str,
             finish_reason,
             parser.tool_calls.len(),
         );
@@ -908,4 +1100,116 @@ pub fn serve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_leviathan_speculative_sampling_exact_distribution() {
+        // Target distribution over 5 tokens summing to 1.0.
+        let target = vec![
+            (10i32, 0.42f32),
+            (20i32, 0.28f32),
+            (30i32, 0.17f32),
+            (40i32, 0.09f32),
+            (50i32, 0.04f32),
+        ];
+        // Test across draft choices: top-1, mid-tier, tail, and out-of-support (p_d == 0).
+        for &draft_tok in &[10i32, 30, 50, 999] {
+            let mut counts = [0usize; 5];
+            let mut rng = 0xDEADBEEFCAFEBABEu64 ^ (draft_tok as u64);
+            let n_draws = 200_000usize;
+            for _ in 0..n_draws {
+                // M=2 with deterministic bonus token 777 when draft is accepted; we inspect emitted[0].
+                let emitted = spec_verify_sample_with_provider(2, &[draft_tok], &mut rng, |row| {
+                    if row == 0 {
+                        target.clone()
+                    } else {
+                        vec![(777, 1.0)]
+                    }
+                });
+                if emitted[0] == draft_tok {
+                    assert_eq!(emitted.len(), 2, "accepted draft must also emit bonus token");
+                    assert_eq!(emitted[1], 777);
+                } else {
+                    assert_eq!(emitted.len(), 1, "rejected draft must stop immediately");
+                }
+                let idx = target
+                    .iter()
+                    .position(|&(id, _)| id == emitted[0])
+                    .expect("emitted token must be in target support");
+                counts[idx] += 1;
+            }
+            for (i, &(tok, p_true)) in target.iter().enumerate() {
+                let p_emp = counts[i] as f64 / n_draws as f64;
+                assert!(
+                    (p_emp - p_true as f64).abs() < 0.004,
+                    "draft={draft_tok} tok={tok}: empirical {p_emp:.5} vs exact {p_true:.5}"
+                );
+            }
+        }
+
+        // Single-token p_d == 1.0 must ALWAYS accept all M-1 drafts and emit the bonus token.
+        let mut rng = 42u64;
+        for _ in 0..1000 {
+            let emitted = spec_verify_sample_with_provider(4, &[1, 2, 3], &mut rng, |row| {
+                vec![((row + 1) as i32, 1.0)]
+            });
+            assert_eq!(emitted, vec![1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn test_topk_exactness_proof_and_fallback() {
+        // Simulate 32 blocks x 16 candidates per block for n_vocab = 248320.
+        let n_vocab = 248_320usize;
+        let mut full = vec![-10.0f32; n_vocab];
+        // Spread 40 high logits across different blocks (guaranteed exact).
+        for i in 0..40 {
+            let id = (i * 32) + 5; // distinct blocks
+            full[id] = 10.0 - (i as f32) * 0.1;
+        }
+        let mut vals = vec![-10.0f32; TOPK_CANDIDATES];
+        let mut ids = vec![0i32; TOPK_CANDIDATES];
+        for blk in 0..TOPK_BLOCKS {
+            let mut blk_items: Vec<(i32, f32)> = Vec::new();
+            for wid in 0..8 {
+                for lane in 0..32 {
+                    let mut idx = (wid * TOPK_BLOCKS + blk) * 32 + lane;
+                    while idx < n_vocab {
+                        blk_items.push((idx as i32, full[idx]));
+                        idx += 8 * TOPK_BLOCKS * 32;
+                    }
+                }
+            }
+            blk_items.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for k in 0..TOPK_PER_BLK {
+                let dst = blk * TOPK_PER_BLK + k;
+                ids[dst] = blk_items[k].0;
+                vals[dst] = blk_items[k].1;
+            }
+        }
+        let p_fast = build_probs_from_topk(&vals, &ids, n_vocab, 0.7, 40, 0.95)
+            .expect("spread top-40 must pass exactness certificate");
+        let p_full = build_probs_from_full_logits(&full, 0.7, 40, 0.95);
+        assert_eq!(p_fast.len(), p_full.len());
+        for (a, b) in p_fast.iter().zip(p_full.iter()) {
+            assert_eq!(a.0, b.0);
+            assert!((a.1 - b.1).abs() < 1e-6);
+        }
+
+        // Now force 20 top logits into block 0 alone -> certificate MUST return None to trigger fallback!
+        let mut vals_bad = vals.clone();
+        let mut ids_bad = ids.clone();
+        for k in 0..TOPK_PER_BLK {
+            vals_bad[k] = 20.0 - (k as f32) * 0.05; // block 0 floor = 19.25 > all other blocks!
+            ids_bad[k] = k as i32;
+        }
+        assert!(
+            build_probs_from_topk(&vals_bad, &ids_bad, n_vocab, 0.7, 20, 0.95).is_none(),
+            "clustered >16 tokens in one block must trigger exact full-row fallback"
+        );
+    }
 }

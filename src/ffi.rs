@@ -286,6 +286,7 @@ extern "C" {
         n_draft: c_int, n_vocab: c_int, top_k: c_int, rank: c_int, stream: *mut c_void,
     ) -> c_int;
     pub fn fc_argmax_batch_f32(logits: *const f32, out_ids: *mut i32, m: c_int, n_vocab: c_int, stream: *mut c_void) -> c_int;
+    pub fn fc_topk_candidates_batch_f32(logits: *const f32, out_vals: *mut f32, out_ids: *mut i32, m: c_int, n_vocab: c_int, stream: *mut c_void) -> c_int;
     pub fn fc_conv_state_advance(conv_state: *mut f32, saved: *const f32, n_commit: c_int, dim: c_int, hist: c_int, stride: c_int, stream: *mut c_void) -> c_int;
     pub fn fc_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
 

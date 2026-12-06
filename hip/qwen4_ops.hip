@@ -2,6 +2,7 @@
 #include "quant_common.cuh"
 #include <float.h>
 #include "attn_flash.cuh"
+#include "topk_sample.cuh"
 #include "attn_wmma.cuh"
 
 // ======================== EMBEDDING LOOKUP ========================
@@ -1531,6 +1532,12 @@ int fc_argmax_batch_f32(const float* logits, int32_t* out_ids, int M, int n_voca
 
 int fc_argmax_f32(const float* logits, int32_t* out_idx, int n_vocab, void* stream) {
     return fc_argmax_batch_f32(logits, out_idx, 1, n_vocab, stream);
+}
+
+int fc_topk_candidates_batch_f32(const float* logits, float* out_vals, int32_t* out_ids, int M, int n_vocab, void* stream) {
+    dim3 grid(FC_TOPK_BLOCKS, M);
+    k_topk16_strided_f32<<<grid, 256, 0, (cudaStream_t)stream>>>(logits, out_vals, out_ids, n_vocab);
+    return (int)cudaGetLastError();
 }
 
 

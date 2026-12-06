@@ -375,6 +375,7 @@ int fc_dflash_qk_norm_rope(float* q_io, float* k_io, const float* q_norm, const 
 int fc_dflash_gqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f16, const float* k_blk, const float* v_blk, float* out, int B, int ctx_len, int max_ctx, int swa_window, int n_head, int n_kv, int causal, void* stream);
 int fc_dflash2_select_draft(const float* logits_draft, const void* sel_prev_q8, const void* sel_next_q8, const float* gate, int32_t anchor_tok, int32_t* part_ids, float* part_vals, int32_t* cand_ids, float* cand_vals, int32_t* draft_out, int n_draft, int n_vocab, int top_k, int rank, void* stream);
 int fc_argmax_batch_f32(const float* logits, int32_t* out_ids, int M, int n_vocab, void* stream);
+int fc_topk_candidates_batch_f32(const float* logits, float* out_vals, int32_t* out_ids, int M, int n_vocab, void* stream);
 int fc_conv_state_advance(float* conv_state, const float* saved, int n_commit, int dim, int hist, int stride, void* stream);
 int fc_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);
 

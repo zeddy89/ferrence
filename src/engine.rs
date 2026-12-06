@@ -185,6 +185,10 @@ impl EnginePrefixState {
     }
 }
 
+pub const TOPK_BLOCKS: usize = 32;
+pub const TOPK_PER_BLK: usize = 16;
+pub const TOPK_CANDIDATES: usize = TOPK_BLOCKS * TOPK_PER_BLK; // 512
+
 pub struct Qwen4Engine<'a> {
     pub gguf: &'a GgufModel,
     pub hp: Qwen4HParams,
@@ -201,6 +205,10 @@ pub struct Qwen4Engine<'a> {
     tok_host_buf: PinnedHostBuf,
     pos_host_buf: PinnedHostBuf,
     next_tok_host_buf: PinnedHostBuf,
+    topk_vals_dev: DevBuf,
+    topk_ids_dev: DevBuf,
+    topk_vals_host: PinnedHostBuf,
+    topk_ids_host: PinnedHostBuf,
     graph_s0: *mut c_void,
     graph_s1: *mut c_void,
     pub use_graphs: bool,
@@ -320,6 +328,11 @@ impl<'a> Qwen4Engine<'a> {
         let tok_host_buf = PinnedHostBuf::alloc(max_batch * 4);
         let pos_host_buf = PinnedHostBuf::alloc(16);
         let next_tok_host_buf = PinnedHostBuf::alloc(16);
+        let topk_bytes = 8 * TOPK_CANDIDATES * 4;
+        let topk_vals_dev = DevBuf::alloc(weights.stage1_dev, topk_bytes);
+        let topk_ids_dev = DevBuf::alloc(weights.stage1_dev, topk_bytes);
+        let topk_vals_host = PinnedHostBuf::alloc(topk_bytes);
+        let topk_ids_host = PinnedHostBuf::alloc(topk_bytes);
 
         let mut eng = Self {
             gguf,
@@ -337,6 +350,10 @@ impl<'a> Qwen4Engine<'a> {
             tok_host_buf,
             pos_host_buf,
             next_tok_host_buf,
+            topk_vals_dev,
+            topk_ids_dev,
+            topk_vals_host,
+            topk_ids_host,
             graph_s0: std::ptr::null_mut(),
             graph_s1: std::ptr::null_mut(),
             use_graphs,
@@ -1516,6 +1533,87 @@ impl<'a> Qwen4Engine<'a> {
 
         self.pos += m;
         Ok(out_ids)
+    }
+
+    /// Extract strided GPU top-512 candidates from `self.s1.logits` (after prefill last-token step).
+    pub fn extract_prefill_topk(&self) -> (Vec<f32>, Vec<i32>) {
+        let logits_buf = self.s1.logits.as_ref().expect("stage1 logits buffer missing");
+        let n = TOPK_CANDIDATES;
+        let mut vals = vec![0.0f32; n];
+        let mut ids = vec![-1i32; n];
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage1_dev), "topk prefill set_dev");
+            cuda_check(
+                fc_topk_candidates_batch_f32(
+                    logits_buf.as_f32(),
+                    self.topk_vals_dev.as_f32_mut(),
+                    self.topk_ids_dev.as_i32_mut(),
+                    1,
+                    self.hp.n_vocab as c_int,
+                    self.s1.stream,
+                ),
+                "topk prefill kernel",
+            );
+            cuda_check(fc_memcpy_d2h_async(self.topk_vals_host.ptr, self.topk_vals_dev.ptr, n * 4, self.s1.stream), "topk prefill d2h vals");
+            cuda_check(fc_memcpy_d2h_async(self.topk_ids_host.ptr, self.topk_ids_dev.ptr, n * 4, self.s1.stream), "topk prefill d2h ids");
+            cuda_check(fc_stream_sync(self.s1.stream), "topk prefill sync");
+            std::ptr::copy_nonoverlapping(self.topk_vals_host.ptr as *const f32, vals.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(self.topk_ids_host.ptr as *const i32, ids.as_mut_ptr(), n);
+        }
+        (vals, ids)
+    }
+
+    /// Extract strided GPU top-512 candidates per row from `vb.verify_logits` (`m` in 1..=8).
+    pub fn extract_verify_topk(&self, m: usize) -> (Vec<f32>, Vec<i32>) {
+        assert!(m >= 1 && m <= 8);
+        let vb = self.verify.as_ref().expect("call enable_dflash_verify first");
+        let n = m * TOPK_CANDIDATES;
+        let mut vals = vec![0.0f32; n];
+        let mut ids = vec![-1i32; n];
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage1_dev), "topk verify set_dev");
+            cuda_check(
+                fc_topk_candidates_batch_f32(
+                    vb.verify_logits.as_f32(),
+                    self.topk_vals_dev.as_f32_mut(),
+                    self.topk_ids_dev.as_i32_mut(),
+                    m as c_int,
+                    self.hp.n_vocab as c_int,
+                    self.s1.stream,
+                ),
+                "topk verify kernel",
+            );
+            cuda_check(fc_memcpy_d2h_async(self.topk_vals_host.ptr, self.topk_vals_dev.ptr, n * 4, self.s1.stream), "topk verify d2h vals");
+            cuda_check(fc_memcpy_d2h_async(self.topk_ids_host.ptr, self.topk_ids_dev.ptr, n * 4, self.s1.stream), "topk verify d2h ids");
+            cuda_check(fc_stream_sync(self.s1.stream), "topk verify sync");
+            std::ptr::copy_nonoverlapping(self.topk_vals_host.ptr as *const f32, vals.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(self.topk_ids_host.ptr as *const i32, ids.as_mut_ptr(), n);
+        }
+        (vals, ids)
+    }
+
+    /// Rare exact fallback: read full FP32 logits `[n_vocab]` from `self.s1.logits`.
+    pub fn read_prefill_logits(&self) -> Vec<f32> {
+        let logits_buf = self.s1.logits.as_ref().expect("stage1 logits buffer missing");
+        let mut out = vec![0.0f32; self.hp.n_vocab];
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage1_dev), "read prefill logits dev");
+            cuda_check(fc_memcpy_d2h(out.as_mut_ptr() as *mut c_void, logits_buf.ptr, self.hp.n_vocab * 4), "read prefill logits d2h");
+        }
+        out
+    }
+
+    /// Rare exact fallback: read one full FP32 row `[n_vocab]` from `vb.verify_logits`.
+    pub fn read_verify_logits_row(&self, row: usize) -> Vec<f32> {
+        assert!(row < 8);
+        let vb = self.verify.as_ref().expect("call enable_dflash_verify first");
+        let mut out = vec![0.0f32; self.hp.n_vocab];
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage1_dev), "read verify row dev");
+            let src = vb.verify_logits.as_f32().add(row * self.hp.n_vocab) as *const c_void;
+            cuda_check(fc_memcpy_d2h(out.as_mut_ptr() as *mut c_void, src, self.hp.n_vocab * 4), "read verify row d2h");
+        }
+        out
     }
 
     /// Exact rollback after an M=8 verify step when only `n_commit` (1..=8) tokens were accepted!

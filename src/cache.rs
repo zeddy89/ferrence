@@ -175,9 +175,12 @@ impl PrefixCache {
 
             let mode = if use_df {
                 let d = df.as_deref_mut().unwrap();
-                let df_kv_valid = live_kv_valid && d.ctx_len >= cp_len && eng.pos <= d.kv_cap;
+                // DFlash2 uses a circular SWA ring buffer of size `kv_cap`; if `d.ctx_len`
+                // ever exceeded `kv_cap`, earlier ring slots were overwritten so restore
+                // the tiny (~10 MiB) DFlash2 KV snapshot even on the target `ckpt-fast` path.
+                let df_kv_valid = live_kv_valid && d.ctx_len >= cp_len && d.ctx_len <= d.kv_cap;
                 d.restore_kv(cp.df.as_ref().unwrap(), !df_kv_valid, eng.stage1_stream());
-                if live_kv_valid && df_kv_valid {
+                if live_kv_valid {
                     self.hits_ckpt_fast += 1;
                     "ckpt-fast"
                 } else {
