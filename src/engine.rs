@@ -5,6 +5,7 @@ use crate::weights::{LayerWeights, MixerWeights, ModelWeights};
 use anyhow::Result;
 use std::os::raw::{c_int, c_void};
 
+
 struct StageScratch {
     dev: c_int,
     stream: *mut c_void,
@@ -160,6 +161,26 @@ impl Drop for VerifyRollbackBufs {
                 }
             }
         }
+    }
+}
+
+pub struct EnginePrefixState {
+    pub tokens: Vec<i32>,
+    pub gdn_pool_s0: Vec<u8>,
+    pub gdn_pool_s1: Vec<u8>,
+    pub gdn_convs: Vec<(usize, Vec<u8>)>,
+    pub ple_conv: Option<Vec<u8>>,
+    pub attn_kv: Vec<(usize, Vec<u8>, Vec<u8>)>,
+}
+
+impl EnginePrefixState {
+    pub fn byte_size(&self) -> usize {
+        self.tokens.len() * 4
+            + self.gdn_pool_s0.len()
+            + self.gdn_pool_s1.len()
+            + self.gdn_convs.iter().map(|(_, v)| v.len()).sum::<usize>()
+            + self.ple_conv.as_ref().map_or(0, |v| v.len())
+            + self.attn_kv.iter().map(|(_, k, v)| k.len() + v.len()).sum::<usize>()
     }
 }
 
@@ -438,6 +459,106 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
+    pub fn snapshot_prefix(&self) -> EnginePrefixState {
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "snap dev0");
+            cuda_check(fc_stream_sync(self.s0.stream), "snap sync0");
+            cuda_check(fc_set_device(self.weights.stage1_dev), "snap dev1");
+            cuda_check(fc_stream_sync(self.s1.stream), "snap sync1");
+        }
+        let pos = self.pos;
+        let tokens = self.history_tokens[..pos].to_vec();
+        let mut gdn_pool_s0 = vec![0u8; self.gdn_pool_s0.bytes];
+        let mut gdn_pool_s1 = vec![0u8; self.gdn_pool_s1.bytes];
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "snap s0");
+            cuda_check(fc_memcpy_d2h(gdn_pool_s0.as_mut_ptr() as *mut c_void, self.gdn_pool_s0.ptr, gdn_pool_s0.len()), "snap gdn0");
+            cuda_check(fc_set_device(self.weights.stage1_dev), "snap s1");
+            cuda_check(fc_memcpy_d2h(gdn_pool_s1.as_mut_ptr() as *mut c_void, self.gdn_pool_s1.ptr, gdn_pool_s1.len()), "snap gdn1");
+        }
+        let ple_conv = self.ple_conv_state.as_ref().map(|b| {
+            let mut v = vec![0u8; b.bytes];
+            unsafe {
+                cuda_check(fc_set_device(b.dev), "snap ple dev");
+                cuda_check(fc_memcpy_d2h(v.as_mut_ptr() as *mut c_void, b.ptr, b.bytes), "snap ple");
+            }
+            v
+        });
+        let kv_bytes = pos * self.hp.n_head_kv * self.hp.head_dim * 2;
+        let mut gdn_convs = Vec::new();
+        let mut attn_kv = Vec::new();
+        for (il, st) in self.layer_states.iter().enumerate() {
+            match st {
+                LayerState::Gdn { conv_state, .. } => {
+                    let mut cv = vec![0u8; conv_state.bytes];
+                    unsafe {
+                        cuda_check(fc_set_device(conv_state.dev), "snap conv dev");
+                        cuda_check(fc_memcpy_d2h(cv.as_mut_ptr() as *mut c_void, conv_state.ptr, conv_state.bytes), "snap conv");
+                    }
+                    gdn_convs.push((il, cv));
+                }
+                LayerState::FullAttn { k_cache, v_cache } => {
+                    let mut kb = vec![0u8; kv_bytes];
+                    let mut vb = vec![0u8; kv_bytes];
+                    if kv_bytes > 0 {
+                        unsafe {
+                            cuda_check(fc_set_device(k_cache.dev), "snap kv dev");
+                            cuda_check(fc_memcpy_d2h(kb.as_mut_ptr() as *mut c_void, k_cache.ptr, kv_bytes), "snap k");
+                            cuda_check(fc_memcpy_d2h(vb.as_mut_ptr() as *mut c_void, v_cache.ptr, kv_bytes), "snap v");
+                        }
+                    }
+                    attn_kv.push((il, kb, vb));
+                }
+            }
+        }
+        EnginePrefixState { tokens, gdn_pool_s0, gdn_pool_s1, gdn_convs, ple_conv, attn_kv }
+    }
+
+    pub fn restore_prefix(&mut self, st: &EnginePrefixState, restore_kv: bool) {
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "rest dev0");
+            cuda_check(fc_stream_sync(self.s0.stream), "rest sync0");
+            cuda_check(fc_set_device(self.weights.stage1_dev), "rest dev1");
+            cuda_check(fc_stream_sync(self.s1.stream), "rest sync1");
+        }
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "rest s0");
+            cuda_check(fc_memcpy_h2d(self.gdn_pool_s0.ptr, st.gdn_pool_s0.as_ptr() as *const c_void, st.gdn_pool_s0.len()), "rest gdn0");
+            cuda_check(fc_set_device(self.weights.stage1_dev), "rest s1");
+            cuda_check(fc_memcpy_h2d(self.gdn_pool_s1.ptr, st.gdn_pool_s1.as_ptr() as *const c_void, st.gdn_pool_s1.len()), "rest gdn1");
+        }
+        if let (Some(ref dst), Some(ref src)) = (&self.ple_conv_state, &st.ple_conv) {
+            unsafe {
+                cuda_check(fc_set_device(dst.dev), "rest ple dev");
+                cuda_check(fc_memcpy_h2d(dst.ptr, src.as_ptr() as *const c_void, src.len()), "rest ple");
+            }
+        }
+        for (il, cv) in &st.gdn_convs {
+            if let LayerState::Gdn { conv_state, .. } = &self.layer_states[*il] {
+                unsafe {
+                    cuda_check(fc_set_device(conv_state.dev), "rest conv dev");
+                    cuda_check(fc_memcpy_h2d(conv_state.ptr, cv.as_ptr() as *const c_void, cv.len()), "rest conv");
+                }
+            }
+        }
+        if restore_kv {
+            for (il, kb, vb) in &st.attn_kv {
+                if kb.is_empty() { continue; }
+                if let LayerState::FullAttn { k_cache, v_cache } = &self.layer_states[*il] {
+                    unsafe {
+                        cuda_check(fc_set_device(k_cache.dev), "rest kv dev");
+                        cuda_check(fc_memcpy_h2d(k_cache.ptr, kb.as_ptr() as *const c_void, kb.len()), "rest k");
+                        cuda_check(fc_memcpy_h2d(v_cache.ptr, vb.as_ptr() as *const c_void, vb.len()), "rest v");
+                    }
+                }
+            }
+        }
+        self.pos = st.tokens.len();
+        self.history_tokens.clear();
+        self.history_tokens.extend_from_slice(&st.tokens);
+    }
+
+
     fn run_hc_mix(
         s: &StageScratch,
         hp: &Qwen4HParams,
@@ -456,26 +577,40 @@ impl<'a> Qwen4Engine<'a> {
         let down_n = if has_inject { lr + hc } else { lr };
 
         unsafe {
-            if !skip_norm {
-                cuda_check(fc_hc_norm_q8_1(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), s.qx_xn.ptr, m, embd, hc, hp.rms_eps, s.stream), "hc_norm_q8_1");
-            }
-            cuda_check(fc_gemv_q8_1(w_down_inject.ptr(), w_down_inject.dt(), s.qx_xn.ptr, s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "hc_down");
-            if w_up.dt() == 8 && lr == 256 {
-                cuda_check(fc_hc_scale_silu_split_q8_1(
-                    s.lo_inject.as_f32(),
-                    s.lo.ptr,
-                    if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
-                    m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
-                ), "hc_scale_silu_q8");
-                cuda_check(fc_hc_up_pre_mix_qlo(w_up.ptr(), w_up.dt(), s.lo.ptr, s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "hc_up_pre_mix_qlo");
-            } else {
+            if m >= 16 {
+                if !skip_norm {
+                    cuda_check(fc_hc_norm(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), m, embd, hc, hp.rms_eps, s.stream), "hc_norm");
+                }
+                cuda_check(fc_blas_gemm(w_down_inject.ptr(), w_down_inject.dt(), s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "blas_hc_down");
                 cuda_check(fc_hc_scale_silu_split(
                     s.lo_inject.as_f32(),
                     s.lo.as_f32_mut(),
                     if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
                     m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
                 ), "hc_scale_silu");
-                cuda_check(fc_hc_up_pre_mix(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "hc_up_pre_mix");
+                cuda_check(fc_blas_hc_up_pre_mix(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "blas_hc_up");
+            } else {
+                if !skip_norm {
+                    cuda_check(fc_hc_norm_q8_1(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), s.qx_xn.ptr, m, embd, hc, hp.rms_eps, s.stream), "hc_norm_q8_1");
+                }
+                cuda_check(fc_gemv_q8_1(w_down_inject.ptr(), w_down_inject.dt(), s.qx_xn.ptr, s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "hc_down");
+                if w_up.dt() == 8 && lr == 256 {
+                    cuda_check(fc_hc_scale_silu_split_q8_1(
+                        s.lo_inject.as_f32(),
+                        s.lo.ptr,
+                        if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
+                        m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
+                    ), "hc_scale_silu_q8");
+                    cuda_check(fc_hc_up_pre_mix_qlo(w_up.ptr(), w_up.dt(), s.lo.ptr, s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "hc_up_pre_mix_qlo");
+                } else {
+                    cuda_check(fc_hc_scale_silu_split(
+                        s.lo_inject.as_f32(),
+                        s.lo.as_f32_mut(),
+                        if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
+                        m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
+                    ), "hc_scale_silu");
+                    cuda_check(fc_hc_up_pre_mix(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "hc_up_pre_mix");
+                }
             }
         }
     }
@@ -500,8 +635,13 @@ impl<'a> Qwen4Engine<'a> {
         if let Some(ref pw) = lw.ple {
             let pst = ple_conv_state.expect("ple_conv_state missing");
             unsafe {
-                cuda_check(fc_gemv(pw.ple_key.ptr(), pw.ple_key.dt(), s.ple_emb.as_f32(), s.ple_key.as_f32_mut(), m, hc_dim, embd, s.stream), "ple_key");
-                cuda_check(fc_gemv(pw.ple_value.ptr(), pw.ple_value.dt(), s.ple_emb.as_f32(), s.ple_val.as_f32_mut(), m, embd, embd, s.stream), "ple_val");
+                if m >= 16 {
+                    cuda_check(fc_blas_gemm(pw.ple_key.ptr(), pw.ple_key.dt(), s.ple_emb.as_f32(), s.ple_key.as_f32_mut(), m, hc_dim, embd, s.stream), "blas_ple_key");
+                    cuda_check(fc_blas_gemm(pw.ple_value.ptr(), pw.ple_value.dt(), s.ple_emb.as_f32(), s.ple_val.as_f32_mut(), m, embd, embd, s.stream), "blas_ple_val");
+                } else {
+                    cuda_check(fc_gemv(pw.ple_key.ptr(), pw.ple_key.dt(), s.ple_emb.as_f32(), s.ple_key.as_f32_mut(), m, hc_dim, embd, s.stream), "ple_key");
+                    cuda_check(fc_gemv(pw.ple_value.ptr(), pw.ple_value.dt(), s.ple_emb.as_f32(), s.ple_val.as_f32_mut(), m, embd, embd, s.stream), "ple_val");
+                }
                 cuda_check(fc_ple_gate_norm(
                     s.ple_key.as_f32(), s.ple_val.as_f32(), s.res_hc.as_f32(),
                     pw.ple_norm_key.f32_ptr(), pw.ple_norm_query.f32_ptr(), pw.ple_norm_conv.f32_ptr(),
@@ -532,12 +672,17 @@ impl<'a> Qwen4Engine<'a> {
                     } else {
                         (s.qkv_z.as_f32_mut(), s.qkv_conv.as_f32_mut(), s.gdn_gate.as_f32_mut(), s.beta.as_f32_mut())
                     };
-                    cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_gdn");
-                    cuda_check(fc_gemv_q8_1_dual(
-                        gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), qkv_z_p, total_qkvz,
-                        gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.ba.as_f32_mut(), 2 * n_v,
-                        s.qx_cur.ptr, s.cur.as_f32(), m, embd, s.stream,
-                    ), "gdn_qkvz_ba");
+                    if m >= 16 {
+                        cuda_check(fc_blas_gemm(gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), s.cur.as_f32(), qkv_z_p, m, total_qkvz, embd, s.stream), "blas_gdn_qkvz");
+                        cuda_check(fc_blas_gemm(gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.cur.as_f32(), s.ba.as_f32_mut(), m, 2 * n_v, embd, s.stream), "blas_gdn_ba");
+                    } else {
+                        cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_gdn");
+                        cuda_check(fc_gemv_q8_1_dual(
+                            gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), qkv_z_p, total_qkvz,
+                            gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.ba.as_f32_mut(), 2 * n_v,
+                            s.qx_cur.ptr, s.cur.as_f32(), m, embd, s.stream,
+                        ), "gdn_qkvz_ba");
+                    }
                     if let Some(vr) = gdn_rec {
                         cuda_check(fc_gdn_conv_silu_l2_split(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32(), vr.spec_conv_out, qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv_split");
                     } else {
@@ -549,7 +694,10 @@ impl<'a> Qwen4Engine<'a> {
                     } else {
                         cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
                     }
-                    if gw.ssm_out.dt() == 8 && m <= 64 {
+                    if m >= 16 {
+                        cuda_check(fc_gdn_norm_sigmoid_gate(s.gdn_out.as_f32(), qkv_z_p, gw.ssm_norm.f32_ptr(), s.gdn_normed.as_f32_mut(), m, n_v, hd, qkv_dim, total_qkvz, hp.rms_eps, s.stream), "gdn_norm_gate");
+                        cuda_check(fc_blas_gemm(gw.ssm_out.ptr(), gw.ssm_out.dt(), s.gdn_normed.as_f32(), s.block_out.as_f32_mut(), m, embd, d_inner, s.stream), "blas_gdn_out");
+                    } else if gw.ssm_out.dt() == 8 {
                         cuda_check(fc_gdn_norm_sigmoid_gate_q8_1(s.gdn_out.as_f32(), qkv_z_p, gw.ssm_norm.f32_ptr(), s.gdn_normed.ptr, m, n_v, hd, qkv_dim, total_qkvz, hp.rms_eps, s.stream), "gdn_norm_gate_q8");
                         cuda_check(fc_gemv_q8_1(gw.ssm_out.ptr(), gw.ssm_out.dt(), s.gdn_normed.ptr, s.gdn_normed.as_f32(), s.block_out.as_f32_mut(), m, embd, d_inner, s.stream), "gdn_out_q8");
                     } else {
@@ -563,13 +711,19 @@ impl<'a> Qwen4Engine<'a> {
                 let nkv = hp.n_head_kv as c_int;
                 let hd = hp.head_dim as c_int;
                 unsafe {
-                    cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_attn");
-                    cuda_check(fc_gemv_q8_1_triple(
-                        aw.attn_q.ptr(), aw.attn_q.dt(), s.q_full.as_f32_mut(), nh * 2 * hd,
-                        aw.attn_k.ptr(), aw.attn_k.dt(), s.k_tmp.as_f32_mut(), nkv * hd,
-                        aw.attn_v.ptr(), aw.attn_v.dt(), s.v_tmp.as_f32_mut(), nkv * hd,
-                        s.qx_cur.ptr, s.cur.as_f32(), m, embd, s.stream,
-                    ), "attn_qkv");
+                    if m >= 16 {
+                        cuda_check(fc_blas_gemm(aw.attn_q.ptr(), aw.attn_q.dt(), s.cur.as_f32(), s.q_full.as_f32_mut(), m, nh * 2 * hd, embd, s.stream), "blas_attn_q");
+                        cuda_check(fc_blas_gemm(aw.attn_k.ptr(), aw.attn_k.dt(), s.cur.as_f32(), s.k_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "blas_attn_k");
+                        cuda_check(fc_blas_gemm(aw.attn_v.ptr(), aw.attn_v.dt(), s.cur.as_f32(), s.v_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "blas_attn_v");
+                    } else {
+                        cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_attn");
+                        cuda_check(fc_gemv_q8_1_triple(
+                            aw.attn_q.ptr(), aw.attn_q.dt(), s.q_full.as_f32_mut(), nh * 2 * hd,
+                            aw.attn_k.ptr(), aw.attn_k.dt(), s.k_tmp.as_f32_mut(), nkv * hd,
+                            aw.attn_v.ptr(), aw.attn_v.dt(), s.v_tmp.as_f32_mut(), nkv * hd,
+                            s.qx_cur.ptr, s.cur.as_f32(), m, embd, s.stream,
+                        ), "attn_qkv");
+                    }
                     if use_dpos {
                         cuda_check(fc_attn_prep_qk_store_kv_dpos_m(
                             s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
@@ -578,7 +732,7 @@ impl<'a> Qwen4Engine<'a> {
                             k_cache.ptr, v_cache.ptr,
                             s.d_pos.as_i32(), m, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
                         ), "attn_prep_dpos_m");
-                        if aw.attn_output.dt() == 8 && m <= 64 {
+                        if aw.attn_output.dt() == 8 && m < 16 {
                             cuda_check(fc_attn_gqa_causal_gated_dpos_m_q8_1(
                                 s.q_rot.as_f32(), s.attn_gate.as_f32(),
                                 k_cache.ptr, v_cache.ptr,
@@ -601,7 +755,7 @@ impl<'a> Qwen4Engine<'a> {
                             k_cache.ptr, v_cache.ptr,
                             m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
                         ), "attn_prep");
-                        if aw.attn_output.dt() == 8 && m <= 64 {
+                        if aw.attn_output.dt() == 8 && m < 16 {
                             cuda_check(fc_attn_gqa_causal_gated_q8_1(
                                 s.q_rot.as_f32(), s.attn_gate.as_f32(),
                                 k_cache.ptr, v_cache.ptr,
@@ -617,7 +771,9 @@ impl<'a> Qwen4Engine<'a> {
                             ), "attn_gqa");
                         }
                     }
-                    if aw.attn_output.dt() == 8 && m <= 64 {
+                    if m >= 16 {
+                        cuda_check(fc_blas_gemm(aw.attn_output.ptr(), aw.attn_output.dt(), s.attn_gated.as_f32(), s.block_out.as_f32_mut(), m, embd, nh * hd, s.stream), "blas_attn_out");
+                    } else if aw.attn_output.dt() == 8 {
                         cuda_check(fc_gemv_q8_1(aw.attn_output.ptr(), aw.attn_output.dt(), s.attn_gated.ptr, s.attn_gated.as_f32(), s.block_out.as_f32_mut(), m, embd, nh * hd, s.stream), "attn_out_q8");
                     } else {
                         cuda_check(fc_gemv(aw.attn_output.ptr(), aw.attn_output.dt(), s.attn_gated.as_f32(), s.block_out.as_f32_mut(), m, embd, nh * hd, s.stream), "attn_out");
@@ -641,37 +797,80 @@ impl<'a> Qwen4Engine<'a> {
         let top_k = hp.n_expert_used as c_int;
         let inter = hp.n_ff_exp as c_int;
         let shexp_inter = hp.n_ff_shexp as c_int;
+        let g_dt = lw.ffn_gate_exps.dt();
+        let u_dt = lw.ffn_up_exps.dt();
+        let d_dt = lw.ffn_down_exps.dt();
+        let can_pf_moe = m >= 16
+            && g_dt == u_dt
+            && (g_dt == 12 || g_dt == 13)
+            && (d_dt == 13 || d_dt == 14)
+            && n_exp == 256
+            && top_k == 8
+            && inter == 512;
         unsafe {
-            cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "moe_router_mm");
-            cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_moe");
-            cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "moe_router_topk");
-            cuda_check(fc_moe_gate_up_swiglu_q8_1(
-                lw.ffn_gate_exps.ptr(), lw.ffn_gate_exps.dt(),
-                lw.ffn_up_exps.ptr(), lw.ffn_up_exps.dt(),
-                s.qx_cur.ptr, s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(), s.qh_moe.ptr,
-                m, top_k, inter, embd, s.stream,
-            ), "moe_gate_up");
-            cuda_check(fc_dense_gate_up_swiglu_q8_1(
-                lw.ffn_gate_shexp.ptr(), lw.ffn_gate_shexp.dt(),
-                lw.ffn_up_shexp.ptr(), lw.ffn_up_shexp.dt(),
-                s.qx_cur.ptr, s.cur.as_f32(), s.shexp_h.as_f32_mut(),
-                m, shexp_inter, embd, s.stream,
-            ), "shexp_gate_up");
-            cuda_check(fc_gemv(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "shexp_down");
             let nxt_w = next_hc_norm.unwrap_or(std::ptr::null());
-            cuda_check(fc_moe_down_combine_hc_norm_q8_1(
-                lw.ffn_down_exps.ptr(), lw.ffn_down_exps.dt(),
-                s.qh_moe.ptr, s.moe_h.as_f32(), s.expert_ids.as_i32(), s.expert_wts.as_f32(),
-                s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
-                s.shexp_scalar.as_f32_mut(), s.block_out.as_f32_mut(),
-                s.res_hc.as_f32_mut(), s.inject.as_f32(),
-                nxt_w, s.xn.as_f32_mut(), s.qx_xn.ptr,
-                m, top_k, embd, inter, embd, hc, hp.rms_eps, s.stream,
-            ), "moe_down_combine_hc_norm");
+            if can_pf_moe {
+                cuda_check(fc_blas_gemm(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "blas_moe_router");
+                cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "moe_router_topk");
+                cuda_check(fc_blas_dense_gate_up_swiglu(
+                    lw.ffn_gate_shexp.ptr(), lw.ffn_gate_shexp.dt(),
+                    lw.ffn_up_shexp.ptr(), lw.ffn_up_shexp.dt(),
+                    s.cur.as_f32(), s.shexp_h.as_f32_mut(),
+                    m, shexp_inter, embd, s.stream,
+                ), "blas_shexp_gu");
+                cuda_check(fc_blas_gemm(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "blas_shexp_dn");
+                cuda_check(fc_moe_prefill_fused(
+                    lw.ffn_gate_exps.ptr(), g_dt,
+                    lw.ffn_up_exps.ptr(), u_dt,
+                    lw.ffn_down_exps.ptr(), d_dt,
+                    s.cur.as_f32(), s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                    s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(),
+                    s.block_out.as_f32_mut(), s.res_hc.as_f32_mut(), s.inject.as_f32(),
+                    nxt_w, s.xn.as_f32_mut(),
+                    m, top_k, embd, inter, embd, hc, hp.rms_eps, s.stream,
+                ), "moe_prefill_fused");
+            } else {
+                cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "moe_router_mm");
+                cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_moe");
+                cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "moe_router_topk");
+                cuda_check(fc_moe_gate_up_swiglu_q8_1(
+                    lw.ffn_gate_exps.ptr(), g_dt,
+                    lw.ffn_up_exps.ptr(), u_dt,
+                    s.qx_cur.ptr, s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(), s.qh_moe.ptr,
+                    m, top_k, inter, embd, s.stream,
+                ), "moe_gate_up");
+                cuda_check(fc_dense_gate_up_swiglu_q8_1(
+                    lw.ffn_gate_shexp.ptr(), lw.ffn_gate_shexp.dt(),
+                    lw.ffn_up_shexp.ptr(), lw.ffn_up_shexp.dt(),
+                    s.qx_cur.ptr, s.cur.as_f32(), s.shexp_h.as_f32_mut(),
+                    m, shexp_inter, embd, s.stream,
+                ), "shexp_gate_up");
+                cuda_check(fc_gemv(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "shexp_down");
+                cuda_check(fc_moe_down_combine_hc_norm_q8_1(
+                    lw.ffn_down_exps.ptr(), d_dt,
+                    s.qh_moe.ptr, s.moe_h.as_f32(), s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                    s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
+                    s.shexp_scalar.as_f32_mut(), s.block_out.as_f32_mut(),
+                    s.res_hc.as_f32_mut(), s.inject.as_f32(),
+                    nxt_w, s.xn.as_f32_mut(), s.qx_xn.ptr,
+                    m, top_k, embd, inter, embd, hc, hp.rms_eps, s.stream,
+                ), "moe_down_combine_hc_norm");
+            }
         }
     }
 
+    pub fn max_batch(&self) -> usize { self.s0.max_batch }
+
     pub fn forward(&mut self, tokens: &[i32], return_logits: bool) -> Result<(i32, Option<Vec<f32>>)> {
+        self.forward_inner(tokens, return_logits, true)
+    }
+
+    pub fn forward_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
+        let _ = self.forward_inner(tokens, false, false)?;
+        Ok(())
+    }
+
+    fn forward_inner(&mut self, tokens: &[i32], return_logits: bool, compute_logit: bool) -> Result<(i32, Option<Vec<f32>>)> {
         assert!(!tokens.is_empty());
         assert!(tokens.len() <= self.s0.max_batch);
         assert!(self.pos + tokens.len() <= self.max_ctx);
@@ -766,6 +965,14 @@ impl<'a> Qwen4Engine<'a> {
             );
         }
 
+        if !compute_logit {
+            unsafe {
+                cuda_check(fc_stream_sync(self.s1.stream), "sync s1 pf");
+            }
+            self.pos += m;
+            return Ok((0, None));
+        }
+
         let last_res_ptr = unsafe { self.s1.res_hc.as_f32().add((m - 1) * self.hp.hc * self.hp.n_embd) };
         Self::run_hc_mix(
             &self.s1, &self.hp,
@@ -809,7 +1016,7 @@ impl<'a> Qwen4Engine<'a> {
         let mb = self.s0.max_batch;
         let mut offset = 0;
         while offset + mb < tokens.len() {
-            let _ = self.forward(&tokens[offset..offset + mb], false)?;
+            self.forward_prefill_only(&tokens[offset..offset + mb])?;
             offset += mb;
         }
         self.forward(&tokens[offset..], return_logits)
@@ -1025,11 +1232,26 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Run a chunk with feature tapping + optional rollback snapshot/recording + optional all-M argmax!
+    pub fn forward_dflash_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
+        let _ = self.forward_dflash_inner(tokens, false, false, false)?;
+        Ok(())
+    }
+
     pub fn forward_dflash_step(
         &mut self,
         tokens: &[i32],
         snapshot_and_record: bool,
         all_logits_argmax: bool,
+    ) -> Result<Vec<i32>> {
+        self.forward_dflash_inner(tokens, snapshot_and_record, all_logits_argmax, true)
+    }
+
+    fn forward_dflash_inner(
+        &mut self,
+        tokens: &[i32],
+        snapshot_and_record: bool,
+        all_logits_argmax: bool,
+        compute_logit: bool,
     ) -> Result<Vec<i32>> {
         let m = tokens.len();
         assert!(m >= 1 && m <= self.s0.max_batch);
@@ -1192,6 +1414,10 @@ impl<'a> Qwen4Engine<'a> {
                 cuda_check(fc_memcpy_d2h_async(vb.verify_argmax_host.ptr, vb.verify_argmax.ptr, m * 4, self.s1.stream), "verify d2h");
                 cuda_check(fc_stream_sync(self.s1.stream), "verify sync");
                 std::ptr::copy_nonoverlapping(vb.verify_argmax_host.ptr as *const i32, out_ids.as_mut_ptr(), m);
+            }
+        } else if !compute_logit {
+            unsafe {
+                cuda_check(fc_stream_sync(self.s1.stream), "df prefill sync");
             }
         } else {
             let last_res_ptr = unsafe { self.s1.res_hc.as_f32().add((m - 1) * self.hp.hc * self.hp.n_embd) };

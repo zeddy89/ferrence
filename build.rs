@@ -7,6 +7,7 @@ fn main() {
     let use_hip = env::var("CARGO_FEATURE_HIP").is_ok();
 
     println!("cargo:rerun-if-changed=cuda/ferrence_cuda.h");
+    println!("cargo:rerun-if-changed=cuda/prefill_blas_impl.cuh");
 
     if use_hip {
         let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
@@ -16,6 +17,7 @@ fn main() {
             "hip/gemv.hip",
             "hip/qwen4_ops.hip",
             "hip/dflash_ops.hip",
+            "hip/prefill_blas.hip",
         ];
         println!("cargo:rerun-if-changed=hip/hip_compat.h");
         println!("cargo:rerun-if-changed=hip/quant_common.cuh");
@@ -57,6 +59,7 @@ fn main() {
         println!("cargo:rustc-link-search=native=/opt/rocm/lib");
         println!("cargo:rustc-link-lib=static=ferrence_hip");
         println!("cargo:rustc-link-lib=dylib=amdhip64");
+        println!("cargo:rustc-link-lib=dylib=hipblas");
         println!("cargo:rustc-link-lib=dylib=stdc++");
     } else {
         let nvcc = env::var("NVCC").unwrap_or_else(|_| "/usr/local/cuda/bin/nvcc".to_string());
@@ -65,6 +68,7 @@ fn main() {
             "cuda/gemv.cu",
             "cuda/qwen4_ops.cu",
             "cuda/dflash_ops.cu",
+            "cuda/prefill_blas.cu",
         ];
         println!("cargo:rerun-if-changed=cuda/quant_common.cuh");
         let mut objs = Vec::new();
@@ -103,6 +107,7 @@ fn main() {
         println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64");
         println!("cargo:rustc-link-lib=static=ferrence_cuda");
         println!("cargo:rustc-link-lib=dylib=cudart");
+        println!("cargo:rustc-link-lib=dylib=cublas");
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }
 }

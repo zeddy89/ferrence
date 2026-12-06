@@ -39,6 +39,19 @@ struct DfLayer {
     v_cache: DevBuf, // [max_ctx, 2, 128] f16
 }
 
+pub struct DfKvSnapshot {
+    pub pos: usize,
+    pub k_layers: Vec<Vec<u8>>,
+    pub v_layers: Vec<Vec<u8>>,
+}
+
+impl DfKvSnapshot {
+    pub fn byte_size(&self) -> usize {
+        self.k_layers.iter().map(|v| v.len()).sum::<usize>()
+            + self.v_layers.iter().map(|v| v.len()).sum::<usize>()
+    }
+}
+
 #[allow(dead_code)]
 pub struct DFlash2Drafter {
     pub dev: c_int,
@@ -235,6 +248,45 @@ impl DFlash2Drafter {
         self.ctx_len = 0;
     }
 
+    pub fn snapshot_kv(&self, stream: *mut c_void) -> DfKvSnapshot {
+        let pos = self.ctx_len.min(self.max_ctx);
+        let bytes_per_layer = pos * self.n_kv * self.head_dim * 2;
+        let mut k_layers = Vec::with_capacity(self.layers.len());
+        let mut v_layers = Vec::with_capacity(self.layers.len());
+        unsafe {
+            cuda_check(fc_set_device(self.dev), "df snap dev");
+            cuda_check(fc_stream_sync(stream), "df snap sync");
+            for lw in &self.layers {
+                let mut kb = vec![0u8; bytes_per_layer];
+                let mut vb = vec![0u8; bytes_per_layer];
+                if bytes_per_layer > 0 {
+                    cuda_check(fc_memcpy_d2h(kb.as_mut_ptr() as *mut c_void, lw.k_cache.ptr, bytes_per_layer), "df snap k");
+                    cuda_check(fc_memcpy_d2h(vb.as_mut_ptr() as *mut c_void, lw.v_cache.ptr, bytes_per_layer), "df snap v");
+                }
+                k_layers.push(kb);
+                v_layers.push(vb);
+            }
+        }
+        DfKvSnapshot { pos, k_layers, v_layers }
+    }
+
+    pub fn restore_kv(&mut self, snap: &DfKvSnapshot, restore_buffers: bool, stream: *mut c_void) {
+        self.ctx_len = snap.pos;
+        if !restore_buffers || snap.pos == 0 {
+            return;
+        }
+        unsafe {
+            cuda_check(fc_set_device(self.dev), "df rest dev");
+            cuda_check(fc_stream_sync(stream), "df rest sync");
+            for (lw, (kb, vb)) in self.layers.iter().zip(snap.k_layers.iter().zip(snap.v_layers.iter())) {
+                if !kb.is_empty() {
+                    cuda_check(fc_memcpy_h2d(lw.k_cache.ptr, kb.as_ptr() as *const c_void, kb.len()), "df rest k");
+                    cuda_check(fc_memcpy_h2d(lw.v_cache.ptr, vb.as_ptr() as *const c_void, vb.len()), "df rest v");
+                }
+            }
+        }
+    }
+
     /// Inject `m` target feature rows `[m, 10240]` (already resident on Stage 1 GPU!) into DFlash2's 5-layer KV cache!
     pub fn inject_context(&mut self, features_dev: *const f32, m: usize, pos_start: usize, stream: *mut c_void) {
         if m == 0 { return; }
@@ -245,13 +297,23 @@ impl DFlash2Drafter {
         unsafe {
             cuda_check(fc_set_device(self.dev), "df set_dev");
             // fc.weight [10240, 2048] @ features -> inp_g [m, 2048]
-            cuda_check(fc_quantize_q8_1(features_dev, self.qx_tmp.ptr, m_i, feat_dim, stream), "df q_feat");
-            cuda_check(fc_gemv_q8_1(self.fc_w.ptr(), self.fc_w.dt(), self.qx_tmp.ptr, features_dev, self.inp_g.as_f32_mut(), m_i, embd, feat_dim, stream), "df fc");
-            cuda_check(fc_rms_norm_q8_1_f32(self.inp_g.as_f32(), self.enc_norm.f32_ptr(), self.inp_g_norm.as_f32_mut(), self.qx_tmp.ptr, m_i, embd, self.rms_eps, stream), "df enc_norm_q8");
+            if m >= 16 {
+                cuda_check(fc_blas_gemm(self.fc_w.ptr(), self.fc_w.dt(), features_dev, self.inp_g.as_f32_mut(), m_i, embd, feat_dim, stream), "df blas fc");
+                cuda_check(fc_rms_norm_f32(self.inp_g.as_f32(), self.enc_norm.f32_ptr(), self.inp_g_norm.as_f32_mut(), m_i, embd, self.rms_eps, stream), "df enc_norm");
+            } else {
+                cuda_check(fc_quantize_q8_1(features_dev, self.qx_tmp.ptr, m_i, feat_dim, stream), "df q_feat");
+                cuda_check(fc_gemv_q8_1(self.fc_w.ptr(), self.fc_w.dt(), self.qx_tmp.ptr, features_dev, self.inp_g.as_f32_mut(), m_i, embd, feat_dim, stream), "df fc");
+                cuda_check(fc_rms_norm_q8_1_f32(self.inp_g.as_f32(), self.enc_norm.f32_ptr(), self.inp_g_norm.as_f32_mut(), self.qx_tmp.ptr, m_i, embd, self.rms_eps, stream), "df enc_norm_q8");
+            }
 
             for lw in &self.layers {
-                cuda_check(fc_gemv_q8_1(lw.wk.ptr(), lw.wk.dt(), self.qx_tmp.ptr, self.inp_g_norm.as_f32(), self.inj_k.as_f32_mut(), m_i, kv_dim, embd, stream), "df inj_k");
-                cuda_check(fc_gemv_q8_1(lw.wv.ptr(), lw.wv.dt(), self.qx_tmp.ptr, self.inp_g_norm.as_f32(), self.inj_v.as_f32_mut(), m_i, kv_dim, embd, stream), "df inj_v");
+                if m >= 16 {
+                    cuda_check(fc_blas_gemm(lw.wk.ptr(), lw.wk.dt(), self.inp_g_norm.as_f32(), self.inj_k.as_f32_mut(), m_i, kv_dim, embd, stream), "df blas inj_k");
+                    cuda_check(fc_blas_gemm(lw.wv.ptr(), lw.wv.dt(), self.inp_g_norm.as_f32(), self.inj_v.as_f32_mut(), m_i, kv_dim, embd, stream), "df blas inj_v");
+                } else {
+                    cuda_check(fc_gemv_q8_1(lw.wk.ptr(), lw.wk.dt(), self.qx_tmp.ptr, self.inp_g_norm.as_f32(), self.inj_k.as_f32_mut(), m_i, kv_dim, embd, stream), "df inj_k");
+                    cuda_check(fc_gemv_q8_1(lw.wv.ptr(), lw.wv.dt(), self.qx_tmp.ptr, self.inp_g_norm.as_f32(), self.inj_v.as_f32_mut(), m_i, kv_dim, embd, stream), "df inj_v");
+                }
                 cuda_check(fc_dflash_inject_kv(
                     self.inj_k.as_f32(), self.inj_v.as_f32(), lw.k_norm.f32_ptr(),
                     lw.k_cache.ptr, lw.v_cache.ptr,

@@ -1,3 +1,4 @@
+mod cache;
 mod dflash;
 mod engine;
 mod ffi;
@@ -5,6 +6,7 @@ mod gguf;
 mod ple;
 mod server;
 mod tokenizer;
+mod tools;
 mod weights;
 
 use anyhow::Result;
@@ -41,7 +43,7 @@ struct Args {
     #[arg(long, default_value_t = 2048)]
     max_ctx: usize,
     /// Max batch size for prefill chunking
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 256)]
     max_batch: usize,
     /// Probe GPUs and exit
     #[arg(long)]
@@ -79,6 +81,9 @@ struct Args {
     /// Confidence calibration exponent for --verify-m auto
     #[arg(long, default_value_t = 1.15)]
     adapt_gamma: f32,
+    /// Host RAM budget (MiB) for hybrid KV+GDN+PLE+DFlash2 prefix cache in --serve mode (0 disables)
+    #[arg(long, default_value_t = 2048)]
+    prefix_cache_mb: usize,
 }
 
 fn main() -> Result<()> {
@@ -138,9 +143,9 @@ fn main() -> Result<()> {
                 let (lm_ptr, lm_dt) = eng.lm_head_info();
                 df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
             }
-            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma);
+            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma, args.prefix_cache_mb);
         }
-        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma);
+        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma, args.prefix_cache_mb);
     }
     if args.bench_m8 {
         let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];
@@ -180,9 +185,13 @@ fn main() -> Result<()> {
             while off < prompt_ids.len() {
                 let end = (off + args.max_batch).min(prompt_ids.len());
                 let pos0 = eng.pos;
-                let out = eng.forward_dflash_step(&prompt_ids[off..end], false, false)?;
+                if end < prompt_ids.len() {
+                    eng.forward_dflash_prefill_only(&prompt_ids[off..end])?;
+                } else {
+                    let out = eng.forward_dflash_step(&prompt_ids[off..end], false, false)?;
+                    next_tok = out[0];
+                }
                 df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
-                next_tok = out[0];
                 off = end;
             }
             let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;

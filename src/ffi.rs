@@ -346,6 +346,29 @@ extern "C" {
         w2: *const c_void, dt2: c_int, y2: *mut f32, n2: c_int,
         qx: *const c_void, x_fb: *const f32, m: c_int, k: c_int, stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_blas_gemm(
+        w: *const c_void, ggml_type: c_int, x: *const f32, y: *mut f32,
+        m: c_int, n: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_blas_hc_up_pre_mix(
+        w_up: *const c_void, up_type: c_int, lo: *const f32, xn: *const f32, mixed: *mut f32,
+        m: c_int, embd: c_int, hc: c_int, lr: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_blas_dense_gate_up_swiglu(
+        w_gate: *const c_void, gate_type: c_int, w_up: *const c_void, up_type: c_int,
+        x: *const f32, h_out: *mut f32, m: c_int, inter: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_moe_prefill_fused(
+        w_gate: *const c_void, gate_type: c_int,
+        w_up: *const c_void, up_type: c_int,
+        w_down: *const c_void, down_type: c_int,
+        cur_x: *const f32, expert_ids: *const i32, expert_wts: *const f32,
+        shexp_out: *const f32, shexp_gate_w: *const f32,
+        block_out_tmp: *mut f32, res_hc: *mut f32, inject: *const f32,
+        next_w_norm: *const f32, next_xn: *mut f32,
+        m: c_int, top_k: c_int, n: c_int, inter: c_int, k: c_int, hc: c_int, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
     pub fn fc_dflash_gqa_attn_dmeta_q8_1(q: *const f32, kc: *const c_void, vc: *const c_void, kb: *const f32, vb: *const f32, qx_out: *mut c_void, b: c_int, d_meta: *const i32, max_ctx: c_int, swa: c_int, nh: c_int, nkv: c_int, causal: c_int, stream: *mut c_void) -> c_int;
 
     pub fn fc_argmax_f32(
