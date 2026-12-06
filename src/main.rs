@@ -47,9 +47,12 @@ struct Args {
     /// Optional comma-separated explicit token IDs
     #[arg(long)]
     token_ids: Option<String>,
-    /// Run per-component CUDA event profiler after decode
+    /// Disable CUDA Graphs (for A/B ablation)
     #[arg(long)]
-    profile: bool,
+    no_graphs: bool,
+    /// Disable hardware L2 persistence (for A/B ablation)
+    #[arg(long)]
+    no_l2_persist: bool,
     /// Run N benchmark repetitions (resetting state each rep) and report median tok/s
     #[arg(long, default_value_t = 1)]
     reps: usize,
@@ -98,7 +101,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), args.split_layer, args.max_ctx, args.max_batch)?;
+    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), args.split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist)?;
 
     let mut tps_samples = Vec::new();
     for rep in 0..args.reps {
@@ -146,9 +149,7 @@ fn main() -> Result<()> {
             dec_toks, dec_s, tps,
             if dec_toks > 0 { (dec_s * 1000.0) / dec_toks as f64 } else { 0.0 },
         );
-        if rep == 0 && args.profile {
-            eng.profile_decode_step(next_tok)?;
-        }
+
     }
     if tps_samples.len() > 1 {
         let mut sorted = tps_samples.clone();

@@ -1,2 +1,4 @@
 {"run":"V1","desc":"Dual-GPU pipeline bring-up (RTX 5080 0..23 + RTX 4080 23..40+head), naive 1-warp/row GEMV, exact FP32 activations","median_tps":92.07,"ms_per_tok":10.86,"prefill_tps":281.7,"load_s":2.44,"parity_cos_vs_llama_cuda":0.9956,"parity_fp32_l0":"71.1542 vs 71.1540","stage0_ms":6.067,"hop_ms":0.024,"stage1_ms":5.733}
 {"run":"V2","desc":"Split-K narrow GEMV + fused hc_up_pre_mix + 8-warp FlashDecode GQA + parallel MoE down + precomputed shexp gate","median_tps":117.45,"ms_per_tok":8.51,"prefill_tps":283.7,"parity_cos_vs_v1":1.00000024,"stage0_ms":4.450,"hop_ms":0.032,"stage1_ms":4.419}
+{"run":"V3A","desc":"2 static CUDA Graphs (Stage0 + Stage1, d_pos device pointer, 5.72 ms capture), no L2 persist","median_tps":121.62,"ms_per_tok":8.22,"prefill_tps":283.4}
+{"run":"V3B","desc":"2 static CUDA Graphs + Hardware L2 Persistence (36 MiB 5080 / 24 MiB 4080 contiguous GDN pools)","median_tps":123.66,"ms_per_tok":8.09,"prefill_tps":280.9}

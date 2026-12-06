@@ -263,6 +263,48 @@ int fc_event_record(void* ev, void* stream);
 int fc_event_sync(void* ev);
 float fc_event_elapsed_ms(void* start, void* end);
 
+
+// CUDA Graphs & Hardware L2 Persistence (V3)
+int fc_set_l2_persist(int dev, void* stream, void* base_ptr, size_t num_bytes);
+int fc_stream_begin_capture(void* stream);
+int fc_stream_end_capture(void* stream, void** graph_exec_out);
+int fc_graph_launch(void* graph_exec, void* stream);
+int fc_graph_exec_destroy(void* graph_exec);
+
+// Device-resident pos variants for static CUDA Graph capture (M == 1)
+int fc_attn_prep_qk_store_kv_dpos(
+    const float* q_full, const float* k_in, const float* v_in,
+    const float* q_norm, const float* k_norm,
+    float* q_out, float* gate_out,
+    void* k_cache_f16, void* v_cache_f16,
+    const int32_t* d_pos, int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps,
+    void* stream
+);
+
+int fc_attn_gqa_causal_gated_dpos(
+    const float* q, const float* gate,
+    const void* k_cache_f16, const void* v_cache_f16,
+    float* out,
+    const int32_t* d_pos, int n_head, int n_head_kv, int head_dim,
+    void* stream
+);
+
+// Graph-safe MoE down combine with caller-provided scalar scratch (no lazy cudaMalloc!)
+int fc_moe_down_combine_scratch(
+    const void* W_down, int down_type,
+    const float* h_in,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const float* shexp_out,
+    const float* shexp_gate_w,
+    const float* cur_x,
+    float* shexp_scalar_scratch,
+    float* y_out,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

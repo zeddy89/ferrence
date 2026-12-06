@@ -186,6 +186,34 @@ extern "C" {
     pub fn fc_event_sync(ev: *mut c_void) -> c_int;
     pub fn fc_event_elapsed_ms(start: *mut c_void, end: *mut c_void) -> f32;
 
+        pub fn fc_set_l2_persist(dev: c_int, stream: *mut c_void, base_ptr: *mut c_void, num_bytes: usize) -> c_int;
+    pub fn fc_stream_begin_capture(stream: *mut c_void) -> c_int;
+    pub fn fc_stream_end_capture(stream: *mut c_void, graph_exec_out: *mut *mut c_void) -> c_int;
+    pub fn fc_graph_launch(graph_exec: *mut c_void, stream: *mut c_void) -> c_int;
+    pub fn fc_graph_exec_destroy(graph_exec: *mut c_void) -> c_int;
+    pub fn fc_attn_prep_qk_store_kv_dpos(
+        q_full: *const f32, k_in: *const f32, v_in: *const f32,
+        q_norm: *const f32, k_norm: *const f32,
+        q_out: *mut f32, gate_out: *mut f32,
+        k_cache_f16: *mut c_void, v_cache_f16: *mut c_void,
+        d_pos: *const i32, n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_gqa_causal_gated_dpos(
+        q: *const f32, gate: *const f32,
+        k_cache_f16: *const c_void, v_cache_f16: *const c_void,
+        out: *mut f32, d_pos: *const i32, n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_moe_down_combine_scratch(
+        w_down: *const c_void, down_type: c_int,
+        h_in: *const f32, expert_ids: *const i32, expert_weights: *const f32,
+        shexp_out: *const f32, shexp_gate_w: *const f32, cur_x: *const f32,
+        shexp_scalar_scratch: *mut f32, y_out: *mut f32,
+        m: c_int, top_k: c_int, n: c_int, inter: c_int, k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     pub fn fc_argmax_f32(
         logits: *const f32, out_idx: *mut i32, n_vocab: c_int,
         stream: *mut c_void,

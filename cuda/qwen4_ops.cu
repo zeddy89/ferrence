@@ -788,6 +788,202 @@ __global__ void k_argmax_f32(const float* __restrict__ logits, int32_t* __restri
     }
 }
 
+
+__global__ void k_attn_prep_qk_store_kv_dpos(
+    const float* __restrict__ q_full,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    __half* __restrict__ k_cache_f16,
+    __half* __restrict__ v_cache_f16,
+    const int32_t* __restrict__ d_pos,
+    int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps
+) {
+    const int bidx = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int pos = *d_pos;
+    const int half_rot = rope_dim / 2;
+
+    __shared__ float s_buf[256];
+    __shared__ float s_wsum[2];
+
+    if (bidx < n_head) {
+        const int h = bidx;
+        const float* q_src = q_full + h * 2 * head_dim;
+        const float* g_src = q_src + head_dim;
+        float* g_dst = gate_out + h * head_dim;
+        float* q_dst = q_out    + h * head_dim;
+
+        float ss = 0.0f;
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            float v = q_src[i];
+            s_buf[i] = v;
+            ss += v * v;
+            g_dst[i] = g_src[i];
+        }
+        ss = fc_warp_sum(ss);
+        if ((tid & 31) == 0) s_wsum[tid >> 5] = ss;
+        __syncthreads();
+        const float inv_rms = rsqrtf((s_wsum[0] + s_wsum[1]) / (float)head_dim + eps);
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            s_buf[i] = s_buf[i] * inv_rms * q_norm[i];
+        }
+        __syncthreads();
+
+        if (tid < half_rot) {
+            const float freq = powf(rope_base, -2.0f * (float)tid / (float)rope_dim);
+            const float theta = (float)pos * freq;
+            float sn, cs;
+            sincosf(theta, &sn, &cs);
+            const float x0 = s_buf[tid];
+            const float x1 = s_buf[tid + half_rot];
+            q_dst[tid]            = x0 * cs - x1 * sn;
+            q_dst[tid + half_rot] = x0 * sn + x1 * cs;
+        }
+        for (int i = rope_dim + tid; i < head_dim; i += blockDim.x) {
+            q_dst[i] = s_buf[i];
+        }
+    } else {
+        const int kh = bidx - n_head;
+        const float* k_src = k_in + kh * head_dim;
+        const float* v_src = v_in + kh * head_dim;
+        __half* k_dst = k_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
+        __half* v_dst = v_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
+
+        float ss = 0.0f;
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            float v = k_src[i];
+            s_buf[i] = v;
+            ss += v * v;
+            v_dst[i] = __float2half(v_src[i]);
+        }
+        ss = fc_warp_sum(ss);
+        if ((tid & 31) == 0) s_wsum[tid >> 5] = ss;
+        __syncthreads();
+        const float inv_rms = rsqrtf((s_wsum[0] + s_wsum[1]) / (float)head_dim + eps);
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            s_buf[i] = s_buf[i] * inv_rms * k_norm[i];
+        }
+        __syncthreads();
+
+        if (tid < half_rot) {
+            const float freq = powf(rope_base, -2.0f * (float)tid / (float)rope_dim);
+            const float theta = (float)pos * freq;
+            float sn, cs;
+            sincosf(theta, &sn, &cs);
+            const float x0 = s_buf[tid];
+            const float x1 = s_buf[tid + half_rot];
+            k_dst[tid]            = __float2half(x0 * cs - x1 * sn);
+            k_dst[tid + half_rot] = __float2half(x0 * sn + x1 * cs);
+        }
+        for (int i = rope_dim + tid; i < head_dim; i += blockDim.x) {
+            k_dst[i] = __float2half(s_buf[i]);
+        }
+    }
+}
+
+__global__ void k_attn_gqa_causal_gated_256_dpos(
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const __half* __restrict__ k_cache_f16,
+    const __half* __restrict__ v_cache_f16,
+    float* __restrict__ out,
+    const int32_t* __restrict__ d_pos,
+    int n_head, int n_head_kv
+) {
+    constexpr int D = 256;
+    constexpr int E = 8;
+    constexpr int NW = 8;
+
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int wid = threadIdx.y;
+    const int kv_h = h / (n_head / n_head_kv);
+    const int seq_len = (*d_pos) + 1;
+
+    const float* q_ptr = q    + h * D;
+    const float* g_ptr = gate + h * D;
+    float* o_ptr       = out  + h * D;
+
+    const float scale = rsqrtf((float)D);
+    float q_reg[E];
+    float acc[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        q_reg[e] = q_ptr[e * 32 + lane] * scale;
+        acc[e] = 0.0f;
+    }
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+
+    for (int p = wid; p < seq_len; p += NW) {
+        const __half* k_ptr = k_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
+        const __half* v_ptr = v_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            dot += q_reg[e] * __half2float(k_ptr[e * 32 + lane]);
+        }
+        const float score = fc_warp_sum(dot);
+        const float new_max = fmaxf(m_max, score);
+        const float alpha = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+        const float p_wt  = expf(score - new_max);
+        l_sum = l_sum * alpha + p_wt;
+        m_max = new_max;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            acc[e] = acc[e] * alpha + p_wt * __half2float(v_ptr[e * 32 + lane]);
+        }
+    }
+
+    __shared__ float s_m[NW];
+    __shared__ float s_l[NW];
+    __shared__ float s_acc[NW][D];
+
+    if (lane == 0) {
+        s_m[wid] = m_max;
+        s_l[wid] = l_sum;
+    }
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        s_acc[wid][e * 32 + lane] = acc[e];
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float g_m = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            if (s_l[w] > 0.0f) g_m = fmaxf(g_m, s_m[w]);
+        }
+        float g_l = 0.0f;
+        float w_scale[NW];
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            float sc = (s_l[w] > 0.0f) ? expf(s_m[w] - g_m) : 0.0f;
+            w_scale[w] = sc;
+            g_l += s_l[w] * sc;
+        }
+        const float inv_l = 1.0f / g_l;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            const int idx = e * 32 + lane;
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                tot += s_acc[w][idx] * w_scale[w];
+            }
+            o_ptr[idx] = (tot * inv_l) * fc_sigmoid(g_ptr[idx]);
+        }
+    }
+}
+
 extern "C" {
 
 static size_t qops_row_bytes(int t, int K) {
@@ -960,6 +1156,37 @@ int fc_moe_router_topk(
 
 int fc_argmax_f32(const float* logits, int32_t* out_idx, int n_vocab, void* stream) {
     k_argmax_f32<<<1, 256, 0, (cudaStream_t)stream>>>(logits, out_idx, n_vocab);
+    return (int)cudaGetLastError();
+}
+
+
+int fc_attn_prep_qk_store_kv_dpos(
+    const float* q_full, const float* k_in, const float* v_in,
+    const float* q_norm, const float* k_norm,
+    float* q_out, float* gate_out,
+    void* k_cache_f16, void* v_cache_f16,
+    const int32_t* d_pos, int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps, void* stream
+) {
+    k_attn_prep_qk_store_kv_dpos<<<n_head + n_head_kv, 64, 0, (cudaStream_t)stream>>>(
+        q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
+        (__half*)k_cache_f16, (__half*)v_cache_f16,
+        d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+    );
+    return (int)cudaGetLastError();
+}
+
+int fc_attn_gqa_causal_gated_dpos(
+    const float* q, const float* gate,
+    const void* k_cache_f16, const void* v_cache_f16,
+    float* out, const int32_t* d_pos, int n_head, int n_head_kv, int head_dim, void* stream
+) {
+    (void)head_dim;
+    dim3 block_gqa(32, 8);
+    k_attn_gqa_causal_gated_256_dpos<<<n_head, block_gqa, 0, (cudaStream_t)stream>>>(
+        q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16,
+        out, d_pos, n_head, n_head_kv
+    );
     return (int)cudaGetLastError();
 }
 

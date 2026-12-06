@@ -489,4 +489,29 @@ int fc_dense_gate_up_swiglu(
     return (int)cudaGetLastError();
 }
 
+
+int fc_moe_down_combine_scratch(
+    const void* W_down, int down_type,
+    const float* h_in,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const float* shexp_out,
+    const float* shexp_gate_w,
+    const float* cur_x,
+    float* shexp_scalar_scratch,
+    float* y_out,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+) {
+    k_shexp_gate_scalar<<<M, 256, 0, (cudaStream_t)stream>>>(shexp_gate_w, cur_x, shexp_scalar_scratch, K);
+    dim3 block(32, 8);
+    dim3 grid(N, M);
+    k_moe_down_combine_par<<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)W_down, down_type, host_row_bytes(down_type, inter),
+        h_in, expert_ids, expert_weights, shexp_out, shexp_scalar_scratch, y_out,
+        top_k, N, inter
+    );
+    return (int)cudaGetLastError();
+}
+
 } // extern "C"

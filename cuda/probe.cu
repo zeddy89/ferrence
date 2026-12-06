@@ -77,4 +77,52 @@ float fc_event_elapsed_ms(void* start, void* end) {
     return ms;
 }
 
+
+int fc_set_l2_persist(int dev, void* stream, void* base_ptr, size_t num_bytes) {
+    cudaError_t err = cudaSetDevice(dev);
+    if (err != cudaSuccess) return (int)err;
+    cudaDeviceProp prop;
+    err = cudaGetDeviceProperties(&prop, dev);
+    if (err != cudaSuccess) return (int)err;
+    size_t cap = (size_t)prop.persistingL2CacheMaxSize;
+    size_t pin_bytes = num_bytes < cap ? num_bytes : cap;
+    if (pin_bytes == 0) return 0;
+    err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin_bytes);
+    if (err != cudaSuccess) return (int)err;
+
+    cudaStreamAttrValue attr = {};
+    attr.accessPolicyWindow.base_ptr = base_ptr;
+    attr.accessPolicyWindow.num_bytes = pin_bytes;
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    err = cudaStreamSetAttribute((cudaStream_t)stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    return (int)err;
+}
+
+int fc_stream_begin_capture(void* stream) {
+    return (int)cudaStreamBeginCapture((cudaStream_t)stream, cudaStreamCaptureModeRelaxed);
+}
+
+int fc_stream_end_capture(void* stream, void** graph_exec_out) {
+    cudaGraph_t graph = nullptr;
+    cudaError_t err = cudaStreamEndCapture((cudaStream_t)stream, &graph);
+    if (err != cudaSuccess) return (int)err;
+    cudaGraphExec_t exec = nullptr;
+    err = cudaGraphInstantiate(&exec, graph, 0);
+    cudaGraphDestroy(graph);
+    if (err != cudaSuccess) return (int)err;
+    *graph_exec_out = (void*)exec;
+    return 0;
+}
+
+int fc_graph_launch(void* graph_exec, void* stream) {
+    return (int)cudaGraphLaunch((cudaGraphExec_t)graph_exec, (cudaStream_t)stream);
+}
+
+int fc_graph_exec_destroy(void* graph_exec) {
+    if (!graph_exec) return 0;
+    return (int)cudaGraphExecDestroy((cudaGraphExec_t)graph_exec);
+}
+
 } // extern "C"
