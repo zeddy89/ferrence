@@ -73,6 +73,7 @@ pub struct DFlash2Drafter {
     pub swa_window: usize, // 2048
     pub causal: bool,
     pub max_ctx: usize,
+    pub kv_cap: usize,
     pub n_vocab: usize,
     pub draft_vocab: usize,
     // Weights (all on Stage 1 = RTX 5080!)
@@ -173,7 +174,8 @@ impl DFlash2Drafter {
         let sel_next = DfTensor::load(&g, "selector_successor.weight", dev)?;
 
         let mut layers = Vec::with_capacity(n_layer);
-        let kv_bytes = max_ctx * n_kv * head_dim * 2;
+        let kv_cap = max_ctx.min(swa_window.max(2048) + 64);
+        let kv_bytes = kv_cap * n_kv * head_dim * 2;
         for il in 0..n_layer {
             let p = format!("blk.{il}");
             layers.push(DfLayer {
@@ -207,7 +209,7 @@ impl DFlash2Drafter {
         Ok(Self {
             dev, target_layers, block_size, mask_token_id,
             n_layer, embd, n_ff, n_head, n_kv, head_dim, rope_base, rms_eps,
-            conv_kern, conv_group, sel_rank, sel_top_k, swa_window, causal, max_ctx, n_vocab,
+            conv_kern, conv_group, sel_rank, sel_top_k, swa_window, causal, max_ctx, kv_cap, n_vocab,
             draft_vocab: if draft_vocab > 0 && draft_vocab < n_vocab { draft_vocab } else { n_vocab },
             tok_embd_copy, tok_embd_dtype, fc_w, enc_norm, output_norm, sel_hidden, sel_prev, sel_next, layers,
             inp_g: f(max_batch * embd),
@@ -250,7 +252,8 @@ impl DFlash2Drafter {
 
     pub fn snapshot_kv(&self, stream: *mut c_void) -> DfKvSnapshot {
         let pos = self.ctx_len.min(self.max_ctx);
-        let bytes_per_layer = pos * self.n_kv * self.head_dim * 2;
+        let n_slots = pos.min(self.kv_cap);
+        let bytes_per_layer = n_slots * self.n_kv * self.head_dim * 2;
         let mut k_layers = Vec::with_capacity(self.layers.len());
         let mut v_layers = Vec::with_capacity(self.layers.len());
         unsafe {
@@ -317,7 +320,7 @@ impl DFlash2Drafter {
                 cuda_check(fc_dflash_inject_kv(
                     self.inj_k.as_f32(), self.inj_v.as_f32(), lw.k_norm.f32_ptr(),
                     lw.k_cache.ptr, lw.v_cache.ptr,
-                    m_i, pos_start as c_int, self.max_ctx as c_int, self.n_kv as c_int, self.head_dim as c_int,
+                    m_i, pos_start as c_int, self.kv_cap as c_int, self.n_kv as c_int, self.head_dim as c_int,
                     self.rope_base, self.rms_eps, stream,
                 ), "df store_kv");
             }
@@ -374,7 +377,7 @@ impl DFlash2Drafter {
                 cuda_check(fc_dflash_gqa_attn_dmeta_q8_1(
                     self.q_buf.as_f32(), lw.k_cache.ptr, lw.v_cache.ptr,
                     self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.ptr,
-                    b, self.d_meta.as_i32(), self.max_ctx as c_int, self.swa_window as c_int,
+                    b, self.d_meta.as_i32(), self.kv_cap as c_int, self.swa_window as c_int,
                     self.n_head as c_int, self.n_kv as c_int, if self.causal { 1 } else { 0 }, stream,
                 ), "df cap attn_q8");
                 cuda_check(fc_gemv_q8_1(lw.wo.ptr(), lw.wo.dt(), self.attn_ctx.ptr, self.attn_ctx.as_f32(), self.attn_out.as_f32_mut(), b, embd, q_dim, stream), "df cap wo");
@@ -514,7 +517,7 @@ impl DFlash2Drafter {
                 cuda_check(fc_dflash_gqa_attn(
                     self.q_buf.as_f32(), lw.k_cache.ptr, lw.v_cache.ptr,
                     self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.as_f32_mut(),
-                    b, self.ctx_len as c_int, self.max_ctx as c_int, self.swa_window as c_int,
+                    b, self.ctx_len as c_int, self.kv_cap as c_int, self.swa_window as c_int,
                     self.n_head as c_int, self.n_kv as c_int, if self.causal { 1 } else { 0 }, stream,
                 ), "df attn");
                 cuda_check(fc_gemv(lw.wo.ptr(), lw.wo.dt(), self.attn_ctx.as_f32(), self.attn_out.as_f32_mut(), b, embd, q_dim, stream), "df wo");
