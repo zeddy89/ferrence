@@ -178,6 +178,7 @@ pub struct HybridLayerCold {
     pub down_exps: HipDevBuf,
     pub expert_map_cuda: DevBuf,          // [256] i32 on RTX 4080
     pub expert_hist_cuda: Option<DevBuf>, // [256] u32 on RTX 4080 (when profiling)
+    pub expert_map_host: Vec<i32>,        // [256] >=0 hot slot on 4080, <0 cold slot on 8060S
     pub n_hot: usize,
     pub n_cold: usize,
 }
@@ -294,6 +295,66 @@ impl HybridBridge {
         self.cold_hits.store(0, Ordering::Relaxed);
         self.zero_cold_layers.store(0, Ordering::Relaxed);
         self.total_layers.store(0, Ordering::Relaxed);
+    }
+
+
+    /// Read back live 40x256 expert routing histograms into 640 (40x16) recency-heat cells (0..=255).
+    /// Returns true if any new activations occurred since `prev`.
+    pub fn sample_expert_hist(
+        &self,
+        layers: &[crate::weights::LayerWeights],
+        prev: &mut Vec<u32>,
+        out_heat_640: &mut [u8; 640],
+    ) -> bool {
+        let n_layers = layers.len().min(40);
+        if prev.len() != n_layers * 256 {
+            prev.resize(n_layers * 256, 0);
+        }
+        cuda_check(unsafe { fc_set_device(self.cuda_dev) }, "sample_hist set_dev");
+        let mut tmp = [0u32; 256];
+        let mut any_new = false;
+        let mut bucket_deltas = [0u32; 640];
+        let mut max_delta = 1u32;
+
+        for il in 0..n_layers {
+            let Some(ref hc) = layers[il].hybrid_cold else { continue };
+            let Some(ref hb) = hc.expert_hist_cuda else { continue };
+            cuda_check(
+                unsafe { fc_memcpy_d2h(tmp.as_mut_ptr() as *mut c_void, hb.ptr, 256 * 4) },
+                "sample_hist d2h",
+            );
+            let base = il * 256;
+            for b in 0..16 {
+                let mut sum_d = 0u32;
+                for j in 0..16 {
+                    let e = b * 16 + j;
+                    let cur = tmp[e];
+                    let old = prev[base + e];
+                    let d = cur.saturating_sub(old);
+                    prev[base + e] = cur;
+                    sum_d = sum_d.saturating_add(d);
+                }
+                if sum_d > 0 {
+                    any_new = true;
+                    bucket_deltas[il * 16 + b] = sum_d;
+                    if sum_d > max_delta { max_delta = sum_d; }
+                }
+            }
+        }
+        if any_new {
+            for i in 0..(n_layers * 16) {
+                let d = bucket_deltas[i];
+                if d > 0 {
+                    // Log-curved brightness so both moderate and hot experts visibly pulse
+                    let norm = ((d as f32).ln_1p() / (max_delta as f32).ln_1p()).clamp(0.0, 1.0);
+                    let boost = (60.0 + norm * 195.0) as u8;
+                    if boost > out_heat_640[i] {
+                        out_heat_640[i] = boost;
+                    }
+                }
+            }
+        }
+        any_new
     }
 
     pub fn print_stats(&self, tag: &str) {
@@ -480,6 +541,7 @@ pub fn split_and_upload_layer_experts(
         down_exps: cold_down,
         expert_map_cuda,
         expert_hist_cuda,
+        expert_map_host: expert_map,
         n_hot,
         n_cold,
     };

@@ -539,6 +539,10 @@ pub struct Qwen4OutputParser {
 }
 
 impl Qwen4OutputParser {
+    pub fn is_thinking(&self) -> bool {
+        matches!(self.state, ParseState::InThink)
+    }
+
     pub fn new(thinking_open: bool, schemas: ToolSchemas, id_prefix: String) -> Self {
         Self {
             state: if thinking_open {

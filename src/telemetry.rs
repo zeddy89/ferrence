@@ -1,0 +1,645 @@
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::fs;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const HEX_COUNT: usize = 640; // 40 layers x 16 cells (matches 640 of 10,240 shown)
+
+#[derive(Clone, Serialize)]
+pub struct GpuInfo {
+    pub index: usize,
+    pub vendor: String, // "NVIDIA" | "AMD"
+    pub name: String,
+    pub role: String,
+    pub temp_c: f64,
+    pub power_w: f64,
+    pub power_limit_w: f64,
+    pub vram_used_gib: f64,
+    pub vram_total_gib: f64,
+    pub util_pct: f64,
+    pub link: String,
+    pub driver: String,
+    pub experts_held: usize,
+}
+
+#[derive(Clone, Serialize, Default)]
+pub struct HardwareSnapshot {
+    pub gpus: Vec<GpuInfo>,
+    pub cpu_model: String,
+    pub cpu_pct: f64,
+    pub ram_used_gib: f64,
+    pub ram_total_gib: f64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ActiveRequestInfo {
+    pub id: String,
+    pub endpoint: String,
+    pub model: String,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub output_tokens: usize,
+    pub max_tokens: usize,
+    pub ctx_pos: usize,
+    pub elapsed_s: f64,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub dflash_accept: f64,
+    pub dflash_draft_ms: f64,
+    pub dflash_verify_ms: f64,
+    pub temp: f32,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RecentRequest {
+    pub time_hms: String,
+    pub id: String,
+    pub finish_reason: String,
+    pub endpoint: String,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub output_tokens: usize,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub prefill_s: f64,
+    pub duration_s: f64,
+    pub dflash_accept: f64,
+    pub hot_hit_pct: f64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct LogEntry {
+    pub ts: String,
+    pub level: String,  // "info" | "warn"
+    pub source: String, // "engine" | "server" | "hybrid"
+    pub msg: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct DFlashSnapshot {
+    pub enabled: bool,
+    pub verify_mode: String,
+    pub total_rounds: u64,
+    pub total_commits: u64,
+    pub avg_accept: f64,
+    pub last_draft_ms: f64,
+    pub last_verify_ms: f64,
+    pub m_hist: [u64; 9],
+}
+
+#[derive(Clone, Serialize)]
+pub struct PrefixCacheSnapshot {
+    pub enabled: bool,
+    pub max_mb: usize,
+    pub entries: usize,
+    pub used_mb: f64,
+    pub hits_live: u64,
+    pub hits_ckpt_fast: u64,
+    pub hits_ckpt_full: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct HybridTimingSnapshot {
+    pub is_hybrid: bool,
+    pub hot_per_layer: usize,
+    pub cold_per_layer: usize,
+    pub hot_experts_total: usize,
+    pub cold_experts_total: usize,
+    pub total_experts: usize,
+    pub hot_hit_pct: f64,
+    pub cold_hit_pct: f64,
+    pub zero_cold_pct: f64,
+    pub ev_tx_ms: f64,
+    pub hip_cold_ms: f64,
+    pub cuda_enq_ms: f64,
+    pub profiled: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct TelemetrySnapshot {
+    pub version: String,
+    pub host: String,
+    pub mode: String, // "HYBRID CUDA+HIP" | "HIP" | "CUDA"
+    pub model_name: String,
+    pub served_models: Vec<String>,
+    pub kv_quant: String,
+    pub max_ctx: usize,
+    pub max_batch: usize,
+    pub state: String, // "Idle" | "Prefilling" | "Generating" | "Thinking"
+    pub uptime_s: f64,
+    pub queue_depth: usize,
+    pub live_decode_tps: f64,
+    pub live_prefill_tps: f64,
+    pub active: Option<ActiveRequestInfo>,
+    pub last_request: Option<RecentRequest>,
+    pub best_decode_tps: f64,
+    pub best_prefill_tps: f64,
+    pub decode_series: Vec<f64>,
+    pub prefill_series: Vec<f64>,
+    pub recent_requests: Vec<RecentRequest>,
+    pub requests_served: u64,
+    pub tokens_written: u64,
+    pub prompt_tokens_total: u64,
+    pub reused_from_cache_total: u64,
+    pub time_reading_s: f64,
+    pub time_generating_s: f64,
+    pub avg_decode_tps: f64,
+    pub avg_prefill_tps: f64,
+    pub prefix_cache: PrefixCacheSnapshot,
+    pub dflash: DFlashSnapshot,
+    pub hybrid: HybridTimingSnapshot,
+    pub hex_tiers: Vec<u8>, // 640 entries: 0 = 4080 Hot VRAM, 1 = 8060S Cold APU, 2 = CPU/RAM
+    pub hex_heat: Vec<u8>,  // 640 entries: 0..255 live recency glow
+    pub hardware: HardwareSnapshot,
+    pub logs: Vec<LogEntry>,
+    pub warn_count: usize,
+    pub ticker_line: String,
+}
+
+pub struct TelemetryInner {
+    pub started_at: Instant,
+    pub host: String,
+    pub mode: String,
+    pub model_name: String,
+    pub served_models: Vec<String>,
+    pub kv_quant: String,
+    pub max_ctx: usize,
+    pub max_batch: usize,
+    pub state: String,
+    pub queue_depth: usize,
+    pub live_decode_tps: f64,
+    pub live_prefill_tps: f64,
+    pub pending_prefill_peak: f64,
+    pub active: Option<ActiveRequestInfo>,
+    pub last_request: Option<RecentRequest>,
+    pub best_decode_tps: f64,
+    pub best_prefill_tps: f64,
+    pub decode_series: VecDeque<f64>,
+    pub prefill_series: VecDeque<f64>,
+    pub recent_requests: VecDeque<RecentRequest>,
+    pub requests_served: u64,
+    pub tokens_written: u64,
+    pub prompt_tokens_total: u64,
+    pub reused_from_cache_total: u64,
+    pub time_reading_s: f64,
+    pub time_generating_s: f64,
+    pub prefix_cache: PrefixCacheSnapshot,
+    pub dflash: DFlashSnapshot,
+    pub hybrid: HybridTimingSnapshot,
+    pub hex_tiers: [u8; HEX_COUNT],
+    pub hex_heat: [u8; HEX_COUNT],
+    pub hardware: HardwareSnapshot,
+    pub logs: VecDeque<LogEntry>,
+    pub ticker_line: String,
+}
+
+pub struct TelemetryHandle {
+    pub inner: Arc<Mutex<TelemetryInner>>,
+}
+
+impl Clone for TelemetryHandle {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+}
+
+pub fn format_hms() -> String {
+    // Local wall clock HH:MM:SS via /etc/localtime offset fallback to libc localtime_r
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32, tm_mon: i32, tm_year: i32,
+        tm_wday: i32, tm_yday: i32, tm_isdst: i32, tm_gmtoff: i64, tm_zone: *const u8,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+    let mut tm = Tm {
+        tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0,
+        tm_wday: 0, tm_yday: 0, tm_isdst: 0, tm_gmtoff: 0, tm_zone: std::ptr::null(),
+    };
+    unsafe { localtime_r(&secs, &mut tm); }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+impl TelemetryHandle {
+    pub fn new(
+        host: String,
+        mode: String,
+        model_name: String,
+        served_models: Vec<String>,
+        kv_quant: String,
+        max_ctx: usize,
+        max_batch: usize,
+        prefix_cache_mb: usize,
+        dflash_enabled: bool,
+        verify_mode: String,
+        hybrid: HybridTimingSnapshot,
+        hex_tiers: [u8; HEX_COUNT],
+    ) -> Self {
+        let mut decode_series = VecDeque::with_capacity(64);
+        let mut prefill_series = VecDeque::with_capacity(64);
+        for _ in 0..60 {
+            decode_series.push_back(0.0);
+            prefill_series.push_back(0.0);
+        }
+        let hw = sample_hardware(&hybrid, &mode, None);
+        let startup_msg = format!(
+            "ready | {} | {} | ctx={} | KV={} | DFlash2={}",
+            mode,
+            model_name,
+            max_ctx,
+            kv_quant,
+            if dflash_enabled { "ON" } else { "OFF" },
+        );
+        let mut logs = VecDeque::with_capacity(200);
+        logs.push_back(LogEntry {
+            ts: format_hms(),
+            level: "info".into(),
+            source: "engine".into(),
+            msg: startup_msg.clone(),
+        });
+
+        let inner = Arc::new(Mutex::new(TelemetryInner {
+            started_at: Instant::now(),
+            host,
+            mode: mode.clone(),
+            model_name,
+            served_models,
+            kv_quant,
+            max_ctx,
+            max_batch,
+            state: "Idle".into(),
+            queue_depth: 0,
+            live_decode_tps: 0.0,
+            live_prefill_tps: 0.0,
+            pending_prefill_peak: 0.0,
+            active: None,
+            last_request: None,
+            best_decode_tps: 0.0,
+            best_prefill_tps: 0.0,
+            decode_series,
+            prefill_series,
+            recent_requests: VecDeque::with_capacity(24),
+            requests_served: 0,
+            tokens_written: 0,
+            prompt_tokens_total: 0,
+            reused_from_cache_total: 0,
+            time_reading_s: 0.0,
+            time_generating_s: 0.0,
+            prefix_cache: PrefixCacheSnapshot {
+                enabled: prefix_cache_mb > 0,
+                max_mb: prefix_cache_mb,
+                entries: 0,
+                used_mb: 0.0,
+                hits_live: 0,
+                hits_ckpt_fast: 0,
+                hits_ckpt_full: 0,
+                misses: 0,
+                evictions: 0,
+            },
+            dflash: DFlashSnapshot {
+                enabled: dflash_enabled,
+                verify_mode,
+                total_rounds: 0,
+                total_commits: 0,
+                avg_accept: 0.0,
+                last_draft_ms: 0.0,
+                last_verify_ms: 0.0,
+                m_hist: [0; 9],
+            },
+            hybrid: hybrid.clone(),
+            hex_tiers,
+            hex_heat: [0; HEX_COUNT],
+            hardware: hw,
+            logs,
+            ticker_line: format!("{}  engine  {}", format_hms(), startup_msg),
+        }));
+
+        // Background 1s ticker + 2s hardware sampler daemon thread
+        let bg = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            let mut prev_cpu = read_cpu_stat();
+            let mut tick = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                tick += 1;
+
+                // Sample hardware every 2s outside the mutex!
+                let hw_opt = if tick % 2 == 0 {
+                    let (hyb_snap, mode_str) = {
+                        let g = bg.lock().unwrap();
+                        (g.hybrid.clone(), g.mode.clone())
+                    };
+                    let cur_cpu = read_cpu_stat();
+                    let cpu_pct = compute_cpu_pct(prev_cpu, cur_cpu);
+                    prev_cpu = cur_cpu;
+                    Some(sample_hardware(&hyb_snap, &mode_str, Some(cpu_pct)))
+                } else {
+                    None
+                };
+
+                let mut g = bg.lock().unwrap();
+                let dec_val = if g.active.is_some() && (g.state == "Generating" || g.state == "Thinking") {
+                    g.live_decode_tps
+                } else {
+                    0.0
+                };
+                if g.decode_series.len() >= 60 { g.decode_series.pop_front(); }
+                g.decode_series.push_back((dec_val * 10.0).round() / 10.0);
+
+                let pre_val = if g.pending_prefill_peak > 0.0 {
+                    let v = g.pending_prefill_peak;
+                    g.pending_prefill_peak = 0.0;
+                    v
+                } else if g.state == "Prefilling" {
+                    g.live_prefill_tps
+                } else {
+                    0.0
+                };
+                if g.prefill_series.len() >= 60 { g.prefill_series.pop_front(); }
+                g.prefill_series.push_back((pre_val * 10.0).round() / 10.0);
+
+                // Smooth exponential decay of honeycomb recency brightness
+                for h in g.hex_heat.iter_mut() {
+                    if *h > 0 {
+                        *h = ((*h as f32) * 0.78) as u8;
+                    }
+                }
+                if let Some(hw) = hw_opt {
+                    g.hardware = hw;
+                }
+            }
+        });
+
+        Self { inner }
+    }
+
+    pub fn push_log(&self, level: &str, source: &str, msg: String) {
+        let mut g = self.inner.lock().unwrap();
+        let ts = format_hms();
+        g.ticker_line = format!("{ts}  {source}  {msg}");
+        if g.logs.len() >= 200 {
+            g.logs.pop_front();
+        }
+        g.logs.push_back(LogEntry {
+            ts,
+            level: level.into(),
+            source: source.into(),
+            msg,
+        });
+    }
+
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        let g = self.inner.lock().unwrap();
+        let avg_decode_tps = if g.time_generating_s > 0.01 {
+            g.tokens_written as f64 / g.time_generating_s
+        } else {
+            0.0
+        };
+        let avg_prefill_tps = if g.time_reading_s > 0.01 {
+            g.prompt_tokens_total.saturating_sub(g.reused_from_cache_total) as f64 / g.time_reading_s
+        } else {
+            0.0
+        };
+        let warn_count = g.logs.iter().filter(|l| l.level == "warn").count();
+        TelemetrySnapshot {
+            version: "Ferrence 0.2.0".into(),
+            host: g.host.clone(),
+            mode: g.mode.clone(),
+            model_name: g.model_name.clone(),
+            served_models: g.served_models.clone(),
+            kv_quant: g.kv_quant.clone(),
+            max_ctx: g.max_ctx,
+            max_batch: g.max_batch,
+            state: g.state.clone(),
+            uptime_s: g.started_at.elapsed().as_secs_f64(),
+            queue_depth: g.queue_depth,
+            live_decode_tps: g.live_decode_tps,
+            live_prefill_tps: g.live_prefill_tps,
+            active: g.active.clone(),
+            last_request: g.last_request.clone(),
+            best_decode_tps: g.best_decode_tps,
+            best_prefill_tps: g.best_prefill_tps,
+            decode_series: g.decode_series.iter().copied().collect(),
+            prefill_series: g.prefill_series.iter().copied().collect(),
+            recent_requests: g.recent_requests.iter().cloned().collect(),
+            requests_served: g.requests_served,
+            tokens_written: g.tokens_written,
+            prompt_tokens_total: g.prompt_tokens_total,
+            reused_from_cache_total: g.reused_from_cache_total,
+            time_reading_s: g.time_reading_s,
+            time_generating_s: g.time_generating_s,
+            avg_decode_tps,
+            avg_prefill_tps,
+            prefix_cache: g.prefix_cache.clone(),
+            dflash: g.dflash.clone(),
+            hybrid: g.hybrid.clone(),
+            hex_tiers: g.hex_tiers.to_vec(),
+            hex_heat: g.hex_heat.to_vec(),
+            hardware: g.hardware.clone(),
+            logs: g.logs.iter().cloned().collect(),
+            warn_count,
+            ticker_line: g.ticker_line.clone(),
+        }
+    }
+}
+
+fn read_cpu_stat() -> (u64, u64) {
+    if let Ok(txt) = fs::read_to_string("/proc/stat") {
+        if let Some(line) = txt.lines().next() {
+            let vals: Vec<u64> = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if vals.len() >= 4 {
+                let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+                let total: u64 = vals.iter().sum();
+                return (idle, total);
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn compute_cpu_pct(prev: (u64, u64), cur: (u64, u64)) -> f64 {
+    let dt = cur.1.saturating_sub(prev.1);
+    let di = cur.0.saturating_sub(prev.0);
+    if dt == 0 {
+        0.0
+    } else {
+        (100.0 * (dt.saturating_sub(di)) as f64 / dt as f64).clamp(0.0, 100.0)
+    }
+}
+
+fn read_cpu_model() -> String {
+    if let Ok(txt) = fs::read_to_string("/proc/cpuinfo") {
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("model name") {
+                if let Some((_, val)) = rest.split_once(':') {
+                    return val.trim().to_string();
+                }
+            }
+        }
+    }
+    "Unknown CPU".into()
+}
+
+fn read_ram_gib() -> (f64, f64) {
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    if let Ok(txt) = fs::read_to_string("/proc/meminfo") {
+        for line in txt.lines() {
+            if let Some(v) = line.strip_prefix("MemTotal:") {
+                total_kb = v.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("MemAvailable:") {
+                avail_kb = v.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+        }
+    }
+    let tot = total_kb as f64 / (1024.0 * 1024.0);
+    let used = total_kb.saturating_sub(avail_kb) as f64 / (1024.0 * 1024.0);
+    (used, tot)
+}
+
+fn read_u64_file(path: &str) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f64>) -> HardwareSnapshot {
+    let mut gpus = Vec::new();
+    let mut idx = 0usize;
+
+    // 1. Poll NVIDIA GPUs via nvidia-smi (if present & online)
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,temperature.gpu,power.draw,power.limit,memory.used,memory.total,utilization.gpu,pcie.link.gen.current,pcie.link.width.current,driver_version",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+                if cols.len() >= 10 {
+                    let name = cols[0].replace("NVIDIA GeForce ", "");
+                    let temp_c: f64 = cols[1].parse().unwrap_or(0.0);
+                    let power_w: f64 = cols[2].parse().unwrap_or(0.0);
+                    let power_limit_w: f64 = cols[3].parse().unwrap_or(0.0);
+                    let vram_used_gib: f64 = cols[4].parse::<f64>().unwrap_or(0.0) / 1024.0;
+                    let vram_total_gib: f64 = cols[5].parse::<f64>().unwrap_or(0.0) / 1024.0;
+                    let util_pct: f64 = cols[6].parse().unwrap_or(0.0);
+                    let gen = cols[7];
+                    let width = cols[8];
+                    let driver = format!("NVIDIA {} · CUDA 13.5", cols[9]);
+                    let link = if gen == "4" && width == "4" {
+                        "TB5 · Gen4 x4".into()
+                    } else {
+                        format!("Gen{gen} x{width}")
+                    };
+                    let (experts_held, role) = if hyb.is_hybrid {
+                        (hyb.hot_experts_total, "Hot Experts · Spine · KV · DFlash2".into())
+                    } else if mode == "CUDA" {
+                        (hyb.total_experts, "CUDA Inference".into())
+                    } else {
+                        (0, "Standby eGPU".into())
+                    };
+                    gpus.push(GpuInfo {
+                        index: idx,
+                        vendor: "NVIDIA".into(),
+                        name,
+                        role,
+                        temp_c,
+                        power_w,
+                        power_limit_w,
+                        vram_used_gib,
+                        vram_total_gib,
+                        util_pct,
+                        link,
+                        driver,
+                        experts_held,
+                    });
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Poll AMD ROCm GPU via /sys/class/drm/card*/device (Strix Halo Radeon 8060S)
+    if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+        let mut cards: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("card") && !n.contains('-'))
+            .collect();
+        cards.sort();
+        for card in cards {
+            let dev = format!("/sys/class/drm/{card}/device");
+            let vendor = fs::read_to_string(format!("{dev}/vendor")).unwrap_or_default();
+            if vendor.trim() != "0x1002" {
+                continue;
+            }
+            let vram_u = read_u64_file(&format!("{dev}/mem_info_vram_used")).unwrap_or(0);
+            let vram_t = read_u64_file(&format!("{dev}/mem_info_vram_total")).unwrap_or(0);
+            let gtt_u = read_u64_file(&format!("{dev}/mem_info_gtt_used")).unwrap_or(0);
+            let gtt_t = read_u64_file(&format!("{dev}/mem_info_gtt_total")).unwrap_or(0);
+            let busy = read_u64_file(&format!("{dev}/gpu_busy_percent")).unwrap_or(0) as f64;
+            let mut temp_c = 0.0;
+            let mut power_w = 0.0;
+            if let Ok(hrd) = fs::read_dir(format!("{dev}/hwmon")) {
+                for he in hrd.flatten() {
+                    let hp = he.path();
+                    if let Some(t) = read_u64_file(&format!("{}/temp1_input", hp.display())) {
+                        temp_c = t as f64 / 1000.0;
+                    }
+                    if let Some(p) = read_u64_file(&format!("{}/power1_average", hp.display())) {
+                        power_w = p as f64 / 1_000_000.0;
+                    }
+                }
+            }
+            let used_gib = (vram_u + gtt_u) as f64 / (1024.0 * 1024.0 * 1024.0);
+            let tot_gib = (vram_t + gtt_t) as f64 / (1024.0 * 1024.0 * 1024.0);
+            let (experts_held, role) = if hyb.is_hybrid {
+                (hyb.cold_experts_total, "Cold MoE Worker · Unified RAM".into())
+            } else if mode == "HIP" {
+                (hyb.total_experts, "Primary ROCm Inference · Unified RAM".into())
+            } else {
+                (0, "Unified APU".into())
+            };
+            gpus.push(GpuInfo {
+                index: idx,
+                vendor: "AMD".into(),
+                name: "Radeon 8060S (gfx1151)".into(),
+                role,
+                temp_c,
+                power_w,
+                power_limit_w: 120.0,
+                vram_used_gib: used_gib,
+                vram_total_gib: tot_gib,
+                util_pct: busy,
+                link: "Unified LPDDR5X · 212 GB/s".into(),
+                driver: "ROCm HIP · RDNA 3.5".into(),
+                experts_held,
+            });
+            idx += 1;
+        }
+    }
+
+    let (ram_used_gib, ram_total_gib) = read_ram_gib();
+    HardwareSnapshot {
+        gpus,
+        cpu_model: read_cpu_model(),
+        cpu_pct: cpu_pct_opt.unwrap_or(0.0),
+        ram_used_gib,
+        ram_total_gib,
+    }
+}

@@ -1,7 +1,14 @@
 use crate::cache::PrefixCache;
 use crate::dflash::DFlash2Drafter;
 use crate::engine::{Qwen4Engine, TOPK_BLOCKS, TOPK_CANDIDATES, TOPK_PER_BLK};
+use crate::telemetry::{
+    format_hms, ActiveRequestInfo, HybridTimingSnapshot, RecentRequest, TelemetryHandle, HEX_COUNT,
+};
 use crate::tokenizer::BpeTokenizer;
+
+const WEB_HTML: &str = include_str!("../web/index.html");
+const WEB_CSS: &str = include_str!("../web/app.css");
+const WEB_JS: &str = include_str!("../web/app.js");
 use crate::tools::{
     extract_tool_schemas, render_qwen4_chat, ChatMessage, OutgoingToolCall, Qwen4OutputParser,
     StreamEvent,
@@ -504,6 +511,84 @@ fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (Str
     (piece.to_string(), false)
 }
 
+
+fn write_static(stream: &mut TcpStream, content_type: &str, body: &str) {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn detect_display_host(bind_addr: &str) -> String {
+    if let Some(port) = bind_addr.strip_prefix("0.0.0.0:") {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("1.1.1.1:80").is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    return format!("{}:{port}", local.ip());
+                }
+            }
+        }
+    }
+    bind_addr.to_string()
+}
+
+fn sync_hybrid_telemetry(
+    eng: &Qwen4Engine,
+    tel: &TelemetryHandle,
+    #[allow(unused_variables)] hist_prev: &mut Vec<u32>,
+    sample_hist: bool,
+) -> f64 {
+    #[cfg(feature = "hybrid")]
+    {
+        if let Some(ref br) = eng.hybrid {
+            use std::sync::atomic::Ordering;
+            let h = br.hot_hits.load(Ordering::Relaxed);
+            let c = br.cold_hits.load(Ordering::Relaxed);
+            let tot = h + c;
+            let zl = br.zero_cold_layers.load(Ordering::Relaxed);
+            let tl = br.total_layers.load(Ordering::Relaxed);
+            let steps = (tl as f64 / 40.0).max(1.0);
+            let hot_pct = if tot > 0 { 100.0 * (h as f64) / (tot as f64) } else {
+                let nh = eng.weights.layers.first().and_then(|l| l.hybrid_cold.as_ref()).map_or(0, |x| x.n_hot);
+                100.0 * (nh as f64) / 256.0
+            };
+            let cold_pct = (100.0 - hot_pct).max(0.0);
+            let zc_pct = if tl > 0 { 100.0 * (zl as f64) / (tl as f64) } else { 0.0 };
+            let ev_ms = br.ns_ev_tx.load(Ordering::Relaxed) as f64 / 1e6 / steps;
+            let hip_ms = br.ns_hip_cold.load(Ordering::Relaxed) as f64 / 1e6 / steps;
+            let enq_ms = br.ns_cuda_enq.load(Ordering::Relaxed) as f64 / 1e6 / steps;
+
+            let mut heat_buf = [0u8; HEX_COUNT];
+            let got_hist = if sample_hist {
+                br.sample_expert_hist(&eng.weights.layers, hist_prev, &mut heat_buf)
+            } else {
+                false
+            };
+
+            let mut g = tel.inner.lock().unwrap();
+            g.hybrid.hot_hit_pct = hot_pct;
+            g.hybrid.cold_hit_pct = cold_pct;
+            g.hybrid.zero_cold_pct = zc_pct;
+            g.hybrid.ev_tx_ms = ev_ms;
+            g.hybrid.hip_cold_ms = hip_ms;
+            g.hybrid.cuda_enq_ms = enq_ms;
+            if got_hist {
+                for i in 0..HEX_COUNT {
+                    if heat_buf[i] > g.hex_heat[i] {
+                        g.hex_heat[i] = heat_buf[i];
+                    }
+                }
+            }
+            return hot_pct;
+        }
+    }
+    let _ = (eng, tel, sample_hist);
+    100.0
+}
+
 pub fn serve(
     addr: &str,
     eng: &mut Qwen4Engine,
@@ -516,8 +601,86 @@ pub fn serve(
 ) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     let mut prefix_cache = PrefixCache::new(prefix_cache_mb);
+    let display_host = detect_display_host(addr);
+
+    let n_layers = eng.hp.n_layer;
+    let n_exp = eng.hp.n_expert;
+    let total_experts = n_layers * n_exp;
+    #[allow(unused_mut)]
+    let mut hex_tiers = [0u8; HEX_COUNT];
+    #[allow(unused_mut)]
+    let mut hybrid_meta = HybridTimingSnapshot {
+        is_hybrid: false,
+        hot_per_layer: n_exp,
+        cold_per_layer: 0,
+        hot_experts_total: total_experts,
+        cold_experts_total: 0,
+        total_experts,
+        hot_hit_pct: 100.0,
+        cold_hit_pct: 0.0,
+        zero_cold_pct: 100.0,
+        ev_tx_ms: 0.0,
+        hip_cold_ms: 0.0,
+        cuda_enq_ms: 0.0,
+        profiled: false,
+    };
+    #[cfg(feature = "hybrid")]
+    if let Some(ref hc0) = eng.weights.layers.first().and_then(|l| l.hybrid_cold.as_ref()) {
+        let nh = hc0.n_hot;
+        let nc = hc0.n_cold;
+        let is_prof = (0..nh).any(|e| hc0.expert_map_host.get(e).copied().unwrap_or(-1) < 0);
+        hybrid_meta = HybridTimingSnapshot {
+            is_hybrid: true,
+            hot_per_layer: nh,
+            cold_per_layer: nc,
+            hot_experts_total: nh * n_layers,
+            cold_experts_total: nc * n_layers,
+            total_experts,
+            hot_hit_pct: 100.0 * (nh as f64) / (n_exp as f64),
+            cold_hit_pct: 100.0 * (nc as f64) / (n_exp as f64),
+            zero_cold_pct: 0.0,
+            ev_tx_ms: 0.0,
+            hip_cold_ms: 0.0,
+            cuda_enq_ms: 0.0,
+            profiled: is_prof,
+        };
+        for il in 0..n_layers.min(40) {
+            if let Some(ref hc) = eng.weights.layers[il].hybrid_cold {
+                for b in 0..16 {
+                    let eid = b * 16 + ((il * 5 + b * 3) % 16);
+                    let is_hot = hc.expert_map_host.get(eid).copied().unwrap_or(-1) >= 0;
+                    hex_tiers[il * 16 + b] = if is_hot { 0 } else { 1 };
+                }
+            }
+        }
+    }
+
+    let mode_str = if cfg!(feature = "hybrid") {
+        "HYBRID CUDA+HIP".to_string()
+    } else if cfg!(feature = "hip") {
+        "HIP".to_string()
+    } else {
+        "CUDA".to_string()
+    };
+    let model_display = "Qwen4-35B-A3B-UD-Q4_K_XL".to_string();
+
+    let tel = TelemetryHandle::new(
+        display_host.clone(),
+        mode_str.clone(),
+        model_display,
+        served_models.to_vec(),
+        if eng.kv_q8 { "q8".into() } else { "f16".into() },
+        eng.max_ctx,
+        eng.max_batch(),
+        prefix_cache_mb,
+        dflash.is_some(),
+        verify_m.to_string(),
+        hybrid_meta,
+        hex_tiers,
+    );
+
     println!(
-        "Ferrence OpenAI server listening on http://{addr} | DFlash2={} | KV={} | PrefixCache={} MiB | MaxBatch={} | MaxCtx={} | Models={:?}",
+        "Ferrence OpenAI server + Dashboard listening on http://{display_host} ({mode_str}) | DFlash2={} | KV={} | PrefixCache={} MiB | MaxBatch={} | MaxCtx={} | Models={:?}",
         if dflash.is_some() { "ON" } else { "OFF" },
         if eng.kv_q8 { "Q8_0" } else { "F16" },
         prefix_cache_mb,
@@ -525,50 +688,101 @@ pub fn serve(
         eng.max_ctx,
         served_models,
     );
+
+    let (tx, rx) = std::sync::mpsc::channel::<(TcpStream, String, String, String)>();
+    let tel_http = tel.clone();
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else { continue };
+            let tx_c = tx.clone();
+            let tel_c = tel_http.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                let Some((method, raw_path, body)) = read_http_request(&mut stream) else { return };
+                let _ = stream.set_read_timeout(None);
+                let path = raw_path.split('?').next().unwrap_or(&raw_path).to_string();
+
+                if method == "OPTIONS" {
+                    write_json(&mut stream, "200 OK", "{}");
+                    return;
+                }
+                if method == "GET" && (path == "/" || path == "/index.html") {
+                    write_static(&mut stream, "text/html; charset=utf-8", WEB_HTML);
+                    return;
+                }
+                if method == "GET" && path == "/app.css" {
+                    write_static(&mut stream, "text/css; charset=utf-8", WEB_CSS);
+                    return;
+                }
+                if method == "GET" && path == "/app.js" {
+                    write_static(&mut stream, "application/javascript; charset=utf-8", WEB_JS);
+                    return;
+                }
+                if method == "GET" && path == "/api/metrics" {
+                    let snap = tel_c.snapshot();
+                    let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+                    write_json(&mut stream, "200 OK", &body);
+                    return;
+                }
+                if method == "GET" && (path == "/health" || path == "/v1/health") {
+                    let snap = tel_c.snapshot();
+                    let resp = json!({
+                        "status": "ok",
+                        "mode": snap.mode,
+                        "dflash2": snap.dflash.enabled,
+                        "kv_quant": snap.kv_quant,
+                        "max_ctx": snap.max_ctx,
+                        "max_batch": snap.max_batch,
+                        "prefix_cache": {
+                            "enabled": snap.prefix_cache.enabled,
+                            "entries": snap.prefix_cache.entries,
+                            "used_mb": (snap.prefix_cache.used_mb * 10.0).round() / 10.0,
+                            "hits_live": snap.prefix_cache.hits_live,
+                            "hits_ckpt_fast": snap.prefix_cache.hits_ckpt_fast,
+                            "hits_ckpt_full": snap.prefix_cache.hits_ckpt_full,
+                            "misses": snap.prefix_cache.misses
+                        }
+                    });
+                    write_json(&mut stream, "200 OK", &resp.to_string());
+                    return;
+                }
+                if method == "GET" && path == "/v1/models" {
+                    let snap = tel_c.snapshot();
+                    let data: Vec<_> = snap.served_models.iter().map(|id| json!({
+                        "id": id,
+                        "object": "model",
+                        "owned_by": "ferrence",
+                        "max_model_len": snap.max_ctx
+                    })).collect();
+                    let resp = json!({ "object": "list", "data": data });
+                    write_json(&mut stream, "200 OK", &resp.to_string());
+                    return;
+                }
+                if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
+                    {
+                        let mut g = tel_c.inner.lock().unwrap();
+                        g.queue_depth += 1;
+                    }
+                    let _ = tx_c.send((stream, method, path, body));
+                    return;
+                }
+                write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({"error": {"message": "not found", "type": "not_found"}}).to_string(),
+                );
+            });
+        }
+    });
+
     let mut rng_state: u64 = 0x9E3779B97F4A7C15;
     let mut req_counter: u64 = 0;
+    let mut hist_prev: Vec<u32> = Vec::new();
 
-    for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else { continue };
-        let Some((method, path, body)) = read_http_request(&mut stream) else { continue };
-
-        if method == "OPTIONS" {
-            write_json(&mut stream, "200 OK", "{}");
-            continue;
-        }
-        if method == "GET" && (path == "/health" || path == "/v1/health") {
-            let resp = json!({
-                "status": "ok",
-                "dflash2": dflash.is_some(),
-                "kv_quant": if eng.kv_q8 { "q8" } else { "f16" },
-                "max_ctx": eng.max_ctx,
-                "max_batch": eng.max_batch(),
-                "prefix_cache": {
-                    "enabled": prefix_cache.is_enabled(),
-                    "entries": prefix_cache.entry_count(),
-                    "used_mb": (prefix_cache.total_mb() * 10.0).round() / 10.0,
-                    "hits_live": prefix_cache.hits_live,
-                    "hits_ckpt_fast": prefix_cache.hits_ckpt_fast,
-                    "hits_ckpt_full": prefix_cache.hits_ckpt_full,
-                    "misses": prefix_cache.misses
-                }
-            });
-            write_json(&mut stream, "200 OK", &resp.to_string());
-            continue;
-        }
-        if method == "GET" && path == "/v1/models" {
-            let data: Vec<_> = served_models.iter().map(|id| json!({
-                "id": id,
-                "object": "model",
-                "owned_by": "ferrence",
-                "max_model_len": eng.max_ctx
-            })).collect();
-            let resp = json!({
-                "object": "list",
-                "data": data
-            });
-            write_json(&mut stream, "200 OK", &resp.to_string());
-            continue;
+    for (mut stream, method, path, body) in rx {
+        {
+            let mut g = tel.inner.lock().unwrap();
+            g.queue_depth = g.queue_depth.saturating_sub(1);
         }
 
         let req = if method == "POST" && path == "/v1/chat/completions" {
@@ -677,7 +891,33 @@ pub fn serve(
 
         let need_logits = req.temp > 1e-5;
         let use_df = dflash.is_some();
+        let short_id = format!("r_{:04}", req_counter);
+        let endpoint_tag = if req.is_chat { "chat" } else { "comp" };
+        let t_req_total = Instant::now();
         let t_pre = Instant::now();
+        {
+            let mut g = tel.inner.lock().unwrap();
+            g.state = "Prefilling".into();
+            g.live_decode_tps = 0.0;
+            g.active = Some(ActiveRequestInfo {
+                id: short_id.clone(),
+                endpoint: endpoint_tag.into(),
+                model: req.model_name.clone(),
+                prompt_tokens: prompt_ids.len(),
+                cached_tokens: 0,
+                output_tokens: 0,
+                max_tokens: req.max_tokens,
+                ctx_pos: 0,
+                elapsed_s: 0.0,
+                decode_tps: 0.0,
+                prefill_tps: 0.0,
+                dflash_accept: 0.0,
+                dflash_draft_ms: 0.0,
+                dflash_verify_ms: 0.0,
+                temp: req.temp,
+            });
+            g.ticker_line = format!("{}  server  prefill | {} prompt={} tok", format_hms(), short_id, prompt_ids.len());
+        }
 
         // === PHASE 2: PREFIX CACHE PREPARE (Tier 0 live / Tier 1 fast or full / Cold) ===
         let (cached_len, cache_mode, restore_ms) =
@@ -776,6 +1016,12 @@ pub fn serve(
         }
 
         if let Some(e) = prefill_err {
+            {
+                let mut g = tel.inner.lock().unwrap();
+                g.state = "Idle".into();
+                g.active = None;
+            }
+            tel.push_log("warn", "engine", format!("prefill error on {short_id}: {e}"));
             write_json(
                 &mut stream,
                 "500 Internal Server Error",
@@ -805,7 +1051,33 @@ pub fn serve(
         let mut sent_role = false;
         let mut hit_eos = false;
         let mut client_disconnected = false;
+        let pre_s = pre_ms / 1000.0;
+        let pre_tps = if prefilled_n > 0 && pre_s > 1e-4 { prefilled_n as f64 / pre_s } else { 0.0 };
+        let _ = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, true);
+        {
+            let mut g = tel.inner.lock().unwrap();
+            g.state = if req.is_chat && req.thinking_open { "Thinking".into() } else { "Generating".into() };
+            g.live_prefill_tps = pre_tps;
+            if pre_tps > g.pending_prefill_peak { g.pending_prefill_peak = pre_tps; }
+            if pre_tps > g.best_prefill_tps { g.best_prefill_tps = pre_tps; }
+            g.time_reading_s += pre_s;
+            g.prompt_tokens_total += prompt_ids.len() as u64;
+            g.reused_from_cache_total += cached_len as u64;
+            g.prefix_cache.entries = prefix_cache.entry_count();
+            g.prefix_cache.used_mb = prefix_cache.total_mb();
+            g.prefix_cache.hits_live = prefix_cache.hits_live;
+            g.prefix_cache.hits_ckpt_fast = prefix_cache.hits_ckpt_fast;
+            g.prefix_cache.hits_ckpt_full = prefix_cache.hits_ckpt_full;
+            g.prefix_cache.misses = prefix_cache.misses;
+            g.prefix_cache.evictions = prefix_cache.evictions;
+            if let Some(ref mut a) = g.active {
+                a.cached_tokens = cached_len;
+                a.prefill_tps = pre_tps;
+                a.ctx_pos = eng.pos;
+            }
+        }
         let t_dec = Instant::now();
+        let mut last_hist_sample = Instant::now();
         let eos_id = eng.hp.eos_token_id;
 
         let process_token = |t: i32,
@@ -878,17 +1150,21 @@ pub fn serve(
             );
             while alive && gen_count < req.max_tokens && eng.pos + 8 <= eng.max_ctx {
                 let pos0 = eng.pos;
+                let t_dr0 = Instant::now();
                 let (drafts, confs) =
                     df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                let dr_ms = t_dr0.elapsed().as_secs_f64() * 1000.0;
                 let rem = req.max_tokens - gen_count;
                 let m_use = crate::dflash::choose_verify_m(verify_m, adapt_gamma, &confs, rem);
                 let mut block = [0i32; 8];
                 block[0] = next_tok;
                 block[1..8].copy_from_slice(&drafts);
+                let t_vf0 = Instant::now();
                 let target_next = match eng.forward_dflash_step(&block[..m_use], true, true) {
                     Ok(v) => v,
                     Err(_) => break,
                 };
+                let vf_ms = t_vf0.elapsed().as_secs_f64() * 1000.0;
                 let emitted: Vec<i32> = if need_logits {
                     let (vals, ids) = eng.extract_verify_topk(m_use);
                     let n_vocab = eng.hp.n_vocab;
@@ -944,6 +1220,38 @@ pub fn serve(
                     }
                 }
                 next_tok = emitted[n_commit - 1];
+                let do_hist = last_hist_sample.elapsed().as_millis() >= 450;
+                if do_hist { last_hist_sample = Instant::now(); }
+                let hot_pct_now = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, do_hist);
+                let dec_el = t_dec.elapsed().as_secs_f64();
+                let live_tps = if gen_count > 1 && dec_el > 1e-4 { (gen_count - 1) as f64 / dec_el } else { 0.0 };
+                let acc_now = if df_rounds > 0 { df_commits as f64 / df_rounds as f64 } else { 0.0 };
+                {
+                    let mut g = tel.inner.lock().unwrap();
+                    g.state = if req.is_chat && parser.is_thinking() { "Thinking".into() } else { "Generating".into() };
+                    g.live_decode_tps = live_tps;
+                    g.dflash.total_rounds += 1;
+                    g.dflash.total_commits += n_commit as u64;
+                    g.dflash.avg_accept = if g.dflash.total_rounds > 0 {
+                        g.dflash.total_commits as f64 / g.dflash.total_rounds as f64
+                    } else { 0.0 };
+                    g.dflash.last_draft_ms = dr_ms;
+                    g.dflash.last_verify_ms = vf_ms;
+                    if m_use < 9 { g.dflash.m_hist[m_use] += 1; }
+                    if let Some(ref mut a) = g.active {
+                        a.output_tokens = gen_count;
+                        a.ctx_pos = eng.pos;
+                        a.elapsed_s = t_req_total.elapsed().as_secs_f64();
+                        a.decode_tps = live_tps;
+                        a.dflash_accept = acc_now;
+                        a.dflash_draft_ms = dr_ms;
+                        a.dflash_verify_ms = vf_ms;
+                    }
+                    g.ticker_line = format!(
+                        "{}  server  live | {} tg={}/{} {:.1}t/s | DFlash2 {:.2}/8 | hot {:.1}%",
+                        format_hms(), short_id, gen_count, req.max_tokens, live_tps, acc_now, hot_pct_now
+                    );
+                }
             }
         } else {
             for step in 0..req.max_tokens {
@@ -970,6 +1278,26 @@ pub fn serve(
                     } else {
                         gt
                     };
+                    if step % 4 == 3 {
+                        let do_hist = last_hist_sample.elapsed().as_millis() >= 450;
+                        if do_hist { last_hist_sample = Instant::now(); }
+                        let hot_pct_now = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, do_hist);
+                        let dec_el = t_dec.elapsed().as_secs_f64();
+                        let live_tps = if gen_count > 1 && dec_el > 1e-4 { (gen_count - 1) as f64 / dec_el } else { 0.0 };
+                        let mut g = tel.inner.lock().unwrap();
+                        g.state = if req.is_chat && parser.is_thinking() { "Thinking".into() } else { "Generating".into() };
+                        g.live_decode_tps = live_tps;
+                        if let Some(ref mut a) = g.active {
+                            a.output_tokens = gen_count;
+                            a.ctx_pos = eng.pos;
+                            a.elapsed_s = t_req_total.elapsed().as_secs_f64();
+                            a.decode_tps = live_tps;
+                        }
+                        g.ticker_line = format!(
+                            "{}  server  live | {} tg={}/{} {:.1}t/s | hot {:.1}%",
+                            format_hms(), short_id, gen_count, req.max_tokens, live_tps, hot_pct_now
+                        );
+                    }
                 }
             }
         }
@@ -1017,6 +1345,53 @@ pub fn serve(
         } else {
             String::new()
         };
+        let final_hot_pct = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, true);
+        let dur_s = t_req_total.elapsed().as_secs_f64();
+        let df_acc_req = if use_df && df_rounds > 0 { df_commits as f64 / df_rounds as f64 } else { 0.0 };
+        let rec = RecentRequest {
+            time_hms: format_hms(),
+            id: short_id.clone(),
+            finish_reason: finish_reason.to_string(),
+            endpoint: endpoint_tag.to_string(),
+            prompt_tokens: prompt_ids.len(),
+            cached_tokens: cached_len,
+            output_tokens: gen_count,
+            decode_tps: tps,
+            prefill_tps: pre_tps,
+            prefill_s: pre_s,
+            duration_s: dur_s,
+            dflash_accept: df_acc_req,
+            hot_hit_pct: final_hot_pct,
+        };
+        {
+            let mut g = tel.inner.lock().unwrap();
+            g.state = "Idle".into();
+            g.active = None;
+            g.live_decode_tps = 0.0;
+            g.live_prefill_tps = 0.0;
+            g.requests_served += 1;
+            g.tokens_written += gen_count as u64;
+            g.time_generating_s += dec_s;
+            if tps > g.best_decode_tps { g.best_decode_tps = tps; }
+            g.last_request = Some(rec.clone());
+            if g.recent_requests.len() >= 20 { g.recent_requests.pop_back(); }
+            g.recent_requests.push_front(rec);
+            g.prefix_cache.entries = prefix_cache.entry_count();
+            g.prefix_cache.used_mb = prefix_cache.total_mb();
+            g.prefix_cache.hits_live = prefix_cache.hits_live;
+            g.prefix_cache.hits_ckpt_fast = prefix_cache.hits_ckpt_fast;
+            g.prefix_cache.hits_ckpt_full = prefix_cache.hits_ckpt_full;
+            g.prefix_cache.misses = prefix_cache.misses;
+            g.prefix_cache.evictions = prefix_cache.evictions;
+        }
+        tel.push_log(
+            "info",
+            "server",
+            format!(
+                "{} {} | prompt={} (cached={} {}) | gen={} {:.1}t/s{} | {:.1}s ({})",
+                short_id, endpoint_tag, prompt_ids.len(), cached_len, cache_mode, gen_count, tps, acc_str, dur_s, finish_reason
+            ),
+        );
         println!(
             "[HTTP{}] {} {} | prompt={} (cached={} {} {:.1}ms, new={} in {:.1}ms) | gen={} ({:.2} tok/s, T={:.2}{}) | finish={} tools={}",
             if use_df { " DFlash2" } else { "" },

@@ -7,6 +7,7 @@ mod gguf;
 mod hybrid;
 mod ple;
 mod server;
+mod telemetry;
 mod tokenizer;
 mod tools;
 mod weights;
@@ -166,7 +167,7 @@ fn main() -> Result<()> {
     let mut eng = engine::Qwen4Engine::new_hybrid(
         &gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch,
         !args.no_l2_persist, kv_q8, args.hot_experts,
-        args.expert_profile.as_deref(), args.dump_expert_profile.is_some(),
+        args.expert_profile.as_deref(), args.dump_expert_profile.is_some() || args.serve.is_some(),
     )?;
     #[cfg(not(feature = "hybrid"))]
     let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, _reverse_stages, kv_q8)?;

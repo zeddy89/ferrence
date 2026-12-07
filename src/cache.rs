@@ -21,6 +21,7 @@ pub struct PrefixCache {
     pub hits_ckpt_fast: u64,
     pub hits_ckpt_full: u64,
     pub misses: u64,
+    pub evictions: u64,
 }
 
 impl PrefixCache {
@@ -34,6 +35,7 @@ impl PrefixCache {
             hits_ckpt_fast: 0,
             hits_ckpt_full: 0,
             misses: 0,
+            evictions: 0,
         }
     }
 
@@ -89,6 +91,7 @@ impl PrefixCache {
             if let Some((idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
                 let rem = self.entries.swap_remove(idx);
                 self.total_bytes = self.total_bytes.saturating_sub(rem.bytes);
+                self.evictions += 1;
             } else {
                 break;
             }

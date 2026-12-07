@@ -2,3 +2,5 @@
 scripts/ref_logits
 scripts/ref_trace
 /target-hybrid
+/target-hip
+/bin
