@@ -376,6 +376,8 @@ int fc_dflash_gqa_attn(const float* q, const void* k_cache_f16, const void* v_ca
 int fc_dflash2_select_draft(const float* logits_draft, const void* sel_prev_q8, const void* sel_next_q8, const float* gate, int32_t anchor_tok, int32_t* part_ids, float* part_vals, int32_t* cand_ids, float* cand_vals, int32_t* draft_out, int n_draft, int n_vocab, int top_k, int rank, void* stream);
 int fc_argmax_batch_f32(const float* logits, int32_t* out_ids, int M, int n_vocab, void* stream);
 int fc_host_register_mapped(void* ptr, size_t bytes);
+int fc_host_get_device_pointer(void** out_dev, void* host_ptr);
+int fc_stream_query(void* stream);
 int fc_host_unregister(void* ptr);
 int fc_event_sync(void* ev);
 int fc_mem_info(int dev, size_t* free_b, size_t* total_b);
@@ -387,6 +389,14 @@ int fc_moe_split_pack_tx(
     uint32_t* expert_hist,
     int M, int top_k, int nb_k,
     void* ev_tx, void* stream
+);
+int fc_moe_split_pack_tx_zc(
+    const int32_t* expert_ids, const float* expert_wts,
+    const int32_t* expert_map, const void* qx_cur,
+    int32_t* hot_ids, void* tx_cuda_dev,
+    uint32_t* expert_hist,
+    int M, int top_k, int nb_k,
+    uint64_t* tx_seq_dev, void* stream
 );
 
 int fc_moe_down_hot_only_q8_1(

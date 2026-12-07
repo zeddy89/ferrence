@@ -336,7 +336,7 @@ impl ModelWeights {
             let n_full = hp.is_recr.iter().filter(|&&r| !r).count();
             let kv_row_b = if kv_q8 { 272 } else { hp.head_dim * 2 };
             let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b;
-            let reserve = 1_100 * 1024 * 1024; // DFlash2 (~550MiB) + scratch/GDN/verify (~400MiB) + 600MiB headroom
+            let reserve = 1050 * 1024 * 1024; // DFlash2 (~550MiB) + scratch/GDN/verify (~400MiB) + 600MiB headroom
             let avail = free_b.saturating_sub(kv_total + reserve);
             let bytes_per_slot = (total_routed_bytes / hp.n_expert).max(1);
             (avail / bytes_per_slot).min(hp.n_expert)

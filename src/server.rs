@@ -778,6 +778,8 @@ pub fn serve(
     let mut rng_state: u64 = 0x9E3779B97F4A7C15;
     let mut req_counter: u64 = 0;
     let mut hist_prev: Vec<u32> = Vec::new();
+    #[cfg(feature = "hybrid")]
+    let mut tokens_since_rebal: usize = 0;
 
     for (mut stream, method, path, body) in rx {
         {
@@ -1472,6 +1474,43 @@ pub fn serve(
                 })
             };
             write_json(&mut stream, "200 OK", &resp.to_string());
+        }
+        drop(stream);
+
+        // Idle-time lossless adaptive hot/cold expert rebalancer (RTX 4080 <-> Radeon 8060S).
+        // Runs strictly AFTER the HTTP response is flushed & closed so client latency = 0 ms.
+        #[cfg(feature = "hybrid")]
+        {
+            tokens_since_rebal += gen_count + prefilled_n;
+            if tokens_since_rebal >= 64
+                && std::env::var("FERRENCE_NO_REBALANCE").map_or(true, |v| v != "1")
+            {
+                tokens_since_rebal = 0;
+                let (swaps, rebal_ms) = eng.rebalance_hybrid_experts(12);
+            if swaps > 0 {
+                let tot_swaps = eng.hybrid.as_ref().map_or(0, |b| b.rebal.total_swaps);
+                let nl = eng.weights.layers.len().min(40);
+                let mut new_tiers = [0u8; HEX_COUNT];
+                for il in 0..nl {
+                    if let Some(ref hc) = eng.weights.layers[il].hybrid_cold {
+                        for b in 0..16 {
+                            let eid = b * 16 + ((il * 5 + b * 3) % 16);
+                            let is_hot = hc.expert_map_host.get(eid).copied().unwrap_or(-1) >= 0;
+                            new_tiers[il * 16 + b] = if is_hot { 0 } else { 1 };
+                        }
+                    }
+                }
+                {
+                    let mut g = tel.inner.lock().unwrap();
+                    g.hex_tiers = new_tiers;
+                }
+                let msg = format!(
+                    "Adaptive rebalance: swapped {swaps} experts (4080 <-> 8060S) in {rebal_ms:.1} ms (total={tot_swaps})"
+                );
+                tel.push_log("info", "hybrid", msg.clone());
+                println!("[Hybrid] {msg}");
+            }
+            }
         }
     }
     Ok(())

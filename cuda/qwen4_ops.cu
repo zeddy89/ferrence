@@ -1511,6 +1511,13 @@ int fc_argmax_f32(const float* logits, int32_t* out_idx, int n_vocab, void* stre
 int fc_host_register_mapped(void* ptr, size_t bytes) {
     return (int)cudaHostRegister(ptr, bytes, cudaHostRegisterMapped);
 }
+int fc_host_get_device_pointer(void** out_dev, void* host_ptr) {
+    return (int)cudaHostGetDevicePointer(out_dev, host_ptr, 0);
+}
+int fc_stream_query(void* stream) {
+    cudaError_t e = cudaStreamQuery((cudaStream_t)stream);
+    return (e == cudaSuccess || e == cudaErrorNotReady) ? 0 : (int)e;
+}
 int fc_host_unregister(void* ptr) {
     return (int)cudaHostUnregister(ptr);
 }

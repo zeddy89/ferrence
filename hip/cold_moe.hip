@@ -991,4 +991,12 @@ int fhc_sync() {
     return (int)hipStreamSynchronize(fhc::g_st.stream);
 }
 
+int fhc_memcpy_d2h(void* host_dst, const void* hip_src, size_t bytes) {
+    return (int)hipMemcpy(host_dst, hip_src, bytes, hipMemcpyDeviceToHost);
+}
+
+int fhc_memcpy_h2d(void* hip_dst, const void* host_src, size_t bytes) {
+    return (int)hipMemcpy(hip_dst, host_src, bytes, hipMemcpyHostToDevice);
+}
+
 } // extern "C"

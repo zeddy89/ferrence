@@ -950,12 +950,25 @@ impl<'a> Qwen4Engine<'a> {
                     cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "hyb_q_cur");
                     cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "hyb_topk");
                 }
-                cuda_check(crate::hybrid::fc_moe_split_pack_tx(
-                    s.expert_ids.as_i32(), s.expert_wts.as_f32(),
-                    hc_cold.expert_map_cuda.as_i32(), s.qx_cur.ptr,
-                    br.hot_ids_dev.as_i32_mut(), br.tx_dev.ptr, br.tx_host,
-                    hist_ptr, m, top_k, embd / 32, br.ev_tx, s.stream,
-                ), "hyb_split_pack_tx");
+                let use_zc = m <= 8;
+                let tx_seq_val = if use_zc {
+                    let sv = br.tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    cuda_check(crate::hybrid::fc_moe_split_pack_tx_zc(
+                        s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                        hc_cold.expert_map_cuda.as_i32(), s.qx_cur.ptr,
+                        br.hot_ids_dev.as_i32_mut(), br.tx_cuda_dev,
+                        hist_ptr, m, top_k, embd / 32, br.tx_seq_dev.ptr as *mut u64, s.stream,
+                    ), "hyb_split_pack_tx_zc");
+                    sv
+                } else {
+                    cuda_check(crate::hybrid::fc_moe_split_pack_tx(
+                        s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                        hc_cold.expert_map_cuda.as_i32(), s.qx_cur.ptr,
+                        br.hot_ids_dev.as_i32_mut(), br.tx_dev.ptr, br.tx_host,
+                        hist_ptr, m, top_k, embd / 32, br.ev_tx, s.stream,
+                    ), "hyb_split_pack_tx");
+                    0
+                };
 
                 let t_enq0 = std::time::Instant::now();
                 // Enqueue RTX 4080 hot experts + shared experts immediately so 4080 has ZERO bubble!
@@ -998,11 +1011,21 @@ impl<'a> Qwen4Engine<'a> {
                 }
 
                 br.ns_cuda_enq.fetch_add(t_enq0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                // Wait for TB5 D2H completion while 4080 is already executing hot experts, then fire 8060S cold experts in parallel!
+                // Wait for TB5 TX arrival while 4080 is already executing hot experts, then fire 8060S cold experts in parallel!
                 let t_ev0 = std::time::Instant::now();
-                cuda_check(crate::hybrid::fc_event_sync(br.ev_tx), "hyb_ev_tx");
+                let n_cold = if use_zc {
+                    cuda_check(crate::hybrid::fc_stream_query(s.stream), "hyb_stream_kick");
+                    let packed = loop {
+                        let v = std::ptr::read_volatile(br.tx_host as *const u64);
+                        if (v >> 32) >= tx_seq_val { break v; }
+                        std::hint::spin_loop();
+                    };
+                    (packed & 0xFFFF_FFFF) as usize
+                } else {
+                    cuda_check(crate::hybrid::fc_event_sync(br.ev_tx), "hyb_ev_tx");
+                    std::ptr::read_volatile(br.tx_host as *const i32) as usize
+                };
                 br.ns_ev_tx.fetch_add(t_ev0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                let n_cold = std::ptr::read_volatile(br.tx_host as *const i32) as usize;
                 let total_slots = (m as usize) * (top_k as usize);
                 br.cold_hits.fetch_add(n_cold as u64, Ordering::Relaxed);
                 br.hot_hits.fetch_add(total_slots.saturating_sub(n_cold) as u64, Ordering::Relaxed);
@@ -1024,8 +1047,12 @@ impl<'a> Qwen4Engine<'a> {
                     ), "fhc_moe_cold_run_async");
                     crate::hybrid::hip_check(crate::hybrid::fhc_sync(), "fhc_sync");
                     br.ns_hip_cold.fetch_add(t_h0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    br.copy_cold_out_h2d(m as usize, hp.n_embd, s.stream);
-                    br.cold_out_dev.as_f32()
+                    if use_zc && !br.rx_use_dma {
+                        br.rx_cuda_dev as *const f32
+                    } else {
+                        br.copy_cold_out_h2d(m as usize, hp.n_embd, s.stream);
+                        br.cold_out_dev.as_f32()
+                    }
                 } else {
                     br.zero_cold_layers.fetch_add(1, Ordering::Relaxed);
                     std::ptr::null()
@@ -1857,6 +1884,19 @@ impl<'a> Qwen4Engine<'a> {
             }
             // V7E: Zero-sync async rollback! Stage0 runs in parallel with Stage1 rb + inject_context + draft_block!
             // Both s0.stream and s1.stream are strict FIFO streams, so subsequent launches wait automatically on GPU.
+        }
+    }
+
+    #[cfg(feature = "hybrid")]
+    pub fn rebalance_hybrid_experts(&mut self, max_swaps_per_layer: usize) -> (usize, f64) {
+        if let Some(ref mut br) = self.hybrid {
+            cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "rebal set s0");
+            cuda_check(unsafe { fc_stream_sync(self.s0.stream) }, "rebal sync s0");
+            cuda_check(unsafe { fc_set_device(self.weights.stage1_dev) }, "rebal set s1");
+            cuda_check(unsafe { fc_stream_sync(self.s1.stream) }, "rebal sync s1");
+            br.rebalance_experts(&mut self.weights.layers, self.s0.stream, max_swaps_per_layer)
+        } else {
+            (0, 0.0)
         }
     }
 

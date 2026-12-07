@@ -595,6 +595,90 @@ __global__ void k_hc_norm_q8_1(
 }
 
 
+
+// ======================== EXP 6A: FUSED 3-IN-1 (ADD_COLD + HC_COMBINE + HC_NORM_Q8_1) ========================
+// Single-pass register-resident combine + RMSNorm + Q8_1 quantization for embd == 2048 (64 blocks = 8 blocks/warp).
+// Eliminates k_add_vec_f4 + k_hc_combine launches (up to 119 kernel launches/forward) and 2 global memory passes.
+// Accumulation order per thread matches k_hc_norm_q8_1 bit-for-bit: d = ((wid + 8*k) << 5) + lane == tid + 256*k.
+template <bool HAS_COLD, bool HAS_NORM>
+__global__ void k_cold_hc_combine_norm_q8_1_2048(
+    float* __restrict__ res_hc,
+    const float* __restrict__ block_out,
+    const float* __restrict__ cold_out,
+    const float* __restrict__ inject,
+    const float* __restrict__ w_norm,
+    float* __restrict__ xn_out,
+    FcBlockQ8_1* __restrict__ qx_out,
+    int hc, float eps
+) {
+    const int c = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    float* res_c = res_hc + ((size_t)tok * hc + c) * 2048;
+    const float* bo_t = block_out + (size_t)tok * 2048;
+    const float* co_t = HAS_COLD ? (cold_out + (size_t)tok * 2048) : nullptr;
+    const float inj_w = 2.0f * fc_sigmoid(inject[(size_t)tok * hc + c]);
+
+    float vals[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int b = wid + (k << 3);
+        const int d = (b << 5) + lane;
+        float bo = bo_t[d];
+        if (HAS_COLD) {
+            bo += co_t[d];
+        }
+        const float v = res_c[d] + bo * inj_w;
+        res_c[d] = v;
+        if (HAS_NORM) {
+            vals[k] = v;
+            ss += v * v;
+        }
+    }
+    if (!HAS_NORM) return;
+
+    __shared__ float s_sum[8];
+    ss = fc_warp_sum(ss);
+    if (lane == 0) s_sum[wid] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += s_sum[i];
+        s_sum[0] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_sum[0];
+
+    const float* w = w_norm + (size_t)c * 2048;
+    float* out = xn_out + ((size_t)tok * hc + c) * 2048;
+    FcBlockQ8_1* q_dst = qx_out + ((size_t)tok * hc + c) * 64;
+
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int b = wid + (k << 3);
+        const int d = (b << 5) + lane;
+        const float val = vals[k] * inv_rms * w[d];
+        out[d] = val;
+
+        float amax = fabsf(val);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        const float sc = amax / 127.0f;
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = __float2int_rn(val * id);
+        const float sum_f = fc_warp_sum((float)q);
+        q_dst[b].qs[lane] = (int8_t)q;
+        if (lane == 0) {
+            q_dst[b].ds = __halves2half2(__float2half(sc), __float2half(sc * sum_f));
+        }
+    }
+}
+
 // ======================== V5A: SINGLE-WEIGHT-READ BATCHED GEMM (M=2..8) ========================
 // Reads each weight block ONCE from GDDR7/GDDR6X and dots against ALL M tokens in registers/L1!
 // Cuts M=8 verify & prefill DRAM traffic by up to 8x!
@@ -2163,6 +2247,13 @@ int fc_hc_combine_norm_q8_1(
     const float* w_norm, float* xn_out, void* qx_out,
     int M, int embd, int hc, float eps, void* stream
 ) {
+    if (embd == 2048) {
+        dim3 grid(hc, M);
+        k_cold_hc_combine_norm_q8_1_2048<false, true><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            res_hc, block_out, nullptr, inject, w_norm, xn_out, (FcBlockQ8_1*)qx_out, hc, eps
+        );
+        return (int)cudaGetLastError();
+    }
     int rc = fc_hc_combine(res_hc, block_out, inject, M, embd, hc, stream);
     if (rc != 0) return rc;
     return fc_hc_norm_q8_1(res_hc, w_norm, xn_out, qx_out, M, embd, hc, eps, stream);
@@ -2316,6 +2407,71 @@ __global__ void k_add_vec_f32(float* __restrict__ dst, const float* __restrict__
     if (i < n) dst[i] += src[i];
 }
 
+__global__ void k_add_vec_f4(float4* __restrict__ dst, const float4* __restrict__ src, int n4) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        float4 a = dst[i];
+        float4 b = src[i];
+        a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+        dst[i] = a;
+    }
+}
+
+// Single-block zero-copy PCIe BAR write + __threadfence_system() for M <= 8!
+// Eliminates cudaMemsetAsync + cudaMemcpyAsync(D2H) + cudaEventRecord + cudaEventSynchronize!
+__global__ void k_moe_split_pack_tx_zc(
+    const int32_t* __restrict__ expert_ids,
+    const float*   __restrict__ expert_wts,
+    const int32_t* __restrict__ expert_map,
+    const uint4*   __restrict__ qx_cur4,
+    int32_t* __restrict__ hot_ids,
+    uint8_t* __restrict__ tx_cuda_dev,
+    uint32_t* __restrict__ expert_hist,
+    int total_slots,
+    size_t off_cids, size_t off_cwts, size_t off_qx, int qx_n16,
+    uint64_t* __restrict__ tx_seq_dev
+) {
+    __shared__ int s_ncold;
+    const int tid = threadIdx.x; // 0..255
+    if (tid == 0) s_ncold = 0;
+    __syncthreads();
+
+    int32_t* cold_ids = (int32_t*)(tx_cuda_dev + off_cids);
+    float*   cold_wts = (float*)(tx_cuda_dev + off_cwts);
+    uint4*   qx_dst4  = (uint4*)(tx_cuda_dev + off_qx);
+
+    if (tid < total_slots) {
+        const int e = expert_ids[tid];
+        if (expert_hist != nullptr && e >= 0 && e < 256) {
+            atomicAdd(&expert_hist[e], 1u);
+        }
+        const int m = (e >= 0 && e < 256) ? expert_map[e] : -1;
+        if (m >= 0) {
+            hot_ids[tid] = m;
+            cold_ids[tid] = -1;
+            cold_wts[tid] = 0.0f;
+        } else {
+            hot_ids[tid] = -1;
+            cold_ids[tid] = -m - 1;
+            cold_wts[tid] = expert_wts[tid];
+            atomicAdd(&s_ncold, 1);
+        }
+    }
+
+    for (int i = tid; i < qx_n16; i += 256) {
+        qx_dst4[i] = qx_cur4[i];
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        uint64_t seq = (*tx_seq_dev) + 1ull;
+        *tx_seq_dev = seq;
+        __threadfence_system();
+        volatile uint64_t* hdr = (volatile uint64_t*)tx_cuda_dev;
+        *hdr = (seq << 32) | (uint64_t)(uint32_t)s_ncold;
+    }
+}
+
 int fc_moe_split_pack_tx(
     const int32_t* expert_ids, const float* expert_wts,
     const int32_t* expert_map, const void* qx_cur,
@@ -2345,6 +2501,29 @@ int fc_moe_split_pack_tx(
         e = cudaEventRecord((cudaEvent_t)ev_tx, s);
         if (e != cudaSuccess) return (int)e;
     }
+    return (int)cudaGetLastError();
+}
+
+int fc_moe_split_pack_tx_zc(
+    const int32_t* expert_ids, const float* expert_wts,
+    const int32_t* expert_map, const void* qx_cur,
+    int32_t* hot_ids, void* tx_cuda_dev,
+    uint32_t* expert_hist,
+    int M, int top_k, int nb_k,
+    uint64_t* tx_seq_dev, void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    const int total_slots = M * top_k;
+    const size_t off_cids = 64;
+    const size_t off_cwts = off_cids + fc_align64((size_t)total_slots * 4);
+    const size_t off_qx   = off_cwts + fc_align64((size_t)total_slots * 4);
+    const size_t qx_bytes = (size_t)M * nb_k * sizeof(FcBlockQ8_1);
+    const int qx_n16 = (int)(qx_bytes >> 4);
+    k_moe_split_pack_tx_zc<<<1, 256, 0, s>>>(
+        expert_ids, expert_wts, expert_map, (const uint4*)qx_cur,
+        hot_ids, (uint8_t*)tx_cuda_dev, expert_hist,
+        total_slots, off_cids, off_cwts, off_qx, qx_n16, tx_seq_dev
+    );
     return (int)cudaGetLastError();
 }
 
@@ -2394,9 +2573,39 @@ int fc_add_cold_and_hc_combine_norm_q8_1(
     void* stream
 ) {
     cudaStream_t s = (cudaStream_t)stream;
+    if (N == 2048) {
+        dim3 grid(hc, M);
+        if (cold_out != nullptr) {
+            if (next_w_norm != nullptr) {
+                k_cold_hc_combine_norm_q8_1_2048<true, true><<<grid, 256, 0, s>>>(
+                    res_hc, block_out, cold_out, inject, next_w_norm, next_xn, (FcBlockQ8_1*)next_qx, hc, eps
+                );
+            } else {
+                k_cold_hc_combine_norm_q8_1_2048<true, false><<<grid, 256, 0, s>>>(
+                    res_hc, block_out, cold_out, inject, nullptr, nullptr, nullptr, hc, eps
+                );
+            }
+        } else {
+            if (next_w_norm != nullptr) {
+                k_cold_hc_combine_norm_q8_1_2048<false, true><<<grid, 256, 0, s>>>(
+                    res_hc, block_out, nullptr, inject, next_w_norm, next_xn, (FcBlockQ8_1*)next_qx, hc, eps
+                );
+            } else {
+                k_cold_hc_combine_norm_q8_1_2048<false, false><<<grid, 256, 0, s>>>(
+                    res_hc, block_out, nullptr, inject, nullptr, nullptr, nullptr, hc, eps
+                );
+            }
+        }
+        return (int)cudaGetLastError();
+    }
     if (cold_out != nullptr) {
         int n = M * N;
-        k_add_vec_f32<<<(n + 255) / 256, 256, 0, s>>>(block_out, cold_out, n);
+        if ((n & 3) == 0) {
+            int n4 = n >> 2;
+            k_add_vec_f4<<<(n4 + 255) / 256, 256, 0, s>>>((float4*)block_out, (const float4*)cold_out, n4);
+        } else {
+            k_add_vec_f32<<<(n + 255) / 256, 256, 0, s>>>(block_out, cold_out, n);
+        }
     }
     if (next_w_norm != nullptr) {
         return fc_hc_combine_norm_q8_1(res_hc, block_out, inject, next_w_norm, next_xn, next_qx, M, N, hc, eps, stream);

@@ -105,6 +105,9 @@ struct Args {
     /// Hybrid mode: record expert routing histograms and dump hotness profile on exit
     #[arg(long)]
     dump_expert_profile: Option<PathBuf>,
+    /// Hybrid mode (CLI): adaptively rebalance hot/cold experts between reps using live EMA routing counts
+    #[arg(long, default_value_t = false)]
+    adaptive_rebalance: bool,
 }
 
 fn main() -> Result<()> {
@@ -167,13 +170,14 @@ fn main() -> Result<()> {
     let mut eng = engine::Qwen4Engine::new_hybrid(
         &gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch,
         !args.no_l2_persist, kv_q8, args.hot_experts,
-        args.expert_profile.as_deref(), args.dump_expert_profile.is_some() || args.serve.is_some(),
+        args.expert_profile.as_deref(), true,
     )?;
     #[cfg(not(feature = "hybrid"))]
     let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, _reverse_stages, kv_q8)?;
     if let Some(ref addr) = args.serve {
         if let Some(ref df_path) = args.dflash {
-            let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
+            let shared_emb = if eng.weights.stage0_dev == eng.weights.stage1_dev { Some((eng.weights.tok_embd.ptr(), eng.weights.tok_embd.dtype)) } else { None };
+            let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab, shared_emb)?;
             eng.enable_dflash_verify(df.target_layers.clone());
             if !args.no_graphs {
                 let (lm_ptr, lm_dt) = eng.lm_head_info();
@@ -205,8 +209,9 @@ fn main() -> Result<()> {
 
 
     if let Some(ref df_path) = args.dflash {
+        let shared_emb = if eng.weights.stage0_dev == eng.weights.stage1_dev { Some((eng.weights.tok_embd.ptr(), eng.weights.tok_embd.dtype)) } else { None };
         let mut df = dflash::DFlash2Drafter::load(
-            df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab,
+            df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab, shared_emb,
         )?;
         eng.enable_dflash_verify(df.target_layers.clone());
         let (lm_ptr, lm_dt) = eng.lm_head_info();
@@ -329,6 +334,14 @@ fn main() -> Result<()> {
                 }
                 println!("Generated IDs ({}): {:?}", generated.len().min(32), &generated[..generated.len().min(32)]);
             }
+            #[cfg(feature = "hybrid")]
+            if args.adaptive_rebalance && rep + 1 < args.reps {
+                let (swaps, rms) = eng.rebalance_hybrid_experts(32);
+                if rep == 0 {
+                    if let Some(ref br) = eng.hybrid { br.print_stats("dflash2_cold_rep0"); br.reset_stats(); }
+                }
+                println!("[Hybrid] Adaptive rebalance after rep {}: swapped {} experts in {:.1} ms", rep + 1, swaps, rms);
+            }
         }
         if tps_samples.len() > 1 {
             let mut sorted = tps_samples.clone();
@@ -391,7 +404,14 @@ fn main() -> Result<()> {
             dec_toks, dec_s, tps,
             if dec_toks > 0 { (dec_s * 1000.0) / dec_toks as f64 } else { 0.0 },
         );
-
+        #[cfg(feature = "hybrid")]
+        if args.adaptive_rebalance && rep + 1 < args.reps {
+            let (swaps, rms) = eng.rebalance_hybrid_experts(32);
+            if rep == 0 {
+                if let Some(ref br) = eng.hybrid { br.print_stats("decode_cold_rep0"); br.reset_stats(); }
+            }
+            println!("[Hybrid] Adaptive rebalance after rep {}: swapped {} experts in {:.1} ms", rep + 1, swaps, rms);
+        }
     }
     if tps_samples.len() > 1 {
         let mut sorted = tps_samples.clone();

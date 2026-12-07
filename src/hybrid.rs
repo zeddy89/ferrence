@@ -1,6 +1,6 @@
 use crate::ffi::{
-    cuda_check, fc_event_create, fc_event_destroy, fc_memcpy_d2h, fc_memcpy_h2d_async,
-    fc_set_device, DevBuf,
+    cuda_check, fc_event_create, fc_event_destroy, fc_memcpy_d2h, fc_memcpy_d2h_async,
+    fc_memcpy_h2d, fc_memcpy_h2d_async, fc_set_device, fc_stream_sync, DevBuf, PinnedHostBuf,
 };
 use crate::gguf::GgufModel;
 use crate::weights::GpuTensor;
@@ -15,6 +15,8 @@ extern "C" {
 
     // CUDA hybrid helpers (cuda/qwen4_ops.cu, cuda/gemv.cu, cuda/prefill_blas_impl.cuh)
     pub fn fc_host_register_mapped(ptr: *mut c_void, bytes: usize) -> c_int;
+    pub fn fc_host_get_device_pointer(out_dev: *mut *mut c_void, host_ptr: *mut c_void) -> c_int;
+    pub fn fc_stream_query(stream: *mut c_void) -> c_int;
     pub fn fc_host_unregister(ptr: *mut c_void) -> c_int;
     pub fn fc_event_sync(ev: *mut c_void) -> c_int;
     pub fn fc_mem_info(dev: c_int, free_b: *mut usize, total_b: *mut usize) -> c_int;
@@ -32,6 +34,21 @@ extern "C" {
         top_k: c_int,
         nb_k: c_int,
         ev_tx: *mut c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_moe_split_pack_tx_zc(
+        expert_ids: *const i32,
+        expert_wts: *const f32,
+        expert_map: *const i32,
+        qx_cur: *const c_void,
+        hot_ids: *mut i32,
+        tx_cuda_dev: *mut c_void,
+        expert_hist: *mut u32,
+        m: c_int,
+        top_k: c_int,
+        nb_k: c_int,
+        tx_seq_dev: *mut u64,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -132,6 +149,8 @@ extern "C" {
         k: c_int,
     ) -> c_int;
     pub fn fhc_sync() -> c_int;
+    pub fn fhc_memcpy_d2h(host_dst: *mut c_void, hip_src: *const c_void, bytes: usize) -> c_int;
+    pub fn fhc_memcpy_h2d(hip_dst: *mut c_void, host_src: *const c_void, bytes: usize) -> c_int;
 }
 
 #[inline]
@@ -187,11 +206,16 @@ pub struct HybridLayerCold {
 pub struct HybridBridge {
     pub cuda_dev: c_int,
     pub tx_host: *mut c_void,
+    pub tx_cuda_dev: *mut c_void,
     pub tx_hip_dev: *mut c_void,
     pub tx_bytes: usize,
     pub rx_host: *mut c_void,
+    pub rx_cuda_dev: *mut c_void,
     pub rx_hip_dev: *mut c_void,
     pub rx_bytes: usize,
+    pub tx_seq: AtomicU64,
+    pub tx_seq_dev: DevBuf,
+    pub rx_use_dma: bool,
     pub hot_ids_dev: DevBuf,   // [max_batch * top_k] i32 on CUDA
     pub tx_dev: DevBuf,        // [tx_bytes] on CUDA
     pub cold_out_dev: DevBuf,  // [max_batch * embd] f32 on CUDA
@@ -203,6 +227,31 @@ pub struct HybridBridge {
     pub ns_ev_tx: AtomicU64,
     pub ns_hip_cold: AtomicU64,
     pub ns_cuda_enq: AtomicU64,
+    pub rebal: RebalanceState,
+}
+
+pub struct RebalanceState {
+    pub initialized: bool,
+    pub ema: Vec<[f32; 256]>,
+    pub prev_hist: Vec<[u32; 256]>,
+    pub swap_hot: Option<PinnedHostBuf>,
+    pub swap_cold: Option<PinnedHostBuf>,
+    pub total_swaps: u64,
+    pub total_rebalances: u64,
+}
+
+impl RebalanceState {
+    pub fn new() -> Self {
+        Self {
+            initialized: false,
+            ema: Vec::new(),
+            prev_hist: Vec::new(),
+            swap_hot: None,
+            swap_cold: None,
+            total_swaps: 0,
+            total_rebalances: 0,
+        }
+    }
 }
 
 impl HybridBridge {
@@ -233,6 +282,11 @@ impl HybridBridge {
         cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid set_dev");
         cuda_check(unsafe { fc_host_register_mapped(tx_host, tx_bytes) }, "cudaHostRegister tx");
         cuda_check(unsafe { fc_host_register_mapped(rx_host, rx_bytes) }, "cudaHostRegister rx");
+        let mut tx_cuda_dev: *mut c_void = std::ptr::null_mut();
+        let mut rx_cuda_dev: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_host_get_device_pointer(&mut tx_cuda_dev, tx_host) }, "cudaHostGetDevPtr tx");
+        cuda_check(unsafe { fc_host_get_device_pointer(&mut rx_cuda_dev, rx_host) }, "cudaHostGetDevPtr rx");
+        let rx_use_dma = std::env::var("FERRENCE_RX_ZC").map_or(true, |v| v != "1");
 
         let mut tx_hip_dev: *mut c_void = std::ptr::null_mut();
         let mut rx_hip_dev: *mut c_void = std::ptr::null_mut();
@@ -240,6 +294,7 @@ impl HybridBridge {
         hip_check(unsafe { fhc_register_shared(rx_host, rx_bytes, &mut rx_hip_dev) }, "hipHostRegister rx");
 
         let hot_ids_dev = DevBuf::alloc(cuda_dev, total_slots * 4);
+        let tx_seq_dev = DevBuf::alloc_zero(cuda_dev, 8);
         let tx_dev = DevBuf::alloc(cuda_dev, tx_bytes);
         let cold_out_dev = DevBuf::alloc(cuda_dev, max_batch * embd * 4);
         let mut ev_tx: *mut c_void = std::ptr::null_mut();
@@ -255,11 +310,16 @@ impl HybridBridge {
         Self {
             cuda_dev,
             tx_host,
+            tx_cuda_dev,
             tx_hip_dev,
             tx_bytes,
             rx_host,
+            rx_cuda_dev,
             rx_hip_dev,
             rx_bytes,
+            tx_seq: AtomicU64::new(0),
+            tx_seq_dev,
+            rx_use_dma,
             hot_ids_dev,
             tx_dev,
             cold_out_dev,
@@ -271,6 +331,7 @@ impl HybridBridge {
             ns_ev_tx: AtomicU64::new(0),
             ns_hip_cold: AtomicU64::new(0),
             ns_cuda_enq: AtomicU64::new(0),
+            rebal: RebalanceState::new(),
         }
     }
 
@@ -295,6 +356,171 @@ impl HybridBridge {
         self.cold_hits.store(0, Ordering::Relaxed);
         self.zero_cold_layers.store(0, Ordering::Relaxed);
         self.total_layers.store(0, Ordering::Relaxed);
+        self.ns_ev_tx.store(0, Ordering::Relaxed);
+        self.ns_hip_cold.store(0, Ordering::Relaxed);
+        self.ns_cuda_enq.store(0, Ordering::Relaxed);
+    }
+
+    /// Idle-time lossless hot/cold expert rebalancer (RTX 4080 <-> Radeon 8060S).
+    /// Reads live per-layer expert routing histogram deltas, updates per-expert EMA scores,
+    /// and swaps the hottest cold experts on 8060S with the coldest hot experts on 4080
+    /// in-place via overlapped pinned host DMA staging (~0.65 ms per expert swap).
+    /// Returns (swaps_done, elapsed_ms).
+    pub fn rebalance_experts(
+        &mut self,
+        layers: &mut [crate::weights::LayerWeights],
+        stream: *mut c_void,
+        max_swaps_per_layer: usize,
+    ) -> (usize, f64) {
+        let t0 = std::time::Instant::now();
+        let n_layers = layers.len();
+        if n_layers == 0 || max_swaps_per_layer == 0 {
+            return (0, 0.0);
+        }
+        cuda_check(unsafe { fc_set_device(self.cuda_dev) }, "rebal set_dev");
+        cuda_check(unsafe { fc_stream_sync(stream) }, "rebal cuda sync");
+        hip_check(unsafe { fhc_sync() }, "rebal hip sync");
+
+        if !self.rebal.initialized {
+            self.rebal.ema = vec![[0.0f32; 256]; n_layers];
+            self.rebal.prev_hist = vec![[0u32; 256]; n_layers];
+            for (il, lw) in layers.iter().enumerate() {
+                if let Some(ref hc) = lw.hybrid_cold {
+                    let nh = hc.n_hot.max(1) as f32;
+                    for e in 0..256 {
+                        let m = hc.expert_map_host[e];
+                        if m >= 0 {
+                            self.rebal.ema[il][e] = 6.0 + 10.0 * (1.0 - (m as f32 / nh));
+                        }
+                    }
+                }
+            }
+            self.rebal.initialized = true;
+        }
+
+        let mut plan: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut max_bpe = 0usize;
+        let mut tmp = [0u32; 256];
+
+        for il in 0..n_layers {
+            let Some(ref hc) = layers[il].hybrid_cold else { continue };
+            if hc.n_hot == 0 || hc.n_cold == 0 { continue; }
+            let Some(ref hb) = hc.expert_hist_cuda else { continue };
+            cuda_check(
+                unsafe { fc_memcpy_d2h(tmp.as_mut_ptr() as *mut c_void, hb.ptr, 256 * 4) },
+                "rebal hist d2h",
+            );
+            let mut layer_hits = 0u64;
+            let mut deltas = [0u32; 256];
+            for e in 0..256 {
+                let d = tmp[e].saturating_sub(self.rebal.prev_hist[il][e]);
+                self.rebal.prev_hist[il][e] = tmp[e];
+                deltas[e] = d;
+                layer_hits += d as u64;
+            }
+            if layer_hits == 0 {
+                continue;
+            }
+            let decay = 0.5_f32.powf((layer_hits as f32) / 6400.0).clamp(0.30, 0.96);
+            for e in 0..256 {
+                self.rebal.ema[il][e] = self.rebal.ema[il][e] * decay + (deltas[e] as f32);
+            }
+
+            let mut hot_scores: Vec<(f32, usize)> = Vec::with_capacity(hc.n_hot);
+            let mut cold_scores: Vec<(f32, usize)> = Vec::with_capacity(hc.n_cold);
+            for e in 0..256 {
+                let s = self.rebal.ema[il][e];
+                if hc.expert_map_host[e] >= 0 {
+                    hot_scores.push((s, e));
+                } else {
+                    cold_scores.push((s, e));
+                }
+            }
+            hot_scores.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            cold_scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut pairs = Vec::new();
+            let lim = max_swaps_per_layer.min(hot_scores.len()).min(cold_scores.len());
+            for i in 0..lim {
+                let (s_hot, e_hot) = hot_scores[i];
+                let (s_cold, e_cold) = cold_scores[i];
+                if s_cold > s_hot * 1.30 + 3.0 {
+                    pairs.push((e_hot, e_cold));
+                } else {
+                    break;
+                }
+            }
+            if !pairs.is_empty() {
+                let lw = &layers[il];
+                let bpe_g = lw.ffn_gate_exps.buf.bytes / hc.n_hot;
+                let bpe_u = lw.ffn_up_exps.buf.bytes / hc.n_hot;
+                let bpe_d = lw.ffn_down_exps.buf.bytes / hc.n_hot;
+                max_bpe = max_bpe.max(bpe_g).max(bpe_u).max(bpe_d);
+                plan.push((il, pairs));
+            }
+        }
+
+        if plan.is_empty() {
+            return (0, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let need_bytes = max_bpe.max(1024 * 1024);
+        if self.rebal.swap_hot.as_ref().map_or(true, |b| b.bytes < need_bytes) {
+            self.rebal.swap_hot = Some(PinnedHostBuf::alloc(need_bytes));
+            self.rebal.swap_cold = Some(PinnedHostBuf::alloc(need_bytes));
+        }
+        let buf_hot = self.rebal.swap_hot.as_ref().unwrap().ptr;
+        let buf_cold = self.rebal.swap_cold.as_ref().unwrap().ptr;
+
+        let mut total_swaps = 0usize;
+        for (il, pairs) in plan {
+            let lw = &mut layers[il];
+            let hc = lw.hybrid_cold.as_mut().unwrap();
+            let bpe_g = lw.ffn_gate_exps.buf.bytes / hc.n_hot;
+            let bpe_u = lw.ffn_up_exps.buf.bytes / hc.n_hot;
+            let bpe_d = lw.ffn_down_exps.buf.bytes / hc.n_hot;
+            debug_assert_eq!(hc.gate_exps.bytes, hc.n_cold * bpe_g);
+            debug_assert_eq!(hc.up_exps.bytes, hc.n_cold * bpe_u);
+            debug_assert_eq!(hc.down_exps.bytes, hc.n_cold * bpe_d);
+
+            let tensors: [(*mut u8, *mut u8, usize); 3] = [
+                (lw.ffn_gate_exps.buf.ptr as *mut u8, hc.gate_exps.ptr as *mut u8, bpe_g),
+                (lw.ffn_up_exps.buf.ptr as *mut u8, hc.up_exps.ptr as *mut u8, bpe_u),
+                (lw.ffn_down_exps.buf.ptr as *mut u8, hc.down_exps.ptr as *mut u8, bpe_d),
+            ];
+
+            for (e_hot, e_cold) in pairs {
+                let h_slot = hc.expert_map_host[e_hot];
+                let c_neg = hc.expert_map_host[e_cold];
+                debug_assert!(h_slot >= 0 && c_neg < 0);
+                let hs = h_slot as usize;
+                let cs = (-c_neg - 1) as usize;
+
+                unsafe {
+                    for &(cuda_base, hip_base, bpe) in &tensors {
+                        let cuda_p = cuda_base.add(hs * bpe) as *mut c_void;
+                        let hip_p = hip_base.add(cs * bpe) as *mut c_void;
+                        cuda_check(fc_memcpy_d2h_async(buf_hot, cuda_p, bpe, stream), "rebal cuda d2h");
+                        hip_check(fhc_memcpy_d2h(buf_cold, hip_p, bpe), "rebal hip d2h");
+                        cuda_check(fc_stream_sync(stream), "rebal sync1");
+                        cuda_check(fc_memcpy_h2d_async(cuda_p, buf_cold, bpe, stream), "rebal cuda h2d");
+                        hip_check(fhc_memcpy_h2d(hip_p, buf_hot, bpe), "rebal hip h2d");
+                        cuda_check(fc_stream_sync(stream), "rebal sync2");
+                    }
+                }
+                hc.expert_map_host[e_cold] = h_slot;
+                hc.expert_map_host[e_hot] = c_neg;
+                total_swaps += 1;
+            }
+            cuda_check(
+                unsafe { fc_memcpy_h2d(hc.expert_map_cuda.ptr, hc.expert_map_host.as_ptr() as *const c_void, 256 * 4) },
+                "rebal upload map",
+            );
+        }
+
+        self.rebal.total_swaps += total_swaps as u64;
+        self.rebal.total_rebalances += 1;
+        (total_swaps, t0.elapsed().as_secs_f64() * 1000.0)
     }
 
 

@@ -77,7 +77,8 @@ pub struct DFlash2Drafter {
     pub n_vocab: usize,
     pub draft_vocab: usize,
     // Weights (all on Stage 1 = RTX 5080!)
-    tok_embd_copy: DevBuf,
+    _tok_embd_owned: Option<DevBuf>,
+    tok_embd_ptr: *const c_void,
     tok_embd_dtype: GgmlType,
     fc_w: DfTensor,
     enc_norm: DfTensor,
@@ -129,6 +130,7 @@ impl DFlash2Drafter {
         max_batch: usize,
         n_vocab: usize,
         draft_vocab: usize,
+        shared_tok_embd: Option<(*const c_void, GgmlType)>,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let g = GgufModel::open(dflash_path, None)?;
@@ -161,10 +163,15 @@ impl DFlash2Drafter {
             .map(|x| x as usize)
             .collect();
 
-        // Duplicate target's token_embd.weight onto Stage 1 GPU (286 MB) for zero-hop embedding lookup
-        let (emb_info, emb_bytes) = target_gguf.tensor_bytes("token_embd.weight")?;
-        let tok_embd_copy = DevBuf::upload(dev, emb_bytes);
-        let tok_embd_dtype = emb_info.dtype;
+        // Borrow target's token_embd.weight when on same GPU (saves 286 MiB VRAM!), else copy to Stage 1 GPU
+        let (_tok_embd_owned, tok_embd_ptr, tok_embd_dtype) = if let Some((ptr, dt)) = shared_tok_embd {
+            (None, ptr, dt)
+        } else {
+            let (emb_info, emb_bytes) = target_gguf.tensor_bytes("token_embd.weight")?;
+            let buf = DevBuf::upload(dev, emb_bytes);
+            let ptr = buf.ptr as *const c_void;
+            (Some(buf), ptr, emb_info.dtype)
+        };
 
         let fc_w = DfTensor::load(&g, "fc.weight", dev)?;
         let enc_norm = DfTensor::load(&g, "enc.output_norm.weight", dev)?;
@@ -211,7 +218,7 @@ impl DFlash2Drafter {
             n_layer, embd, n_ff, n_head, n_kv, head_dim, rope_base, rms_eps,
             conv_kern, conv_group, sel_rank, sel_top_k, swa_window, causal, max_ctx, kv_cap, n_vocab,
             draft_vocab: if draft_vocab > 0 && draft_vocab < n_vocab { draft_vocab } else { n_vocab },
-            tok_embd_copy, tok_embd_dtype, fc_w, enc_norm, output_norm, sel_hidden, sel_prev, sel_next, layers,
+            _tok_embd_owned, tok_embd_ptr, tok_embd_dtype, fc_w, enc_norm, output_norm, sel_hidden, sel_prev, sel_next, layers,
             inp_g: f(max_batch * embd),
             inp_g_norm: f(max_batch * embd),
             inj_k: f(max_batch * n_kv * head_dim),
@@ -353,7 +360,7 @@ impl DFlash2Drafter {
             cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df cap h2d toks");
             cuda_check(fc_memcpy_h2d_async(self.d_meta.ptr, self.meta_host.ptr, 3 * 4, stream), "df cap h2d meta");
             cuda_check(fc_embed_lookup_plain(
-                self.tok_embd_copy.ptr, self.tok_embd_dtype as c_int,
+                self.tok_embd_ptr, self.tok_embd_dtype as c_int,
                 self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
             ), "df cap embd");
 
@@ -491,7 +498,7 @@ impl DFlash2Drafter {
             cuda_check(fc_set_device(self.dev), "df set_dev draft");
             cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df h2d toks");
             cuda_check(fc_embed_lookup_plain(
-                self.tok_embd_copy.ptr, self.tok_embd_dtype as c_int,
+                self.tok_embd_ptr, self.tok_embd_dtype as c_int,
                 self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
             ), "df embd");
 
@@ -600,7 +607,18 @@ pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> 
         let pk = (confs[k - 1].clamp(0.0, 1.0) as f64).powf(g);
         surv[k] = surv[k - 1] * pk;
     }
-    // Measured per-round (draft + verify) latency in ms for M=2..8 on gfx1151
+    // Measured per-round (draft + verify + rb) latency in ms for M=2..8
+    #[cfg(feature = "hybrid")]
+    const T_MS: [(usize, f64); 7] = [
+        (2, 12.0),
+        (3, 12.7),
+        (4, 13.6),
+        (5, 14.4),
+        (6, 15.2),
+        (7, 16.0),
+        (8, 16.8),
+    ];
+    #[cfg(not(feature = "hybrid"))]
     const T_MS: [(usize, f64); 7] = [
         (2, 24.1),
         (3, 26.1),
