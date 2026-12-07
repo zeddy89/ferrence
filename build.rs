@@ -123,9 +123,12 @@ fn main() {
             println!("cargo:rerun-if-changed=hip/quant_common.cuh");
             println!("cargo:rerun-if-changed=hip/hip_compat.h");
             let cold_obj = out_dir.join("cold_moe.o");
+            let is_debug = env::var("PROFILE").as_deref() == Ok("debug");
+            let dbg_flag = if is_debug { "-DFERRENCE_HIP_DEBUG_SYNC_DEFAULT=1" } else { "-DFERRENCE_HIP_DEBUG_SYNC_DEFAULT=0" };
             let status = Command::new(&hipcc)
                 .args([
                     "-O3", "-std=c++17", "-ffast-math", "-fPIC", "-Wno-unused-value",
+                    dbg_flag,
                     "-Icuda", "-Ihip",
                     &format!("--offload-arch={hip_arch}"),
                     "-c", "hip/cold_moe.hip",

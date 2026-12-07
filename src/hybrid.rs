@@ -195,11 +195,59 @@ pub struct HybridLayerCold {
     pub gate_exps: HipDevBuf,
     pub up_exps: HipDevBuf,
     pub down_exps: HipDevBuf,
-    pub expert_map_cuda: DevBuf,          // [256] i32 on RTX 4080
-    pub expert_hist_cuda: Option<DevBuf>, // [256] u32 on RTX 4080 (when profiling)
-    pub expert_map_host: Vec<i32>,        // [256] >=0 hot slot on 4080, <0 cold slot on 8060S
+    pub expert_map_cuda: DevBuf,          // [n_expert] i32 on RTX 4080
+    pub expert_hist_cuda: Option<DevBuf>, // [n_expert] u32 on RTX 4080 (when profiling)
+    pub expert_map_host: Vec<i32>,        // [n_expert] >=0 hot slot on 4080, <0 cold slot on 8060S
     pub n_hot: usize,
     pub n_cold: usize,
+}
+
+impl HybridLayerCold {
+    /// Validate that `expert_map_host` is an exact bijection onto hot slots `0..n_hot`
+    /// and cold slots `0..n_cold` and matches the allocated GPU buffer byte length.
+    pub fn validate_expert_map(&self) {
+        let n_exp = self.expert_map_host.len();
+        assert_eq!(
+            n_exp,
+            self.n_hot + self.n_cold,
+            "expert_map_host len {} != n_hot ({}) + n_cold ({})",
+            n_exp, self.n_hot, self.n_cold
+        );
+        let map_bytes = std::mem::size_of_val(self.expert_map_host.as_slice());
+        assert_eq!(
+            map_bytes,
+            self.expert_map_cuda.bytes,
+            "expert_map_host bytes {} != expert_map_cuda allocated bytes {}",
+            map_bytes, self.expert_map_cuda.bytes
+        );
+        let mut hot_seen = vec![false; self.n_hot];
+        let mut cold_seen = vec![false; self.n_cold];
+        for (eid, &slot) in self.expert_map_host.iter().enumerate() {
+            if slot >= 0 {
+                let hs = slot as usize;
+                assert!(hs < self.n_hot, "expert {eid} mapped to out-of-range hot slot {hs} (n_hot={})", self.n_hot);
+                assert!(!hot_seen[hs], "duplicate hot slot {hs} at expert {eid}");
+                hot_seen[hs] = true;
+            } else {
+                let cs = (-slot - 1) as usize;
+                assert!(cs < self.n_cold, "expert {eid} mapped to out-of-range cold slot {cs} (n_cold={})", self.n_cold);
+                assert!(!cold_seen[cs], "duplicate cold slot {cs} at expert {eid}");
+                cold_seen[cs] = true;
+            }
+        }
+    }
+
+    /// Single shared upload path for `expert_map_host` -> `expert_map_cuda` used at both
+    /// startup and after every adaptive rebalance.
+    pub fn upload_expert_map(&self, cuda_dev: c_int, what: &str) {
+        self.validate_expert_map();
+        let bytes = std::mem::size_of_val(self.expert_map_host.as_slice());
+        cuda_check(unsafe { fc_set_device(cuda_dev) }, what);
+        cuda_check(
+            unsafe { fc_memcpy_h2d(self.expert_map_cuda.ptr, self.expert_map_host.as_ptr() as *const c_void, bytes) },
+            what,
+        );
+    }
 }
 
 /// Shared zero-copy dual-vendor (NVIDIA CUDA <-> AMD HIP) ring buffer + scratch on RTX 4080.
@@ -518,10 +566,7 @@ impl HybridBridge {
                 hc.expert_map_host[e_hot] = c_neg;
                 total_swaps += 1;
             }
-            cuda_check(
-                unsafe { fc_memcpy_h2d(hc.expert_map_cuda.ptr, hc.expert_map_host.as_ptr() as *const c_void, 256 * 4) },
-                "rebal upload map",
-            );
+            hc.upload_expert_map(self.cuda_dev, "rebal upload map");
         }
 
         self.rebal.total_swaps += total_swaps as u64;
@@ -829,10 +874,10 @@ pub fn split_and_upload_layer_experts(
     let (hot_up, cold_up) = split_one("ffn_up_exps.weight")?;
     let (hot_down, cold_down) = split_one("ffn_down_exps.weight")?;
 
-    let map_bytes = unsafe { std::slice::from_raw_parts(expert_map.as_ptr() as *const u8, n_expert * 4) };
-    let expert_map_cuda = DevBuf::upload(cuda_dev, map_bytes);
+    let map_byte_len = std::mem::size_of_val(expert_map.as_slice());
+    let expert_map_cuda = DevBuf::alloc(cuda_dev, map_byte_len);
     let expert_hist_cuda = if enable_profile {
-        Some(DevBuf::alloc_zero(cuda_dev, n_expert * 4))
+        Some(DevBuf::alloc_zero(cuda_dev, n_expert * std::mem::size_of::<u32>()))
     } else {
         None
     };
@@ -847,5 +892,664 @@ pub fn split_and_upload_layer_experts(
         n_hot,
         n_cold,
     };
+    cold.upload_expert_map(cuda_dev, "startup upload map");
     Ok((hot_gate, hot_up, hot_down, cold))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::{fc_stream_create, fc_stream_destroy, fc_stream_sync};
+    use crate::gguf::GgmlType;
+    use crate::weights::{FullAttnWeights, GpuTensor, LayerWeights, MixerWeights};
+    use std::sync::Mutex;
+
+    // Serialize GPU tests because `fhc::g_st` is a single global HIP worker state.
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn dummy_tensor(dev: c_int) -> GpuTensor {
+        GpuTensor { buf: DevBuf::alloc_zero(dev, 64), dtype: GgmlType::F32 }
+    }
+
+    /// Generate a unique deterministic payload for `(tensor_tag, expert_id)`.
+    fn expert_payload(tensor_tag: u32, expert_id: usize, bpe: usize) -> Vec<u8> {
+        assert_eq!(bpe % 4, 0);
+        let n_words = bpe / 4;
+        let mut out = Vec::with_capacity(bpe);
+        let eid = expert_id as u32;
+        for w in 0..n_words {
+            let v = (tensor_tag.wrapping_mul(0x9E37_79B9))
+                ^ (eid.wrapping_mul(0x85EB_CA6B))
+                ^ ((w as u32).wrapping_mul(0xC2B2_AE35))
+                ^ ((tensor_tag << 28) | ((eid & 0x3FF) << 18) | ((w as u32) & 0x3_FFFF));
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_synthetic_layer(
+        cuda_dev: c_int,
+        n_expert: usize,
+        n_hot: usize,
+        bpe_g: usize,
+        bpe_u: usize,
+        bpe_d: usize,
+        gate_dtype: GgmlType,
+        up_dtype: GgmlType,
+        down_dtype: GgmlType,
+        gate_all: &[Vec<u8>],
+        up_all: &[Vec<u8>],
+        down_all: &[Vec<u8>],
+    ) -> LayerWeights {
+        let n_cold = n_expert - n_hot;
+        let mut expert_map = vec![0i32; n_expert];
+        for e in 0..n_hot {
+            expert_map[e] = e as i32;
+        }
+        for c in 0..n_cold {
+            expert_map[n_hot + c] = -((c as i32) + 1);
+        }
+
+        let pack = |all: &[Vec<u8>], bpe: usize, dt: GgmlType| -> (GpuTensor, HipDevBuf) {
+            let mut hot = Vec::with_capacity(n_hot * bpe);
+            for e in 0..n_hot {
+                hot.extend_from_slice(&all[e]);
+            }
+            let mut cold = Vec::with_capacity(n_cold * bpe);
+            for c in 0..n_cold {
+                cold.extend_from_slice(&all[n_hot + c]);
+            }
+            (GpuTensor { buf: DevBuf::upload(cuda_dev, &hot), dtype: dt }, HipDevBuf::upload(&cold))
+        };
+
+        let (hot_gate, cold_gate) = pack(gate_all, bpe_g, gate_dtype);
+        let (hot_up, cold_up) = pack(up_all, bpe_u, up_dtype);
+        let (hot_down, cold_down) = pack(down_all, bpe_d, down_dtype);
+
+        let map_bytes = std::mem::size_of_val(expert_map.as_slice());
+        let expert_map_cuda = DevBuf::alloc(cuda_dev, map_bytes);
+        let expert_hist_cuda = Some(DevBuf::alloc_zero(cuda_dev, n_expert * std::mem::size_of::<u32>()));
+
+        let cold = HybridLayerCold {
+            gate_exps: cold_gate,
+            up_exps: cold_up,
+            down_exps: cold_down,
+            expert_map_cuda,
+            expert_hist_cuda,
+            expert_map_host: expert_map,
+            n_hot,
+            n_cold,
+        };
+        cold.upload_expert_map(cuda_dev, "test startup upload map");
+
+        LayerWeights {
+            dev: cuda_dev,
+            hc_attn_norm: dummy_tensor(cuda_dev),
+            hc_attn_down_inject: dummy_tensor(cuda_dev),
+            hc_attn_inject: None,
+            hc_attn_up: dummy_tensor(cuda_dev),
+            hc_ffn_norm: dummy_tensor(cuda_dev),
+            hc_ffn_down_inject: dummy_tensor(cuda_dev),
+            hc_ffn_inject: None,
+            hc_ffn_up: dummy_tensor(cuda_dev),
+            ple: None,
+            mixer: MixerWeights::FullAttn(FullAttnWeights {
+                attn_q: dummy_tensor(cuda_dev),
+                attn_k: dummy_tensor(cuda_dev),
+                attn_v: dummy_tensor(cuda_dev),
+                attn_output: dummy_tensor(cuda_dev),
+                attn_q_norm: dummy_tensor(cuda_dev),
+                attn_k_norm: dummy_tensor(cuda_dev),
+            }),
+            ffn_gate_inp: dummy_tensor(cuda_dev),
+            ffn_gate_exps: hot_gate,
+            ffn_up_exps: hot_up,
+            ffn_down_exps: hot_down,
+            ffn_gate_inp_shexp: dummy_tensor(cuda_dev),
+            ffn_gate_shexp: dummy_tensor(cuda_dev),
+            ffn_up_shexp: dummy_tensor(cuda_dev),
+            ffn_down_shexp: dummy_tensor(cuda_dev),
+            hybrid_cold: Some(cold),
+        }
+    }
+
+    fn verify_device_map_routing_and_weights(
+        tag: &str,
+        bridge: &HybridBridge,
+        lw: &LayerWeights,
+        stream: *mut c_void,
+        qx_dummy: &DevBuf,
+        nb_k: usize,
+        gate_orig: &[Vec<u8>],
+        up_orig: &[Vec<u8>],
+        down_orig: &[Vec<u8>],
+    ) {
+        let hc = lw.hybrid_cold.as_ref().unwrap();
+        let n_expert = hc.expert_map_host.len();
+        hc.validate_expert_map();
+
+        // 1. Read back the full device routing map and compare bit-for-bit with host map.
+        let mut dev_map = vec![0i32; n_expert];
+        cuda_check(unsafe { fc_set_device(bridge.cuda_dev) }, "test set_dev");
+        cuda_check(
+            unsafe {
+                fc_memcpy_d2h(
+                    dev_map.as_mut_ptr() as *mut c_void,
+                    hc.expert_map_cuda.ptr,
+                    std::mem::size_of_val(dev_map.as_slice()),
+                )
+            },
+            "test read dev_map",
+        );
+        assert_eq!(
+            dev_map, hc.expert_map_host,
+            "[{tag}] device expert_map_cuda diverged from host map (n_expert={n_expert})"
+        );
+
+        // 2. Execute the real GPU routing kernel (`fc_moe_split_pack_tx_zc`) over EVERY expert 0..n_expert
+        //    and verify both hot_ids (CUDA) and cold_ids (zero-copy TX) resolve each expert identically.
+        let chunk_m = 8usize;
+        let chunk_k = 8usize;
+        let chunk_slots = chunk_m * chunk_k;
+        assert_eq!(n_expert % chunk_slots, 0);
+        let (off_cids, _off_cwts, _off_qx) = HybridBridge::tx_offsets(chunk_m, chunk_k);
+        let mut gpu_routed_map = vec![0i32; n_expert];
+        let mut eids_host = vec![0i32; chunk_slots];
+        let ewts_host = vec![1.0f32; chunk_slots];
+        let eids_dev = DevBuf::alloc(bridge.cuda_dev, chunk_slots * 4);
+        let ewts_dev = DevBuf::upload(
+            bridge.cuda_dev,
+            unsafe { std::slice::from_raw_parts(ewts_host.as_ptr() as *const u8, chunk_slots * 4) },
+        );
+        let mut hot_ids_host = vec![0i32; chunk_slots];
+
+        for base in (0..n_expert).step_by(chunk_slots) {
+            for i in 0..chunk_slots {
+                eids_host[i] = (base + i) as i32;
+            }
+            cuda_check(
+                unsafe { fc_memcpy_h2d(eids_dev.ptr, eids_host.as_ptr() as *const c_void, chunk_slots * 4) },
+                "test upload eids",
+            );
+            cuda_check(
+                unsafe {
+                    fc_moe_split_pack_tx_zc(
+                        eids_dev.as_i32(),
+                        ewts_dev.as_f32(),
+                        hc.expert_map_cuda.as_i32(),
+                        qx_dummy.ptr,
+                        bridge.hot_ids_dev.as_i32_mut(),
+                        bridge.tx_cuda_dev,
+                        std::ptr::null_mut(),
+                        chunk_m as c_int,
+                        chunk_k as c_int,
+                        nb_k as c_int,
+                        bridge.tx_seq_dev.ptr as *mut u64,
+                        stream,
+                    )
+                },
+                "test fc_moe_split_pack_tx_zc",
+            );
+            cuda_check(unsafe { fc_stream_sync(stream) }, "test route sync");
+            cuda_check(
+                unsafe { fc_memcpy_d2h(hot_ids_host.as_mut_ptr() as *mut c_void, bridge.hot_ids_dev.ptr, chunk_slots * 4) },
+                "test d2h hot_ids",
+            );
+            let cold_ids_slice = unsafe {
+                std::slice::from_raw_parts((bridge.tx_host as *const u8).add(off_cids) as *const i32, chunk_slots)
+            };
+            for i in 0..chunk_slots {
+                let eid = base + i;
+                let h = hot_ids_host[i];
+                let c = cold_ids_slice[i];
+                if h >= 0 {
+                    assert_eq!(c, -1, "[{tag}] expert {eid} routed to both hot={h} and cold={c}");
+                    gpu_routed_map[eid] = h;
+                } else {
+                    assert!(c >= 0, "[{tag}] expert {eid} routed to neither hot nor cold (h={h}, c={c})");
+                    gpu_routed_map[eid] = -(c + 1);
+                }
+            }
+        }
+        assert_eq!(
+            gpu_routed_map, hc.expert_map_host,
+            "[{tag}] GPU kernel routing result diverged from host map"
+        );
+
+        // 3. Using strictly the GPU-routed slots, read back EVERY expert's gate/up/down weight bytes
+        //    from RTX 4080 (hot) or Radeon 8060S (cold) and verify exact byte equality with original weights!
+        let bpe_g = gate_orig[0].len();
+        let bpe_u = up_orig[0].len();
+        let bpe_d = down_orig[0].len();
+        let mut hot_g_all = vec![0u8; hc.n_hot * bpe_g];
+        let mut hot_u_all = vec![0u8; hc.n_hot * bpe_u];
+        let mut hot_d_all = vec![0u8; hc.n_hot * bpe_d];
+        let mut cold_g_all = vec![0u8; hc.n_cold * bpe_g];
+        let mut cold_u_all = vec![0u8; hc.n_cold * bpe_u];
+        let mut cold_d_all = vec![0u8; hc.n_cold * bpe_d];
+
+        cuda_check(unsafe { fc_memcpy_d2h(hot_g_all.as_mut_ptr() as *mut c_void, lw.ffn_gate_exps.buf.ptr, hot_g_all.len()) }, "d2h hot gate");
+        cuda_check(unsafe { fc_memcpy_d2h(hot_u_all.as_mut_ptr() as *mut c_void, lw.ffn_up_exps.buf.ptr, hot_u_all.len()) }, "d2h hot up");
+        cuda_check(unsafe { fc_memcpy_d2h(hot_d_all.as_mut_ptr() as *mut c_void, lw.ffn_down_exps.buf.ptr, hot_d_all.len()) }, "d2h hot down");
+        hip_check(unsafe { fhc_memcpy_d2h(cold_g_all.as_mut_ptr() as *mut c_void, hc.gate_exps.ptr, cold_g_all.len()) }, "d2h cold gate");
+        hip_check(unsafe { fhc_memcpy_d2h(cold_u_all.as_mut_ptr() as *mut c_void, hc.up_exps.ptr, cold_u_all.len()) }, "d2h cold up");
+        hip_check(unsafe { fhc_memcpy_d2h(cold_d_all.as_mut_ptr() as *mut c_void, hc.down_exps.ptr, cold_d_all.len()) }, "d2h cold down");
+
+        for eid in 0..n_expert {
+            let slot = gpu_routed_map[eid];
+            if slot >= 0 {
+                let hs = slot as usize;
+                assert_eq!(&hot_g_all[hs * bpe_g..(hs + 1) * bpe_g], gate_orig[eid].as_slice(), "[{tag}] gate weight mismatch for hot expert {eid} at slot {hs}");
+                assert_eq!(&hot_u_all[hs * bpe_u..(hs + 1) * bpe_u], up_orig[eid].as_slice(), "[{tag}] up weight mismatch for hot expert {eid} at slot {hs}");
+                assert_eq!(&hot_d_all[hs * bpe_d..(hs + 1) * bpe_d], down_orig[eid].as_slice(), "[{tag}] down weight mismatch for hot expert {eid} at slot {hs}");
+            } else {
+                let cs = (-slot - 1) as usize;
+                assert_eq!(&cold_g_all[cs * bpe_g..(cs + 1) * bpe_g], gate_orig[eid].as_slice(), "[{tag}] gate weight mismatch for cold expert {eid} at slot {cs}");
+                assert_eq!(&cold_u_all[cs * bpe_u..(cs + 1) * bpe_u], up_orig[eid].as_slice(), "[{tag}] up weight mismatch for cold expert {eid} at slot {cs}");
+                assert_eq!(&cold_d_all[cs * bpe_d..(cs + 1) * bpe_d], down_orig[eid].as_slice(), "[{tag}] down weight mismatch for cold expert {eid} at slot {cs}");
+            }
+        }
+    }
+
+    fn run_rebalance_routing_regression(n_expert: usize, n_hot: usize) {
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cuda_dev: c_int = 0;
+        let embd = 2560usize;
+        let inter = 640usize;
+        let top_k = 10usize;
+        let nb_k = embd / 32;
+        let bpe = 4096usize;
+
+        let mut bridge = HybridBridge::new(cuda_dev, 32, embd, inter, top_k);
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_set_device(cuda_dev) }, "test set_dev");
+        cuda_check(unsafe { fc_stream_create(&mut stream) }, "test stream_create");
+
+        let gate_orig: Vec<Vec<u8>> = (0..n_expert).map(|e| expert_payload(1, e, bpe)).collect();
+        let up_orig: Vec<Vec<u8>> = (0..n_expert).map(|e| expert_payload(2, e, bpe)).collect();
+        let down_orig: Vec<Vec<u8>> = (0..n_expert).map(|e| expert_payload(3, e, bpe)).collect();
+
+        let mut layers = vec![make_synthetic_layer(
+            cuda_dev, n_expert, n_hot, bpe, bpe, bpe,
+            GgmlType::Q4K, GgmlType::Q4K, GgmlType::Q5_1,
+            &gate_orig, &up_orig, &down_orig,
+        )];
+        let qx_dummy = DevBuf::alloc_zero(cuda_dev, 8 * nb_k * 36);
+
+        // Startup check
+        verify_device_map_routing_and_weights(
+            &format!("n={n_expert} startup"),
+            &bridge, &layers[0], stream, &qx_dummy, nb_k,
+            &gate_orig, &up_orig, &down_orig,
+        );
+
+        let mid = n_expert / 2;
+        let mut hist = vec![0u32; n_expert];
+
+        // Round 1: Spike BOTH lower-half cold experts and upper-half cold experts (including boundary & tail IDs)
+        // so swaps cross both halves of the map!
+        let r1_promote = [n_hot + 1, mid - 1, mid, mid + 1, mid + 40, n_expert - 2, n_expert - 1];
+        for &e in &r1_promote {
+            hist[e] += 500;
+        }
+        {
+            let hb = layers[0].hybrid_cold.as_ref().unwrap().expert_hist_cuda.as_ref().unwrap();
+            cuda_check(
+                unsafe { fc_memcpy_h2d(hb.ptr, hist.as_ptr() as *const c_void, std::mem::size_of_val(hist.as_slice())) },
+                "test upload hist r1",
+            );
+        }
+        let (swaps1, _) = bridge.rebalance_experts(&mut layers, stream, 12);
+        assert!(swaps1 >= r1_promote.len(), "expected >= {} swaps in round 1, got {swaps1}", r1_promote.len());
+        {
+            let map = &layers[0].hybrid_cold.as_ref().unwrap().expert_map_host;
+            for &e in &r1_promote {
+                assert!(map[e] >= 0, "round 1 expected expert {e} to become hot, got map[{e}]={}", map[e]);
+            }
+            assert!(
+                (0..n_hot).any(|e| map[e] < 0),
+                "round 1 expected at least one initial lower-half hot expert to demote to cold"
+            );
+        }
+        verify_device_map_routing_and_weights(
+            &format!("n={n_expert} round1"),
+            &bridge, &layers[0], stream, &qx_dummy, nb_k,
+            &gate_orig, &up_orig, &down_orig,
+        );
+
+        // Round 2: Promote previously demoted lower-half experts + new upper-half experts while letting
+        // some Round-1 promoted upper-half experts demote back to cold!
+        let demoted_lower: Vec<usize> = {
+            let map = &layers[0].hybrid_cold.as_ref().unwrap().expert_map_host;
+            (0..n_hot).filter(|&e| map[e] < 0).take(3).collect()
+        };
+        assert!(!demoted_lower.is_empty());
+        let r2_upper = [mid + 2, mid + 77, n_expert - 3, n_expert - 4];
+        for &e in &demoted_lower {
+            hist[e] += 3000;
+        }
+        for &e in &r2_upper {
+            hist[e] += 3000;
+        }
+        // Keep most original hot experts warm so previously promoted round-1 experts also rotate!
+        for e in 0..n_hot {
+            if layers[0].hybrid_cold.as_ref().unwrap().expert_map_host[e] >= 0 {
+                hist[e] += 1500;
+            }
+        }
+        {
+            let hb = layers[0].hybrid_cold.as_ref().unwrap().expert_hist_cuda.as_ref().unwrap();
+            cuda_check(
+                unsafe { fc_memcpy_h2d(hb.ptr, hist.as_ptr() as *const c_void, std::mem::size_of_val(hist.as_slice())) },
+                "test upload hist r2",
+            );
+        }
+        let (swaps2, _) = bridge.rebalance_experts(&mut layers, stream, 12);
+        assert!(swaps2 >= 4, "expected >= 4 swaps in round 2, got {swaps2}");
+        verify_device_map_routing_and_weights(
+            &format!("n={n_expert} round2"),
+            &bridge, &layers[0], stream, &qx_dummy, nb_k,
+            &gate_orig, &up_orig, &down_orig,
+        );
+
+        cuda_check(unsafe { fc_stream_destroy(stream) }, "test stream_destroy");
+    }
+
+    #[test]
+    fn test_rebalance_routing_and_weights_256() {
+        run_rebalance_routing_regression(256, 35);
+    }
+
+    #[test]
+    fn test_rebalance_routing_and_weights_512() {
+        run_rebalance_routing_regression(512, 35);
+    }
+
+    #[test]
+    fn test_rebalance_512_hip_verify_and_prefill_e2e() {
+        // Exercises real Qwen3.8-Flash-Next shapes (512 experts, 35 hot / 477 cold, K=2560, inter=640, top_k=10,
+        // Q4_K gate/up + Q5_1 down) across BOTH HIP verify (M=8) and HIP WMMA prefill (M=32) after cross-half swaps!
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cuda_dev: c_int = 0;
+        let n_expert = 512usize;
+        let n_hot = 35usize;
+        let embd = 2560usize;
+        let inter = 640usize;
+        let top_k = 10usize;
+        let nb_k = embd / 32;
+
+        let bpe_gu = inter * (embd / 256) * 144; // Q4_K: 640 * 10 * 144 = 921,600 B
+        let bpe_dn = embd * (inter / 32) * 24;   // Q5_1: 2560 * 20 * 24 = 1,228,800 B
+
+        // Build valid non-zero quantized expert blocks (small deterministic scales + quants so outputs are
+        // finite, distinct per expert, and exercise every multiply-accumulate path).
+        let make_q4k_expert = |eid: usize, tag: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; bpe_gu];
+            let scale_bits = half::f16::from_f32(0.0005 + 0.00001 * ((eid % 97) as f32)).to_le_bytes();
+            let dmin_bits = half::f16::from_f32(0.0002).to_le_bytes();
+            let q = (((eid as u8).wrapping_mul(7).wrapping_add(tag)) & 0x0F) | ((((eid as u8).wrapping_add(3)) & 0x0F) << 4);
+            for blk in buf.chunks_exact_mut(144) {
+                blk[0..2].copy_from_slice(&scale_bits);
+                blk[2..4].copy_from_slice(&dmin_bits);
+                blk[4..16].fill(0x01);
+                blk[16..144].fill(q);
+            }
+            buf
+        };
+        let make_q5_1_expert = |eid: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; bpe_dn];
+            let d_bits = half::f16::from_f32(0.002 + 0.00002 * ((eid % 89) as f32)).to_le_bytes();
+            let m_bits = half::f16::from_f32(-0.01).to_le_bytes();
+            let q = (((eid as u8).wrapping_mul(11).wrapping_add(5)) & 0x0F) | ((((eid as u8).wrapping_add(9)) & 0x0F) << 4);
+            for blk in buf.chunks_exact_mut(24) {
+                blk[0..2].copy_from_slice(&d_bits);
+                blk[2..4].copy_from_slice(&m_bits);
+                blk[4..8].fill(0x55);
+                blk[8..24].fill(q);
+            }
+            buf
+        };
+
+        let gate_orig: Vec<Vec<u8>> = (0..n_expert).map(|e| make_q4k_expert(e, 1)).collect();
+        let up_orig: Vec<Vec<u8>> = (0..n_expert).map(|e| make_q4k_expert(e, 2)).collect();
+        let down_orig: Vec<Vec<u8>> = (0..n_expert).map(make_q5_1_expert).collect();
+
+        let mut bridge = HybridBridge::new(cuda_dev, 32, embd, inter, top_k);
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_set_device(cuda_dev) }, "e2e set_dev");
+        cuda_check(unsafe { fc_stream_create(&mut stream) }, "e2e stream_create");
+
+        let mut layers = vec![make_synthetic_layer(
+            cuda_dev, n_expert, n_hot, bpe_gu, bpe_gu, bpe_dn,
+            GgmlType::Q4K, GgmlType::Q4K, GgmlType::Q5_1,
+            &gate_orig, &up_orig, &down_orig,
+        )];
+
+        // Build valid Q8_1 input activations for M=32 tokens.
+        let mut qx_host = vec![0u8; 32 * nb_k * 36];
+        let d_q8 = half::f16::from_f32(0.02).to_le_bytes();
+        let s_q8 = half::f16::from_f32(0.02 * 64.0).to_le_bytes();
+        for (i, blk) in qx_host.chunks_exact_mut(36).enumerate() {
+            blk[0..2].copy_from_slice(&d_q8);
+            blk[2..4].copy_from_slice(&s_q8);
+            let val = ((i % 5) as i8 + 1) as u8;
+            blk[4..36].fill(val);
+        }
+        let qx_dev = DevBuf::upload(cuda_dev, &qx_host);
+
+        // Helper to run cold MoE for a given batch of (expert_ids, expert_wts) via real CUDA pack -> HIP cold run.
+        let run_cold = |bridge: &HybridBridge, lw: &LayerWeights, m: usize, eids: &[i32], ewts: &[f32]| -> (usize, Vec<f32>) {
+            let hc = lw.hybrid_cold.as_ref().unwrap();
+            let slots = m * top_k;
+            assert_eq!(eids.len(), slots);
+            assert_eq!(ewts.len(), slots);
+            let eids_dev = DevBuf::upload(
+                cuda_dev,
+                unsafe { std::slice::from_raw_parts(eids.as_ptr() as *const u8, slots * 4) },
+            );
+            let ewts_dev = DevBuf::upload(
+                cuda_dev,
+                unsafe { std::slice::from_raw_parts(ewts.as_ptr() as *const u8, slots * 4) },
+            );
+            let n_cold_batch = if m <= 8 {
+                cuda_check(
+                    unsafe {
+                        fc_moe_split_pack_tx_zc(
+                            eids_dev.as_i32(), ewts_dev.as_f32(), hc.expert_map_cuda.as_i32(),
+                            qx_dev.ptr, bridge.hot_ids_dev.as_i32_mut(), bridge.tx_cuda_dev,
+                            std::ptr::null_mut(), m as c_int, top_k as c_int, nb_k as c_int,
+                            bridge.tx_seq_dev.ptr as *mut u64, stream,
+                        )
+                    },
+                    "e2e pack zc",
+                );
+                cuda_check(unsafe { fc_stream_sync(stream) }, "e2e zc sync");
+                let packed = unsafe { std::ptr::read_volatile(bridge.tx_host as *const u64) };
+                (packed & 0xFFFF_FFFF) as usize
+            } else {
+                cuda_check(
+                    unsafe {
+                        fc_moe_split_pack_tx(
+                            eids_dev.as_i32(), ewts_dev.as_f32(), hc.expert_map_cuda.as_i32(),
+                            qx_dev.ptr, bridge.hot_ids_dev.as_i32_mut(), bridge.tx_dev.ptr, bridge.tx_host,
+                            std::ptr::null_mut(), m as c_int, top_k as c_int, nb_k as c_int,
+                            bridge.ev_tx, stream,
+                        )
+                    },
+                    "e2e pack dma",
+                );
+                cuda_check(unsafe { fc_event_sync(bridge.ev_tx) }, "e2e dma sync");
+                unsafe { std::ptr::read_volatile(bridge.tx_host as *const i32) as usize }
+            };
+            assert!(n_cold_batch > 0, "expected cold work for m={m}");
+            let (off_cids, off_cwts, off_qx) = HybridBridge::tx_offsets(m, top_k);
+            let base = bridge.tx_hip_dev as *const u8;
+            hip_check(
+                unsafe {
+                    fhc_moe_cold_run_async(
+                        hc.gate_exps.ptr, GgmlType::Q4K as c_int,
+                        hc.up_exps.ptr, GgmlType::Q4K as c_int,
+                        hc.down_exps.ptr, GgmlType::Q5_1 as c_int,
+                        base.add(off_qx) as *const c_void,
+                        base.add(off_cids) as *const i32,
+                        base.add(off_cwts) as *const f32,
+                        bridge.rx_hip_dev as *mut f32,
+                        m as c_int, top_k as c_int, n_cold_batch as c_int,
+                        embd as c_int, inter as c_int, embd as c_int,
+                    )
+                },
+                "e2e fhc_moe_cold_run_async",
+            );
+            hip_check(unsafe { fhc_sync() }, "e2e fhc_sync");
+            let out = unsafe { std::slice::from_raw_parts(bridge.rx_host as *const f32, m * embd) }.to_vec();
+            for &v in &out {
+                assert!(v.is_finite(), "non-finite cold MoE output for m={m}: {v}");
+            }
+            (n_cold_batch, out)
+        };
+
+        // Choose 10 cold experts spanning both halves (< 256 and >= 256) and measure baseline M=8 output
+        // BEFORE rebalancing.
+        let tracked_cold: [i32; 10] = [40, 100, 200, 255, 256, 300, 350, 400, 450, 511];
+        let mut eids_m8 = Vec::with_capacity(8 * top_k);
+        for _tok in 0..8 {
+            eids_m8.extend_from_slice(&tracked_cold);
+        }
+        let ewts_m8 = vec![0.1f32; 8 * top_k];
+        let (nc_before, out_before) = run_cold(&bridge, &layers[0], 8, &eids_m8, &ewts_m8);
+        assert_eq!(nc_before, 80);
+        let before_l2: f32 = out_before.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(before_l2 > 1e-3, "expected non-trivial cold MoE output, got L2={before_l2}");
+
+        // Round 1 rebalance: promote upper-half experts [256, 300, 400, 511] + lower-half [40, 255] to hot,
+        // demoting 6 initial hot experts (< 35) into their old cold slots!
+        let mut hist = vec![0u32; n_expert];
+        let promoted = [40usize, 255, 256, 300, 400, 511];
+        for &e in &promoted {
+            hist[e] += 1000;
+        }
+        {
+            let hb = layers[0].hybrid_cold.as_ref().unwrap().expert_hist_cuda.as_ref().unwrap();
+            cuda_check(unsafe { fc_memcpy_h2d(hb.ptr, hist.as_ptr() as *const c_void, hist.len() * 4) }, "e2e hist r1");
+        }
+        let (sw1, _) = bridge.rebalance_experts(&mut layers, stream, 12);
+        assert!(sw1 >= promoted.len(), "expected >= {} swaps, got {sw1}", promoted.len());
+
+        // Immediately run M=8 verify AND M=32 prefill mixing swapped lower-half (< 35, now cold!) AND
+        // swapped upper-half (>= 256, now hot!) + remaining cold upper-half experts!
+        // On 39e3f57, this exact batch aliased cold slots and caused the Radeon TCP read fault!
+        let demoted_ids: Vec<i32> = {
+            let map = &layers[0].hybrid_cold.as_ref().unwrap().expert_map_host;
+            (0..n_hot).filter(|&e| map[e] < 0).map(|e| e as i32).collect()
+        };
+        assert_eq!(demoted_ids.len(), promoted.len());
+        let mut eids_mix8 = Vec::with_capacity(8 * top_k);
+        for tok in 0..8 {
+            // Mix demoted lower-half experts, newly promoted upper-half experts, and untouched cold experts
+            for k in 0..top_k {
+                let eid = match k {
+                    0..=3 => demoted_ids[(tok + k) % demoted_ids.len()],
+                    4..=6 => promoted[(tok + k) % promoted.len()] as i32,
+                    7 => 257 + (tok as i32),
+                    8 => 350 + (tok as i32),
+                    _ => 500 + (tok as i32),
+                };
+                eids_mix8.push(eid);
+            }
+        }
+        let (_nc_mix8, _out_mix8) = run_cold(&bridge, &layers[0], 8, &eids_mix8, &ewts_m8);
+
+        let mut eids_pf32 = Vec::with_capacity(32 * top_k);
+        for tok in 0..32 {
+            for k in 0..top_k {
+                let eid = match k {
+                    0..=2 => demoted_ids[(tok + k) % demoted_ids.len()],
+                    3..=4 => promoted[(tok + k) % promoted.len()] as i32,
+                    _ => ((tok * 13 + k * 47 + 250) % n_expert) as i32,
+                };
+                eids_pf32.push(eid);
+            }
+        }
+        let ewts_pf32 = vec![0.1f32; 32 * top_k];
+        let (_nc_pf32, _out_pf32) = run_cold(&bridge, &layers[0], 32, &eids_pf32, &ewts_pf32);
+
+        // Round 2 rebalance: promote the demoted lower-half experts back to hot so `promoted` move BACK to cold
+        // (potentially into different cold slots!), then re-run the original `tracked_cold` M=8 batch and assert
+        // bit-for-bit identical output to `out_before`!
+        for &e in &demoted_ids {
+            hist[e as usize] += 5000;
+        }
+        for e in 0..n_hot {
+            if layers[0].hybrid_cold.as_ref().unwrap().expert_map_host[e] >= 0 {
+                hist[e] += 2500;
+            }
+        }
+        {
+            let hb = layers[0].hybrid_cold.as_ref().unwrap().expert_hist_cuda.as_ref().unwrap();
+            cuda_check(unsafe { fc_memcpy_h2d(hb.ptr, hist.as_ptr() as *const c_void, hist.len() * 4) }, "e2e hist r2");
+        }
+        let (sw2, _) = bridge.rebalance_experts(&mut layers, stream, 12);
+        assert!(sw2 >= promoted.len(), "expected round-2 demotion swaps >= {}, got {sw2}", promoted.len());
+        {
+            let map = &layers[0].hybrid_cold.as_ref().unwrap().expert_map_host;
+            for &e in &tracked_cold {
+                assert!(map[e as usize] < 0, "expected tracked expert {e} back in cold, got {}", map[e as usize]);
+            }
+        }
+        let (nc_after, out_after) = run_cold(&bridge, &layers[0], 8, &eids_m8, &ewts_m8);
+        assert_eq!(nc_after, nc_before);
+        let max_diff = out_before.iter().zip(out_after.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-6,
+            "cold MoE output changed after cross-half round-trip swaps! max_abs_diff={max_diff}"
+        );
+
+        cuda_check(unsafe { fc_stream_destroy(stream) }, "e2e stream_destroy");
+    }
+
+    #[test]
+    #[should_panic(expected = "expert_map_cuda allocated bytes")]
+    fn test_upload_expert_map_rejects_buffer_size_mismatch() {
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cuda_dev: c_int = 0;
+        let n_hot = 35usize;
+        let n_cold = 477usize;
+        let mut map = vec![0i32; n_hot + n_cold];
+        for i in 0..n_hot { map[i] = i as i32; }
+        for i in 0..n_cold { map[n_hot + i] = -((i as i32) + 1); }
+
+        let cold = HybridLayerCold {
+            gate_exps: HipDevBuf { ptr: std::ptr::null_mut(), bytes: 0 },
+            up_exps: HipDevBuf { ptr: std::ptr::null_mut(), bytes: 0 },
+            down_exps: HipDevBuf { ptr: std::ptr::null_mut(), bytes: 0 },
+            expert_map_cuda: DevBuf::alloc(cuda_dev, 256 * 4), // Deliberately undersized for 512 experts!
+            expert_hist_cuda: None,
+            expert_map_host: map,
+            n_hot,
+            n_cold,
+        };
+        cold.upload_expert_map(cuda_dev, "should panic");
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate cold slot")]
+    fn test_validate_expert_map_rejects_duplicate_slot() {
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cuda_dev: c_int = 0;
+        let n_hot = 2usize;
+        let n_cold = 2usize;
+        let map = vec![0i32, 1i32, -1i32, -1i32]; // Duplicate cold slot 0!
+        let cold = HybridLayerCold {
+            gate_exps: HipDevBuf { ptr: std::ptr::null_mut(), bytes: 0 },
+            up_exps: HipDevBuf { ptr: std::ptr::null_mut(), bytes: 0 },
+            down_exps: HipDevBuf { ptr: std::ptr::null_mut(), bytes: 0 },
+            expert_map_cuda: DevBuf::alloc(cuda_dev, std::mem::size_of_val(map.as_slice())),
+            expert_hist_cuda: None,
+            expert_map_host: map,
+            n_hot,
+            n_cold,
+        };
+        cold.validate_expert_map();
+    }
 }

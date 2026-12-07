@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
+#include <csignal>
+#include <mutex>
+#include <unistd.h>
 
 namespace fhc {
 
@@ -154,42 +158,50 @@ __global__ void k_moe_build_groups(
     MoeGroupMeta* __restrict__ meta,
     int M, int top_k
 ) {
-    const int tid = threadIdx.x; // 0..63
-    __shared__ int s_eid_to_u[256];
-    __shared__ int s_cnt[64];
+    const int tid = threadIdx.x; // 0..127
+    __shared__ int s_eid_to_u[512];
+    __shared__ int s_cnt[128];
     __shared__ int s_n_u;
 
-    for (int e = tid; e < 256; e += 64) s_eid_to_u[e] = -1;
+    for (int e = tid; e < 512; e += 128) s_eid_to_u[e] = -1;
     s_cnt[tid] = 0;
     if (tid == 0) s_n_u = 0;
     __syncthreads();
 
     const int total = M * top_k;
     const int eid = (tid < total) ? expert_ids[tid] : -1;
-    if (eid >= 0) {
+    if (eid >= 0 && eid < 512) {
         s_eid_to_u[eid] = 1;
     }
     __syncthreads();
 
-    for (int e = tid; e < 256; e += 64) {
+    for (int e = tid; e < 512; e += 128) {
         if (s_eid_to_u[e] == 1) {
             const int my_u = atomicAdd(&s_n_u, 1);
-            s_eid_to_u[e] = my_u;
-            meta->exp_id[my_u] = e;
+            if (my_u < 128) {
+                s_eid_to_u[e] = my_u;
+                meta->exp_id[my_u] = e;
+            } else {
+                s_eid_to_u[e] = -1;
+            }
         }
     }
     __syncthreads();
 
-    if (eid >= 0) {
+    if (eid >= 0 && eid < 512) {
         const int u = s_eid_to_u[eid];
-        const int c = atomicAdd(&s_cnt[u], 1);
-        meta->toks[u][c] = (uint8_t)(tid / top_k);
-        meta->slots[u][c] = (uint8_t)(tid % top_k);
+        if (u >= 0 && u < 128) {
+            const int c = atomicAdd(&s_cnt[u], 1);
+            if (c < 8) {
+                meta->toks[u][c] = (uint8_t)(tid / top_k);
+                meta->slots[u][c] = (uint8_t)(tid % top_k);
+            }
+        }
     }
     __syncthreads();
 
-    const int n_u = s_n_u;
-    if (tid < n_u) meta->count[tid] = (uint8_t)s_cnt[tid];
+    const int n_u = (s_n_u < 128) ? s_n_u : 128;
+    if (tid < n_u) meta->count[tid] = (uint8_t)(s_cnt[tid] < 8 ? s_cnt[tid] : 8);
     if (tid == 0) meta->n_unique = n_u;
 }
 
@@ -234,22 +246,30 @@ __global__ void k_moe_build_groups_and_stage(
     for (int e = tid; e < 512; e += 256) {
         if (s_eid_to_u[e] == 1) {
             const int my_u = atomicAdd(&s_n_u, 1);
-            s_eid_to_u[e] = my_u;
-            meta->exp_id[my_u] = e;
+            if (my_u < 128) {
+                s_eid_to_u[e] = my_u;
+                meta->exp_id[my_u] = e;
+            } else {
+                s_eid_to_u[e] = -1;
+            }
         }
     }
     __syncthreads();
 
     if (tid < total && eid >= 0 && eid < 512) {
         const int u = s_eid_to_u[eid];
-        const int c = atomicAdd(&s_cnt[u], 1);
-        meta->toks[u][c] = (uint8_t)(tid / top_k);
-        meta->slots[u][c] = (uint8_t)(tid % top_k);
+        if (u >= 0 && u < 128) {
+            const int c = atomicAdd(&s_cnt[u], 1);
+            if (c < 8) {
+                meta->toks[u][c] = (uint8_t)(tid / top_k);
+                meta->slots[u][c] = (uint8_t)(tid % top_k);
+            }
+        }
     }
     __syncthreads();
 
-    const int n_u = s_n_u;
-    if (tid < n_u) meta->count[tid] = (uint8_t)s_cnt[tid];
+    const int n_u = (s_n_u < 128) ? s_n_u : 128;
+    if (tid < n_u) meta->count[tid] = (uint8_t)(s_cnt[tid] < 8 ? s_cnt[tid] : 8);
     if (tid == 0) meta->n_unique = n_u;
 }
 
@@ -1093,11 +1113,11 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
 }
 
 static void* g_fhc_h2d_stage = nullptr;
+static std::mutex g_fhc_stage_mu;
 static constexpr size_t FHC_STAGE_BYTES = 16ULL * 1024 * 1024;
 static hipError_t fhc_staged_h2d(void* dst, const void* src, size_t bytes) {
-    if (bytes <= 256 * 1024) {
-        return hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
-    }
+    if (bytes == 0) return hipSuccess;
+    std::lock_guard<std::mutex> lock(g_fhc_stage_mu);
     if (!g_fhc_h2d_stage) {
         hipError_t se = hipHostMalloc(&g_fhc_h2d_stage, FHC_STAGE_BYTES, hipHostMallocDefault);
         if (se != hipSuccess) return hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
@@ -1111,6 +1131,27 @@ static hipError_t fhc_staged_h2d(void* dst, const void* src, size_t bytes) {
         __builtin_memcpy(g_fhc_h2d_stage, sp + off, chunk);
         hipError_t e = hipMemcpy(dp + off, g_fhc_h2d_stage, chunk, hipMemcpyHostToDevice);
         if (e != hipSuccess) return e;
+        off += chunk;
+    }
+    return hipSuccess;
+}
+
+static hipError_t fhc_staged_d2h(void* dst, const void* src, size_t bytes) {
+    if (bytes == 0) return hipSuccess;
+    std::lock_guard<std::mutex> lock(g_fhc_stage_mu);
+    if (!g_fhc_h2d_stage) {
+        hipError_t se = hipHostMalloc(&g_fhc_h2d_stage, FHC_STAGE_BYTES, hipHostMallocDefault);
+        if (se != hipSuccess) return hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost);
+    }
+    const uint8_t* sp = (const uint8_t*)src;
+    uint8_t* dp = (uint8_t*)dst;
+    size_t off = 0;
+    while (off < bytes) {
+        size_t chunk = bytes - off;
+        if (chunk > FHC_STAGE_BYTES) chunk = FHC_STAGE_BYTES;
+        hipError_t e = hipMemcpy(g_fhc_h2d_stage, sp + off, chunk, hipMemcpyDeviceToHost);
+        if (e != hipSuccess) return e;
+        __builtin_memcpy(dp + off, g_fhc_h2d_stage, chunk);
         off += chunk;
     }
     return hipSuccess;
@@ -1149,6 +1190,83 @@ int fhc_unregister_shared(void* host_ptr) {
     return (int)hipHostUnregister(host_ptr);
 }
 
+#ifndef FERRENCE_HIP_DEBUG_SYNC_DEFAULT
+#define FERRENCE_HIP_DEBUG_SYNC_DEFAULT 0
+#endif
+
+static char g_fhc_active_stage_msg[192] = "";
+static volatile sig_atomic_t g_fhc_in_stage = 0;
+
+static void fhc_sigabrt_stage_handler(int sig) {
+    if (g_fhc_in_stage && g_fhc_active_stage_msg[0] != '\0') {
+        size_t len = 0;
+        while (len < sizeof(g_fhc_active_stage_msg) && g_fhc_active_stage_msg[len] != '\0') ++len;
+        ssize_t unused = ::write(STDERR_FILENO, g_fhc_active_stage_msg, len);
+        (void)unused;
+    }
+    ::raise(sig);
+}
+
+static inline int fhc_debug_sync_level() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = std::getenv("FERRENCE_HIP_DEBUG_SYNC");
+        if (v && v[0] != '\0') {
+            if (v[0] == '2') cached = 2;
+            else if (v[0] == '1' || v[0] == 'y' || v[0] == 'Y') cached = 1;
+            else cached = 0;
+        } else {
+            cached = FERRENCE_HIP_DEBUG_SYNC_DEFAULT;
+        }
+        if (cached > 0) {
+            static std::once_flag once;
+            std::call_once(once, []() {
+                struct sigaction sa;
+                std::memset(&sa, 0, sizeof(sa));
+                sa.sa_handler = fhc_sigabrt_stage_handler;
+                sa.sa_flags = SA_RESETHAND;
+                ::sigaction(SIGABRT, &sa, nullptr);
+            });
+        }
+    }
+    return cached;
+}
+
+static inline int fhc_stage_sync_check(
+    hipStream_t s, const char* stage,
+    int M, int top_k, int n_cold, int gate_type, int up_type, int down_type
+) {
+    const int lvl = fhc_debug_sync_level();
+    if (lvl <= 0) return 0;
+    std::snprintf(
+        g_fhc_active_stage_msg, sizeof(g_fhc_active_stage_msg),
+        "[FHC_DEBUG_SYNC] ABORT during active HIP stage=%s M=%d top_k=%d n_cold=%d dtypes=(%d,%d,%d)\n",
+        stage, M, top_k, n_cold, gate_type, up_type, down_type
+    );
+    g_fhc_in_stage = 1;
+    hipError_t e = hipGetLastError();
+    if (e == hipSuccess) e = hipStreamSynchronize(s);
+    g_fhc_in_stage = 0;
+    if (e != hipSuccess) {
+        std::fprintf(
+            stderr,
+            "[FHC_DEBUG_SYNC] HIP fault at stage=%s M=%d top_k=%d n_cold=%d dtypes=(%d,%d,%d) rc=%d (%s)\n",
+            stage, M, top_k, n_cold, gate_type, up_type, down_type, (int)e, hipGetErrorString(e)
+        );
+        std::fflush(stderr);
+        return (int)e;
+    }
+    if (lvl >= 2) {
+        std::fprintf(
+            stderr,
+            "[FHC_DEBUG_SYNC] OK stage=%s M=%d top_k=%d n_cold=%d dtypes=(%d,%d,%d)\n",
+            stage, M, top_k, n_cold, gate_type, up_type, down_type
+        );
+        std::fflush(stderr);
+    }
+    return 0;
+}
+
 // Launch cold-only MoE on Radeon 8060S asynchronously!
 // Reads qx_hip, cold_ids_hip, cold_wts_hip ZERO-COPY from Strix Halo unified RAM,
 // writes weighted cold expert sum [M, N] FP32 directly into zero-copy out_hip!
@@ -1167,6 +1285,7 @@ int fhc_moe_cold_run_async(
     const size_t urb = fhc::row_bytes(up_type, K);
     const size_t drb = fhc::row_bytes(down_type, inter);
     const size_t qx_u32 = ((size_t)M * (K >> 5) * sizeof(FcBlockQ8_1)) >> 2;
+    int rc = 0;
 
     if (M <= 8) {
         // Fused GTT->cached-VRAM staging + unique-expert grouping (0 extra kernel launches!)
@@ -1175,6 +1294,7 @@ int fhc_moe_cold_run_async(
             fhc::g_st.cids_c, fhc::g_st.cwts_c, (uint32_t*)fhc::g_st.qx_c,
             fhc::g_st.grp, M, top_k, (int)qx_u32
         );
+        if ((rc = fhc_stage_sync_check(s, "verify:build_groups_and_stage", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
         int max_u = (n_cold > 0) ? n_cold : (M * top_k);
         if (max_u > 128) max_u = 128;
@@ -1198,11 +1318,13 @@ int fhc_moe_cold_run_async(
         } else {
             return -2;
         }
+        if ((rc = fhc_stage_sync_check(s, "verify:gate_up_grouped", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
-        const int nb_i = inter >> 5; // 16
+        const int nb_i = inter >> 5;
         fhc::k_quantize_q8_1_xsum16_active<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
             fhc::g_st.moe_h, fhc::g_st.cids_c, fhc::g_st.qh, fhc::g_st.xsum16, nb_i
         );
+        if ((rc = fhc_stage_sync_check(s, "verify:quantize_q8_1_active", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
         dim3 b_dn(32, 4);
         dim3 g_dn(N / 16, max_u);
@@ -1225,19 +1347,25 @@ int fhc_moe_cold_run_async(
         } else {
             return -3;
         }
+        if ((rc = fhc_stage_sync_check(s, "verify:down_grouped_pipe2", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
         fhc::k_reduce_cold_sum<<<dim3((N + 63) / 64, M), 64, 0, s>>>(
             fhc::g_st.tmp_out, fhc::g_st.cids_c, out_hip, top_k, N
         );
+        if ((rc = fhc_stage_sync_check(s, "verify:reduce_cold_sum", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
     } else {
         // Stage qx GTT -> cached VRAM for WMMA_I8 prefill!
         fhc::k_stage_u32<<<32, 256, 0, s>>>((const uint32_t*)qx_hip, (uint32_t*)fhc::g_st.qx_c, qx_u32);
+        if ((rc = fhc_stage_sync_check(s, "prefill:stage_qx", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
         // Zero-spill RDNA 3.5 WMMA_I8 prefill path (M = 9..256)
         fhc::k_pf_build_csr<<<1, 256, 0, s>>>(
             cold_ids_hip, cold_wts_hip,
             fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt,
             M, top_k
         );
+        if ((rc = fhc_stage_sync_check(s, "prefill:build_csr", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
         dim3 g_gu(inter / 64, 512);
         if (gate_type == FC_TYPE_Q4_K) {
             k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
@@ -1255,6 +1383,7 @@ int fhc_moe_cold_run_async(
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
             );
         } else { return -2; }
+        if ((rc = fhc_stage_sync_check(s, "prefill:wmma_gate", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
         if (up_type == FC_TYPE_Q4_K) {
             k_hip_moe_wmma_proj<FC_TYPE_Q4_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
@@ -1272,12 +1401,17 @@ int fhc_moe_cold_run_async(
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
             );
         } else { return -2; }
+        if ((rc = fhc_stage_sync_check(s, "prefill:wmma_up", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
         const int nb_i = inter >> 5;
         fhc::k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
             fhc::g_st.moe_h, fhc::g_st.exp_off, fhc::g_st.qh, nb_i
         );
+        if ((rc = fhc_stage_sync_check(s, "prefill:quantize_q8_1", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
         hipMemsetAsync(out_hip, 0, (size_t)M * N * sizeof(float), s);
+        if ((rc = fhc_stage_sync_check(s, "prefill:memset_out", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
         dim3 g_dn(N / 64, 512);
         if (down_type == FC_TYPE_Q5_K) {
             k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
@@ -1300,6 +1434,7 @@ int fhc_moe_cold_run_async(
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
             );
         } else { return -3; }
+        if ((rc = fhc_stage_sync_check(s, "prefill:wmma_down", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
     }
     return (int)hipGetLastError();
 }
@@ -1310,11 +1445,11 @@ int fhc_sync() {
 }
 
 int fhc_memcpy_d2h(void* host_dst, const void* hip_src, size_t bytes) {
-    return (int)hipMemcpy(host_dst, hip_src, bytes, hipMemcpyDeviceToHost);
+    return (int)fhc_staged_d2h(host_dst, hip_src, bytes);
 }
 
 int fhc_memcpy_h2d(void* hip_dst, const void* host_src, size_t bytes) {
-    return (int)hipMemcpy(hip_dst, host_src, bytes, hipMemcpyHostToDevice);
+    return (int)fhc_staged_h2d(hip_dst, host_src, bytes);
 }
 
 } // extern "C"

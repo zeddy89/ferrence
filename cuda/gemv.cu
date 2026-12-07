@@ -1451,22 +1451,30 @@ __global__ void k_moe_build_groups(
     for (int e = tid; e < 512; e += 128) {
         if (s_eid_to_u[e] == 1) {
             const int my_u = atomicAdd(&s_n_u, 1);
-            s_eid_to_u[e] = my_u;
-            meta->exp_id[my_u] = e;
+            if (my_u < 128) {
+                s_eid_to_u[e] = my_u;
+                meta->exp_id[my_u] = e;
+            } else {
+                s_eid_to_u[e] = -1;
+            }
         }
     }
     __syncthreads();
 
-    if (eid >= 0) {
+    if (eid >= 0 && eid < 512) {
         const int u = s_eid_to_u[eid];
-        const int c = atomicAdd(&s_cnt[u], 1);
-        meta->toks[u][c] = (uint8_t)(tid / top_k);
-        meta->slots[u][c] = (uint8_t)(tid % top_k);
+        if (u >= 0 && u < 128) {
+            const int c = atomicAdd(&s_cnt[u], 1);
+            if (c < 8) {
+                meta->toks[u][c] = (uint8_t)(tid / top_k);
+                meta->slots[u][c] = (uint8_t)(tid % top_k);
+            }
+        }
     }
     __syncthreads();
 
-    const int n_u = s_n_u;
-    if (tid < n_u) meta->count[tid] = (uint8_t)s_cnt[tid];
+    const int n_u = (s_n_u < 128) ? s_n_u : 128;
+    if (tid < n_u) meta->count[tid] = (uint8_t)(s_cnt[tid] < 8 ? s_cnt[tid] : 8);
     if (tid == 0) meta->n_unique = n_u;
 }
 
