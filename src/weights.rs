@@ -339,7 +339,7 @@ impl ModelWeights {
             let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b;
             // Scale VRAM reserve cleanly for max_batch > 256 (+1 MiB per extra batch slot across s0/s1 + prefill ws)
             let extra_mb = max_batch.saturating_sub(256);
-            let reserve = (1050 + extra_mb) * 1024 * 1024;
+            let reserve = (1300 + extra_mb) * 1024 * 1024;
             let avail = free_b.saturating_sub(kv_total + reserve);
             let bytes_per_slot = (total_routed_bytes / hp.n_expert).max(1);
             (avail / bytes_per_slot).min(hp.n_expert)
