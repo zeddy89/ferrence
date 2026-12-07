@@ -816,7 +816,7 @@ pub fn serve(
                 .as_deref()
                 .map(extract_tool_schemas)
                 .unwrap_or_default();
-            let max_tokens = cr.max_completion_tokens.or(cr.max_tokens).unwrap_or(8192);
+            let max_tokens = cr.max_completion_tokens.or(cr.max_tokens).unwrap_or(16384);
             ParsedRequest {
                 prompt,
                 max_tokens,

@@ -267,7 +267,7 @@ pub fn resolve_reasoning_effort(
         Some("low") => "low",
         Some("medium") | Some("high") => "high",
         Some("xhigh") => "xhigh",
-        _ => "high",
+        _ => "low",
     }
 }
 
@@ -769,7 +769,7 @@ mod tests {
 
         let (prompt, thinking_open) = render_qwen4_chat(&msgs, Some(&tools), None, Some(true), None);
         assert!(thinking_open);
-        assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n"));
+        assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n"));
         assert!(prompt.contains("<|im_start|>system\nYou are OpenCode.<|im_end|>\n"));
         assert!(prompt.contains("<|im_start|>assistant\n<think></think><tool_call>\n<function=read_file>\n"));
         assert!(prompt.contains("<parameter=path>\nsrc/main.rs\n</parameter>\n"));
