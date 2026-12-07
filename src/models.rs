@@ -5,6 +5,7 @@ use crate::ffi::{fc_device_count, fc_device_sync, fc_release_prefill_scratch};
 use crate::gguf::{GgufModel, Qwen4HParams};
 use crate::telemetry::{HybridTimingSnapshot, ModelCatalogEntry, HEX_COUNT};
 use crate::tokenizer::BpeTokenizer;
+use crate::vision::VisionEncoder;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ pub struct ModelSpec {
     pub ple: Option<PathBuf>,
     #[serde(default)]
     pub dflash: Option<PathBuf>,
+    #[serde(default)]
+    pub mmproj: Option<PathBuf>,
     #[serde(default)]
     pub draft_vocab: Option<usize>,
     #[serde(default)]
@@ -171,6 +174,7 @@ impl ModelRegistry {
             model: model_path,
             ple,
             dflash,
+            mmproj: None,
             draft_vocab: Some(defaults.draft_vocab),
             expert_profile,
             hot_experts: Some(defaults.hot_experts),
@@ -241,6 +245,7 @@ impl ModelRegistry {
                     max_ctx: m.max_ctx.unwrap_or(self.defaults.max_ctx),
                     status: status.to_string(),
                     has_dflash: m.dflash.is_some(),
+                    has_vision: m.mmproj.is_some(),
                 }
             })
             .collect()
@@ -254,6 +259,7 @@ pub struct LoadedModel {
     pub tok: BpeTokenizer,
     pub eng: Qwen4Engine,
     pub dflash: Option<DFlash2Drafter>,
+    pub vision: Option<VisionEncoder>,
     pub cache: PrefixCache,
     pub verify_m: String,
     pub adapt_gamma: f32,
@@ -394,6 +400,7 @@ impl LoadedModel {
             tok,
             eng,
             dflash,
+            vision: spec.mmproj.as_ref().map(|mp| VisionEncoder::new(spec.model.clone(), mp.clone())),
             cache,
             verify_m,
             adapt_gamma,
@@ -516,7 +523,7 @@ mod tests {
                     aliases: vec!["qwen3.8-flash-next-uncensored".into()],
                     name: Some("Qwen3.8-Flash-Next (177B)".into()),
                     model: PathBuf::from("/tmp/a.gguf"),
-                    ple: None, dflash: None, draft_vocab: None, expert_profile: None,
+                    ple: None, dflash: None, mmproj: None, draft_vocab: None, expert_profile: None,
                     hot_experts: None, max_ctx: None, max_batch: None, kv_quant: None,
                     verify_m: None, adapt_gamma: None, prefix_cache_mb: None,
                     split_layer: None, reverse_stages: None,
@@ -526,7 +533,7 @@ mod tests {
                     aliases: vec!["qwen4-35b-a3b-uncensored".into()],
                     name: Some("Qwen4-35B-A3B Uncensored (Q8_0)".into()),
                     model: PathBuf::from("/tmp/b.gguf"),
-                    ple: None, dflash: None, draft_vocab: Some(98304), expert_profile: None,
+                    ple: None, dflash: None, mmproj: None, draft_vocab: Some(98304), expert_profile: None,
                     hot_experts: None, max_ctx: Some(131072), max_batch: None, kv_quant: None,
                     verify_m: None, adapt_gamma: None, prefix_cache_mb: None,
                     split_layer: None, reverse_stages: None,

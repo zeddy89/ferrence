@@ -109,6 +109,7 @@ pub struct ModelCatalogEntry {
     pub max_ctx: usize,
     pub status: String, // "loaded" | "loading" | "unloaded"
     pub has_dflash: bool,
+    pub has_vision: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -496,6 +497,7 @@ impl TelemetryHandle {
     pub fn set_load_error(&self, err: String, catalog: Vec<ModelCatalogEntry>) {
         let mut g = self.inner.lock().unwrap();
         g.loading_model_id = None;
+        g.active_model_id = catalog.iter().find(|m| m.status == "loaded").map(|m| m.id.clone());
         g.last_error = Some(err);
         g.models = catalog;
         g.state = if g.active_model_id.is_some() { "Idle".into() } else { "Unloaded".into() };

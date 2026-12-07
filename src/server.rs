@@ -9,9 +9,10 @@ const WEB_HTML: &str = include_str!("../web/index.html");
 const WEB_CSS: &str = include_str!("../web/app.css");
 const WEB_JS: &str = include_str!("../web/app.js");
 use crate::tools::{
-    extract_tool_schemas, render_qwen4_chat, ChatMessage, OutgoingToolCall, Qwen4OutputParser,
-    StreamEvent,
+    extract_tool_schemas, render_qwen4_chat_multimodal, split_multimodal_prompt, ChatMessage,
+    OutgoingToolCall, PromptPart, Qwen4OutputParser, StreamEvent,
 };
+use crate::vision::decode_image_source;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -486,6 +487,7 @@ struct ParsedRequest {
     requested_model: Option<String>,
     tool_schemas: crate::tools::ToolSchemas,
     stops: Vec<String>,
+    images: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -514,7 +516,7 @@ fn parse_inference_request(method: &str, path: &str, body: &str) -> std::result:
             .as_ref()
             .and_then(|v| v.get("enable_thinking"))
             .and_then(|v| v.as_bool());
-        let (prompt, thinking_open) = render_qwen4_chat(
+        let (prompt, thinking_open, images) = render_qwen4_chat_multimodal(
             &cr.messages,
             cr.tools.as_deref(),
             cr.tool_choice.as_ref(),
@@ -540,6 +542,7 @@ fn parse_inference_request(method: &str, path: &str, body: &str) -> std::result:
             requested_model: cr.model,
             tool_schemas,
             stops: parse_stop_sequences(cr.stop.as_ref()),
+            images,
         })
     } else if method == "POST" && path == "/v1/completions" {
         let cr: CompletionRequest = serde_json::from_str(body)
@@ -557,6 +560,7 @@ fn parse_inference_request(method: &str, path: &str, body: &str) -> std::result:
             requested_model: cr.model,
             tool_schemas: Default::default(),
             stops: parse_stop_sequences(cr.stop.as_ref()),
+            images: Vec::new(),
         })
     } else {
         Err(("404 Not Found", "not found".into()))
@@ -1069,6 +1073,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                         "owned_by": "ferrence",
                         "display_name": m.name,
                         "max_model_len": m.max_ctx,
+                        "vision": m.has_vision,
                         "status": { "value": m.status }
                     })).collect();
                     let resp = json!({ "object": "list", "data": data });
@@ -1349,7 +1354,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 .as_ref()
                 .and_then(|v| v.get("enable_thinking"))
                 .and_then(|v| v.as_bool());
-            let (prompt, thinking_open) = render_qwen4_chat(
+            let (prompt, thinking_open, images) = render_qwen4_chat_multimodal(
                 &cr.messages,
                 cr.tools.as_deref(),
                 cr.tool_choice.as_ref(),
@@ -1375,6 +1380,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 requested_model: cr.model,
                 tool_schemas,
                 stops: parse_stop_sequences(cr.stop.as_ref()),
+                images,
             }
         } else if method == "POST" && path == "/v1/completions" {
             let cr: CompletionRequest = match serde_json::from_str(&body) {
@@ -1401,6 +1407,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 requested_model: cr.model,
                 tool_schemas: Default::default(),
                 stops: parse_stop_sequences(cr.stop.as_ref()),
+                images: Vec::new(),
             }
         } else {
             write_json(
@@ -1456,6 +1463,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         let eng = &mut loaded.eng;
         let tok = &loaded.tok;
         let mut dflash = loaded.dflash.as_mut();
+        let vision = &mut loaded.vision;
         let prefix_cache = &mut loaded.cache;
         let verify_m = loaded.verify_m.clone();
         let adapt_gamma = loaded.adapt_gamma;
@@ -1471,22 +1479,9 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         req_counter += 1;
         let req_id = format!("chatcmpl-ferrence-{now}-{req_counter}");
 
-        let prompt_ids = tok.encode(&req.prompt);
-        if prompt_ids.is_empty() {
-            write_json(
-                &mut stream,
-                "400 Bad Request",
-                &json!({"error": {"message": "empty prompt", "type": "invalid_request_error"}}).to_string(),
-            );
-            continue;
-        }
-        if prompt_ids.len() >= eng.max_ctx {
-            write_json(
-                &mut stream,
-                "400 Bad Request",
-                &json!({"error": {"message": format!("prompt length {} exceeds max_ctx {}", prompt_ids.len(), eng.max_ctx), "type": "invalid_request_error"}}).to_string(),
-            );
-            continue;
+        enum PrefillSeg {
+            Text(Vec<i32>),
+            Image(std::sync::Arc<crate::vision::EncodedImage>),
         }
 
         let need_logits = req.temp > 1e-5;
@@ -1494,6 +1489,126 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         let short_id = format!("r_{:04}", req_counter);
         let endpoint_tag = if req.is_chat { "chat" } else { "comp" };
         let t_req_total = Instant::now();
+
+        let mut mm_segs: Vec<PrefillSeg> = Vec::new();
+        let mut prompt_ids: Vec<i32> = Vec::new();
+        let prompt_len: usize;
+        if !req.images.is_empty() {
+            let Some(ref mut vis) = vision else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": format!("Model '{}' does not have a vision projector (mmproj) configured. Switch to one of the Qwen4-35B models for image input.", active_model_id), "type": "invalid_request_error"}}).to_string(),
+                );
+                continue;
+            };
+            let mut raw_imgs: Vec<Vec<u8>> = Vec::with_capacity(req.images.len());
+            let mut img_err: Option<String> = None;
+            for (idx, src) in req.images.iter().enumerate() {
+                match decode_image_source(src) {
+                    Ok(bytes) => raw_imgs.push(bytes),
+                    Err(e) => {
+                        img_err = Some(format!("image[{idx}]: {e}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = img_err {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string(),
+                );
+                continue;
+            }
+            let t_vis = Instant::now();
+            let mut encoded_imgs = Vec::with_capacity(raw_imgs.len());
+            for (idx, bytes) in raw_imgs.iter().enumerate() {
+                match vis.encode(bytes) {
+                    Ok(enc) => {
+                        if enc.n_embd != eng.hp.n_embd {
+                            img_err = Some(format!(
+                                "vision mmproj n_embd={} does not match model n_embd={}",
+                                enc.n_embd, eng.hp.n_embd
+                            ));
+                            break;
+                        }
+                        encoded_imgs.push(enc);
+                    }
+                    Err(e) => {
+                        img_err = Some(format!("failed to encode image[{idx}]: {e}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = img_err {
+                tel.push_log("warn", "vision", format!("{short_id}: {e}"));
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string(),
+                );
+                continue;
+            }
+            let vis_ms = t_vis.elapsed().as_secs_f64() * 1000.0;
+            let total_img_toks: usize = encoded_imgs.iter().map(|e| e.n_tokens).sum();
+            tel.push_log(
+                "info",
+                "vision",
+                format!(
+                    "{short_id}: encoded {} image(s) -> {} visual tok in {:.1} ms (Strix Halo ROCm, 0 MiB RTX 4080)",
+                    encoded_imgs.len(),
+                    total_img_toks,
+                    vis_ms
+                ),
+            );
+            let mut tot = 0usize;
+            for part in split_multimodal_prompt(&req.prompt) {
+                match part {
+                    PromptPart::Text(txt) => {
+                        let ids = tok.encode(&txt);
+                        if !ids.is_empty() {
+                            tot += ids.len();
+                            mm_segs.push(PrefillSeg::Text(ids));
+                        }
+                    }
+                    PromptPart::Image(idx) => {
+                        if let Some(enc) = encoded_imgs.get(idx) {
+                            tot += enc.n_tokens;
+                            mm_segs.push(PrefillSeg::Image(enc.clone()));
+                        }
+                    }
+                }
+            }
+            if !matches!(mm_segs.last(), Some(PrefillSeg::Text(_))) {
+                let nl = tok.encode("
+");
+                tot += nl.len();
+                mm_segs.push(PrefillSeg::Text(nl));
+            }
+            prompt_len = tot;
+        } else {
+            prompt_ids = tok.encode(&req.prompt);
+            prompt_len = prompt_ids.len();
+        }
+
+        if prompt_len == 0 {
+            write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({"error": {"message": "empty prompt", "type": "invalid_request_error"}}).to_string(),
+            );
+            continue;
+        }
+        if prompt_len >= eng.max_ctx {
+            write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({"error": {"message": format!("prompt length {} exceeds max_ctx {}", prompt_len, eng.max_ctx), "type": "invalid_request_error"}}).to_string(),
+            );
+            continue;
+        }
+
         let t_pre = Instant::now();
         {
             let mut g = tel.inner.lock().unwrap();
@@ -1503,7 +1618,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 id: short_id.clone(),
                 endpoint: endpoint_tag.into(),
                 model: req_model_name.clone(),
-                prompt_tokens: prompt_ids.len(),
+                prompt_tokens: prompt_len,
                 cached_tokens: 0,
                 output_tokens: 0,
                 max_tokens: req.max_tokens,
@@ -1516,101 +1631,235 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 dflash_verify_ms: 0.0,
                 temp: req.temp,
             });
-            g.ticker_line = format!("{}  server  prefill | {} prompt={} tok", format_hms(), short_id, prompt_ids.len());
+            g.ticker_line = format!(
+                "{}  server  prefill | {} prompt={} tok{}",
+                format_hms(),
+                short_id,
+                prompt_len,
+                if req.images.is_empty() { String::new() } else { format!(" ({} img)", req.images.len()) }
+            );
         }
 
-        // === PHASE 2: PREFIX CACHE PREPARE (Tier 0 live / Tier 1 fast or full / Cold) ===
-        let (cached_len, cache_mode, restore_ms) =
-            prefix_cache.prepare_prefill(eng, dflash.as_deref_mut(), &prompt_ids, use_df);
-        let ckpts = PrefixCache::plan_checkpoints(&prompt_ids, cached_len);
         let mb = eng.max_batch();
-
-        // === PHASE 1+2: CHUNKED PREFILL WITH STRATEGIC AUTO-CHECKPOINTING ===
         let mut next_tok = 0i32;
         let mut prefill_err: Option<String> = None;
+        let (cached_len, cache_mode, restore_ms): (usize, &'static str, f64);
 
-        if use_df {
-            let df = dflash.as_deref_mut().unwrap();
+        if !mm_segs.is_empty() {
+            // === MULTIMODAL PREFILL (3D IMRoPE + PLE image tokens + DFlash2 context tap) ===
+            eng.reset();
+            if let Some(df) = dflash.as_deref_mut() {
+                df.reset();
+            }
+            cached_len = 0;
+            cache_mode = "mm";
+            restore_ms = 0.0;
+
+            let n_segs = mm_segs.len();
             let s1_stream = eng.stage1_stream();
-            let mut off = cached_len;
-            let mut cp_idx = 0usize;
-            while off < prompt_ids.len() {
-                let next_cp = ckpts.get(cp_idx).copied().unwrap_or(prompt_ids.len());
-                let target_end = next_cp.min(prompt_ids.len());
-                let end = (off + mb).min(target_end);
-                let pos0 = eng.pos;
-                if end < prompt_ids.len() {
-                    if let Err(e) = eng.forward_dflash_prefill_only(&prompt_ids[off..end]) {
-                        prefill_err = Some(e.to_string());
-                        break;
-                    }
-                    df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
-                } else {
-                    match eng.forward_dflash_step(&prompt_ids[off..end], false, false) {
-                        Ok(v) => {
-                            next_tok = if need_logits {
-                                let (vals, ids) = eng.extract_prefill_topk();
-                                let probs = build_probs_from_topk(
-                                    &vals,
-                                    &ids,
-                                    eng.hp.n_vocab,
-                                    req.temp,
-                                    req.top_k,
-                                    req.top_p,
-                                )
-                                .unwrap_or_else(|| {
-                                    let full = eng.read_prefill_logits();
-                                    build_probs_from_full_logits(&full, req.temp, req.top_k, req.top_p)
-                                });
-                                sample_from_probs(&probs, &mut rng_state)
-                            } else {
-                                v[0]
-                            };
-                            df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
+            for (si, seg) in mm_segs.iter().enumerate() {
+                let is_last_seg = si + 1 == n_segs;
+                match seg {
+                    PrefillSeg::Image(enc) => {
+                        let rope0 = (eng.pos as i32) - eng.rope_delta;
+                        let mut off = 0usize;
+                        while off < enc.n_tokens {
+                            let end = (off + mb).min(enc.n_tokens);
+                            let chunk_m = end - off;
+                            let mut abs_tyx = Vec::with_capacity(chunk_m * 3);
+                            for t_i in off..end {
+                                if enc.use_mrope {
+                                    abs_tyx.push(rope0 + enc.rel_tyx[t_i * 3]);
+                                    abs_tyx.push(rope0 + enc.rel_tyx[t_i * 3 + 1]);
+                                    abs_tyx.push(rope0 + enc.rel_tyx[t_i * 3 + 2]);
+                                } else {
+                                    let p1d = rope0 + (t_i as i32);
+                                    abs_tyx.push(p1d);
+                                    abs_tyx.push(p1d);
+                                    abs_tyx.push(p1d);
+                                }
+                            }
+                            let embd_slice = &enc.embd[off * enc.n_embd..end * enc.n_embd];
+                            let pos0 = eng.pos;
+                            if let Err(e) = eng.forward_image_chunk(embd_slice, &abs_tyx, use_df) {
+                                prefill_err = Some(e.to_string());
+                                break;
+                            }
+                            if let Some(df) = dflash.as_deref_mut() {
+                                df.inject_context(eng.target_features_ptr(), chunk_m, pos0, s1_stream);
+                            }
+                            off = end;
                         }
-                        Err(e) => {
-                            prefill_err = Some(e.to_string());
+                        if prefill_err.is_some() {
+                            break;
+                        }
+                        eng.rope_delta += (enc.n_tokens as i32) - (enc.n_pos as i32);
+                        eng.has_multimodal = true;
+                    }
+                    PrefillSeg::Text(ids) => {
+                        let mut off = 0usize;
+                        while off < ids.len() {
+                            let end = (off + mb).min(ids.len());
+                            let is_final_chunk = is_last_seg && end == ids.len();
+                            let pos0 = eng.pos;
+                            if use_df {
+                                let df = dflash.as_deref_mut().unwrap();
+                                if !is_final_chunk {
+                                    if let Err(e) = eng.forward_dflash_prefill_only(&ids[off..end]) {
+                                        prefill_err = Some(e.to_string());
+                                        break;
+                                    }
+                                    df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
+                                } else {
+                                    match eng.forward_dflash_step(&ids[off..end], false, false) {
+                                        Ok(v) => {
+                                            next_tok = if need_logits {
+                                                let (vals, tid_arr) = eng.extract_prefill_topk();
+                                                let probs = build_probs_from_topk(
+                                                    &vals,
+                                                    &tid_arr,
+                                                    eng.hp.n_vocab,
+                                                    req.temp,
+                                                    req.top_k,
+                                                    req.top_p,
+                                                )
+                                                .unwrap_or_else(|| {
+                                                    let full = eng.read_prefill_logits();
+                                                    build_probs_from_full_logits(&full, req.temp, req.top_k, req.top_p)
+                                                });
+                                                sample_from_probs(&probs, &mut rng_state)
+                                            } else {
+                                                v[0]
+                                            };
+                                            df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
+                                        }
+                                        Err(e) => {
+                                            prefill_err = Some(e.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if !is_final_chunk {
+                                if let Err(e) = eng.forward_prefill_only(&ids[off..end]) {
+                                    prefill_err = Some(e.to_string());
+                                    break;
+                                }
+                            } else {
+                                match eng.forward(&ids[off..end], need_logits) {
+                                    Ok((gt, lopt)) => {
+                                        next_tok = if let Some(ref l) = lopt {
+                                            sample_logits(l, req.temp, req.top_k, req.top_p, &mut rng_state)
+                                        } else {
+                                            gt
+                                        };
+                                    }
+                                    Err(e) => {
+                                        prefill_err = Some(e.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            off = end;
+                        }
+                        if prefill_err.is_some() {
                             break;
                         }
                     }
-                }
-                off = end;
-                if off == next_cp && cp_idx < ckpts.len() {
-                    prefix_cache.save_snapshot(eng, Some(df));
-                    cp_idx += 1;
                 }
             }
         } else {
-            let mut off = cached_len;
-            let mut cp_idx = 0usize;
-            while off < prompt_ids.len() {
-                let next_cp = ckpts.get(cp_idx).copied().unwrap_or(prompt_ids.len());
-                let target_end = next_cp.min(prompt_ids.len());
-                let end = (off + mb).min(target_end);
-                if end < prompt_ids.len() {
-                    if let Err(e) = eng.forward_prefill_only(&prompt_ids[off..end]) {
-                        prefill_err = Some(e.to_string());
-                        break;
-                    }
-                } else {
-                    match eng.forward(&prompt_ids[off..end], need_logits) {
-                        Ok((gt, lopt)) => {
-                            next_tok = if let Some(ref l) = lopt {
-                                sample_logits(l, req.temp, req.top_k, req.top_p, &mut rng_state)
-                            } else {
-                                gt
-                            };
-                        }
-                        Err(e) => {
+            // === PHASE 2: TEXT-ONLY PREFIX CACHE PREPARE (Tier 0 live / Tier 1 fast or full / Cold) ===
+            let (cl, cm, rm) =
+                prefix_cache.prepare_prefill(eng, dflash.as_deref_mut(), &prompt_ids, use_df);
+            cached_len = cl;
+            cache_mode = cm;
+            restore_ms = rm;
+            let ckpts = PrefixCache::plan_checkpoints(&prompt_ids, cached_len);
+
+            // === PHASE 1+2: CHUNKED PREFILL WITH STRATEGIC AUTO-CHECKPOINTING ===
+            if use_df {
+                let df = dflash.as_deref_mut().unwrap();
+                let s1_stream = eng.stage1_stream();
+                let mut off = cached_len;
+                let mut cp_idx = 0usize;
+                while off < prompt_ids.len() {
+                    let next_cp = ckpts.get(cp_idx).copied().unwrap_or(prompt_ids.len());
+                    let target_end = next_cp.min(prompt_ids.len());
+                    let end = (off + mb).min(target_end);
+                    let pos0 = eng.pos;
+                    if end < prompt_ids.len() {
+                        if let Err(e) = eng.forward_dflash_prefill_only(&prompt_ids[off..end]) {
                             prefill_err = Some(e.to_string());
                             break;
                         }
+                        df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
+                    } else {
+                        match eng.forward_dflash_step(&prompt_ids[off..end], false, false) {
+                            Ok(v) => {
+                                next_tok = if need_logits {
+                                    let (vals, ids) = eng.extract_prefill_topk();
+                                    let probs = build_probs_from_topk(
+                                        &vals,
+                                        &ids,
+                                        eng.hp.n_vocab,
+                                        req.temp,
+                                        req.top_k,
+                                        req.top_p,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        let full = eng.read_prefill_logits();
+                                        build_probs_from_full_logits(&full, req.temp, req.top_k, req.top_p)
+                                    });
+                                    sample_from_probs(&probs, &mut rng_state)
+                                } else {
+                                    v[0]
+                                };
+                                df.inject_context(eng.target_features_ptr(), end - off, pos0, s1_stream);
+                            }
+                            Err(e) => {
+                                prefill_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    off = end;
+                    if off == next_cp && cp_idx < ckpts.len() {
+                        prefix_cache.save_snapshot(eng, Some(df));
+                        cp_idx += 1;
                     }
                 }
-                off = end;
-                if off == next_cp && cp_idx < ckpts.len() {
-                    prefix_cache.save_snapshot(eng, None);
-                    cp_idx += 1;
+            } else {
+                let mut off = cached_len;
+                let mut cp_idx = 0usize;
+                while off < prompt_ids.len() {
+                    let next_cp = ckpts.get(cp_idx).copied().unwrap_or(prompt_ids.len());
+                    let target_end = next_cp.min(prompt_ids.len());
+                    let end = (off + mb).min(target_end);
+                    if end < prompt_ids.len() {
+                        if let Err(e) = eng.forward_prefill_only(&prompt_ids[off..end]) {
+                            prefill_err = Some(e.to_string());
+                            break;
+                        }
+                    } else {
+                        match eng.forward(&prompt_ids[off..end], need_logits) {
+                            Ok((gt, lopt)) => {
+                                next_tok = if let Some(ref l) = lopt {
+                                    sample_logits(l, req.temp, req.top_k, req.top_p, &mut rng_state)
+                                } else {
+                                    gt
+                                };
+                            }
+                            Err(e) => {
+                                prefill_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    off = end;
+                    if off == next_cp && cp_idx < ckpts.len() {
+                        prefix_cache.save_snapshot(eng, None);
+                        cp_idx += 1;
+                    }
                 }
             }
         }
@@ -1631,7 +1880,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         }
 
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-        let prefilled_n = prompt_ids.len() - cached_len;
+        let prefilled_n = prompt_len - cached_len;
 
         if req.is_stream {
             let _ = stream.write_all(
@@ -1661,7 +1910,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             if pre_tps > g.pending_prefill_peak { g.pending_prefill_peak = pre_tps; }
             if pre_tps > g.best_prefill_tps { g.best_prefill_tps = pre_tps; }
             g.time_reading_s += pre_s;
-            g.prompt_tokens_total += prompt_ids.len() as u64;
+            g.prompt_tokens_total += prompt_len as u64;
             g.reused_from_cache_total += cached_len as u64;
             g.prefix_cache.entries = prefix_cache.entry_count();
             g.prefix_cache.used_mb = prefix_cache.total_mb();
@@ -1755,6 +2004,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 // Continuous 2-slot batching (C2): opportunistically admit a queued same-model request into Slot 1!
                 if slot1.is_none()
                     && runtime_c2_batch
+                    && !eng.has_multimodal
                     && pending_cmds.is_empty()
                     && eng.pos + 16 <= half_ctx
                 {
@@ -1769,6 +2019,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                                         };
                                         let p1_ids = tok.encode(&req1.prompt);
                                         if same_model
+                                            && req1.images.is_empty()
                                             && !p1_ids.is_empty()
                                             && p1_ids.len() + 16 <= half_ctx
                                             && eng.ensure_c2_slot()
@@ -2276,9 +2527,9 @@ Connection: close
         };
 
         let usage = Usage {
-            prompt_tokens: prompt_ids.len(),
+            prompt_tokens: prompt_len,
             completion_tokens: gen_count,
-            total_tokens: prompt_ids.len() + gen_count,
+            total_tokens: prompt_len + gen_count,
             prompt_tokens_details: PromptTokensDetails {
                 cached_tokens: cached_len,
             },
@@ -2297,7 +2548,7 @@ Connection: close
             id: short_id.clone(),
             finish_reason: finish_reason.to_string(),
             endpoint: endpoint_tag.to_string(),
-            prompt_tokens: prompt_ids.len(),
+            prompt_tokens: prompt_len,
             cached_tokens: cached_len,
             output_tokens: gen_count,
             decode_tps: tps,
@@ -2333,7 +2584,7 @@ Connection: close
             "server",
             format!(
                 "{} {} | prompt={} (cached={} {}) | gen={} {:.1}t/s{} | {:.1}s ({})",
-                short_id, endpoint_tag, prompt_ids.len(), cached_len, cache_mode, gen_count, tps, acc_str, dur_s, finish_reason
+                short_id, endpoint_tag, prompt_len, cached_len, cache_mode, gen_count, tps, acc_str, dur_s, finish_reason
             ),
         );
         println!(
@@ -2341,7 +2592,7 @@ Connection: close
             if use_df { " DFlash2" } else { "" },
             method,
             path,
-            prompt_ids.len(),
+            prompt_len,
             cached_len,
             cache_mode,
             restore_ms,

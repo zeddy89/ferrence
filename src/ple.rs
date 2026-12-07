@@ -31,6 +31,70 @@ pub fn dequant_bf16_row(src: &[u8], dst: &mut [f32]) {
 }
 
 #[inline]
+pub fn dequant_q4_0_row(src: &[u8], dst: &mut [f32]) {
+    let k = dst.len();
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    for b in 0..nb {
+        let blk = &src[b * 18..(b + 1) * 18];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs = &blk[2..18];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let x0 = ((qs[j] & 0x0F) as i32) - 8;
+            let x1 = ((qs[j] >> 4) as i32) - 8;
+            out[j] = d * (x0 as f32);
+            out[j + 16] = d * (x1 as f32);
+        }
+    }
+}
+
+#[inline]
+pub fn dequant_q5_0_row(src: &[u8], dst: &mut [f32]) {
+    let k = dst.len();
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    for b in 0..nb {
+        let blk = &src[b * 22..(b + 1) * 22];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let qs = &blk[6..22];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as i32;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as i32;
+            let x0 = (((qs[j] & 0x0F) as i32) | xh0) - 16;
+            let x1 = (((qs[j] >> 4) as i32) | xh1) - 16;
+            out[j] = d * (x0 as f32);
+            out[j + 16] = d * (x1 as f32);
+        }
+    }
+}
+
+#[inline]
+pub fn dequant_q5_1_row(src: &[u8], dst: &mut [f32]) {
+    let k = dst.len();
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    for b in 0..nb {
+        let blk = &src[b * 24..(b + 1) * 24];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let m = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let qs = &blk[8..24];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as i32;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as i32;
+            let x0 = ((qs[j] & 0x0F) as i32) | xh0;
+            let x1 = ((qs[j] >> 4) as i32) | xh1;
+            out[j] = d * (x0 as f32) + m;
+            out[j + 16] = d * (x1 as f32) + m;
+        }
+    }
+}
+
+#[inline]
 pub fn dequant_q8_0_row(src: &[u8], dst: &mut [f32]) {
     let k = dst.len();
     debug_assert_eq!(k % 32, 0);
@@ -99,6 +163,9 @@ pub fn gather_ple_embeddings(
                 let dst_slice = &mut tok_out[h_i * head_dim..(h_i + 1) * head_dim];
                 match info.dtype {
                     GgmlType::Iq4Nl => dequant_iq4_nl_row(row_slice, dst_slice),
+                    GgmlType::Q4_0 => dequant_q4_0_row(row_slice, dst_slice),
+                    GgmlType::Q5_0 => dequant_q5_0_row(row_slice, dst_slice),
+                    GgmlType::Q5_1 => dequant_q5_1_row(row_slice, dst_slice),
                     GgmlType::Q8_0 => dequant_q8_0_row(row_slice, dst_slice),
                     GgmlType::Bf16 => dequant_bf16_row(row_slice, dst_slice),
                     GgmlType::F16 => {
@@ -122,4 +189,28 @@ pub fn gather_ple_embeddings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_dequant_q5_0_exact() {
+        let mut blk = [0u8; 22];
+        let d = f16::from_f32(0.5).to_le_bytes();
+        blk[0] = d[0]; blk[1] = d[1];
+        // Set high bits for idx 0 (bit 0) and idx 17 (bit 17 -> j=1, bit 1+16=17)
+        let qh: u32 = (1u32 << 0) | (1u32 << 17);
+        blk[2..6].copy_from_slice(&qh.to_le_bytes());
+        // j=0: lo=5 (+16 => 21, -16 => +5), hi=3 (+0 => 3, -16 => -13)
+        blk[6] = 0x35;
+        // j=1: lo=0 (+0 => 0, -16 => -16), hi=2 (+16 => 18, -16 => +2)
+        blk[7] = 0x20;
+        let mut out = [0.0f32; 32];
+        dequant_q5_0_row(&blk, &mut out);
+        assert_eq!(out[0], 2.5);
+        assert_eq!(out[16], -6.5);
+        assert_eq!(out[1], -8.0);
+        assert_eq!(out[17], 1.0);
+    }
 }

@@ -53,7 +53,7 @@ impl PrefixCache {
 
     /// Save the current engine (and optional DFlash2) state at `eng.pos` into the LRU.
     pub fn save_snapshot(&mut self, eng: &Qwen4Engine, df: Option<&DFlash2Drafter>) {
-        if !self.is_enabled() || eng.pos < 32 {
+        if !self.is_enabled() || eng.pos < 32 || eng.has_multimodal {
             return;
         }
         let toks = &eng.history_tokens[..eng.pos];
@@ -125,7 +125,7 @@ impl PrefixCache {
         }
 
         // Tier 0 (0.0 ms): live GPU state is already a strict prefix of prompt_ids!
-        if eng.pos > 0
+        if eng.pos > 0 && !eng.has_multimodal
             && eng.pos < prompt_ids.len()
             && eng.history_tokens.len() >= eng.pos
             && prompt_ids[..eng.pos] == eng.history_tokens[..eng.pos]

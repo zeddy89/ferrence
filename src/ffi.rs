@@ -380,6 +380,30 @@ extern "C" {
         m: c_int, pos_start: c_int, n_head: c_int, n_head_kv: c_int, head_dim: c_int,
         rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_embed_from_f32_hc(
+        embd_f32: *const f32, res_hc: *mut f32,
+        m: c_int, embd: c_int, hc: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_prep_qk_store_kv_mrope(
+        q_full: *const f32, k_in: *const f32, v_in: *const f32,
+        q_norm: *const f32, k_norm: *const f32,
+        q_out: *mut f32, gate_out: *mut f32,
+        k_cache_f16: *mut c_void, v_cache_f16: *mut c_void,
+        m: c_int, pos_start: c_int, rope_pos_start: c_int,
+        mrope_tyx: *const i32, sect_h: c_int, sect_w: c_int,
+        n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_prep_qk_store_kv_mrope_q8(
+        q_full: *const f32, k_in: *const f32, v_in: *const f32,
+        q_norm: *const f32, k_norm: *const f32,
+        q_out: *mut f32, gate_out: *mut f32,
+        k_cache_q8: *mut c_void, v_cache_q8: *mut c_void,
+        m: c_int, pos_start: c_int, rope_pos_start: c_int,
+        mrope_tyx: *const i32, sect_h: c_int, sect_w: c_int,
+        n_head: c_int, n_head_kv: c_int, head_dim: c_int,
+        rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void,
+    ) -> c_int;
     pub fn fc_attn_prep_qk_store_kv_dpos_m_q8(
         q_full: *const f32, k_in: *const f32, v_in: *const f32,
         q_norm: *const f32, k_norm: *const f32,

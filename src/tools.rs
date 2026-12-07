@@ -79,7 +79,79 @@ pub fn extract_tool_schemas(tools: &[Value]) -> ToolSchemas {
     schemas
 }
 
-fn render_content_value(content: Option<&Value>) -> String {
+pub const IMAGE_PLACEHOLDER_PREFIX: &str = "\u{E000}FERRENCE_IMG_";
+pub const IMAGE_PLACEHOLDER_SUFFIX: &str = "\u{E001}";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptPart {
+    Text(String),
+    Image(usize),
+}
+
+/// Split a rendered prompt containing `IMAGE_PLACEHOLDER_PREFIX<idx>IMAGE_PLACEHOLDER_SUFFIX`
+/// into ordered text and image segments.
+pub fn split_multimodal_prompt(prompt: &str) -> Vec<PromptPart> {
+    let mut parts = Vec::new();
+    let mut rest = prompt;
+    while let Some(start) = rest.find(IMAGE_PLACEHOLDER_PREFIX) {
+        if start > 0 {
+            parts.push(PromptPart::Text(rest[..start].to_string()));
+        }
+        let after_prefix = &rest[start + IMAGE_PLACEHOLDER_PREFIX.len()..];
+        if let Some(end) = after_prefix.find(IMAGE_PLACEHOLDER_SUFFIX) {
+            if let Ok(idx) = after_prefix[..end].parse::<usize>() {
+                parts.push(PromptPart::Image(idx));
+            }
+            rest = &after_prefix[end + IMAGE_PLACEHOLDER_SUFFIX.len()..];
+        } else {
+            parts.push(PromptPart::Text(rest[start..].to_string()));
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        parts.push(PromptPart::Text(rest.to_string()));
+    }
+    parts
+}
+
+fn extract_image_url_from_obj(obj: &Map<String, Value>) -> Option<String> {
+    // OpenAI style: {"type":"image_url","image_url":{"url":"data:..."}} or {"image_url":"data:..."}
+    if let Some(iu) = obj.get("image_url") {
+        if let Some(u) = iu.as_str() {
+            return Some(u.to_string());
+        }
+        if let Some(u) = iu.get("url").and_then(|v| v.as_str()) {
+            return Some(u.to_string());
+        }
+    }
+    // Anthropic style: {"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}
+    if let Some(src) = obj.get("source").and_then(|v| v.as_object()) {
+        if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
+            let media = src
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/png");
+            if data.starts_with("data:") {
+                return Some(data.to_string());
+            }
+            return Some(format!("data:{media};base64,{data}"));
+        }
+        if let Some(u) = src.get("url").and_then(|v| v.as_str()) {
+            return Some(u.to_string());
+        }
+    }
+    // Direct url/data fields on {"type":"image", ...}
+    if let Some(u) = obj.get("url").and_then(|v| v.as_str()) {
+        return Some(u.to_string());
+    }
+    if let Some(d) = obj.get("data").and_then(|v| v.as_str()) {
+        return Some(d.to_string());
+    }
+    None
+}
+
+fn render_content_value(content: Option<&Value>, images: &mut Vec<String>) -> String {
     match content {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -90,13 +162,23 @@ fn render_content_value(content: Option<&Value>) -> String {
                     out.push_str(s);
                 } else if let Some(obj) = item.as_object() {
                     match obj.get("type").and_then(|t| t.as_str()) {
-                        Some("text") | None => {
+                        Some("text") | Some("input_text") | None => {
                             if let Some(t) = obj.get("text").and_then(|x| x.as_str()) {
                                 out.push_str(t);
                             }
                         }
-                        Some("image") | Some("image_url") => {
-                            out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                        Some("image") | Some("image_url") | Some("input_image") => {
+                            if let Some(url) = extract_image_url_from_obj(obj) {
+                                let idx = images.len();
+                                images.push(url);
+                                out.push_str("<|vision_start|>");
+                                out.push_str(IMAGE_PLACEHOLDER_PREFIX);
+                                out.push_str(&idx.to_string());
+                                out.push_str(IMAGE_PLACEHOLDER_SUFFIX);
+                                out.push_str("<|vision_end|>");
+                            } else {
+                                out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                            }
                         }
                         Some("video") | Some("video_url") => {
                             out.push_str("<|vision_start|><|video_pad|><|vision_end|>");
@@ -281,6 +363,18 @@ pub fn render_qwen4_chat(
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
 ) -> (String, bool) {
+    let (p, t, _) = render_qwen4_chat_multimodal(messages, tools, tool_choice, enable_thinking, reasoning_effort);
+    (p, t)
+}
+
+pub fn render_qwen4_chat_multimodal(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> (String, bool, Vec<String>) {
+    let mut images: Vec<String> = Vec::new();
     let effort = resolve_reasoning_effort(enable_thinking, reasoning_effort);
     let tools_active = tools
         .filter(|t| !t.is_empty())
@@ -310,7 +404,7 @@ pub fn render_qwen4_chat(
                 out.push_str("<|im_start|>");
                 out.push_str(role);
                 out.push('\n');
-                out.push_str(&render_content_value(msg.content.as_ref()));
+                out.push_str(&render_content_value(msg.content.as_ref(), &mut images));
                 out.push_str("<|im_end|>\n");
             }
             "assistant" => {
@@ -321,7 +415,7 @@ pub fn render_qwen4_chat(
                 } else {
                     String::new()
                 };
-                let content = render_content_value(msg.content.as_ref());
+                let content = render_content_value(msg.content.as_ref(), &mut images);
                 out.push_str("<|im_start|>assistant\n<think>");
                 out.push_str(reasoning.trim());
                 out.push_str("</think>");
@@ -335,14 +429,14 @@ pub fn render_qwen4_chat(
             }
             "tool" => {
                 out.push_str("<|im_start|>tool\n");
-                out.push_str(&render_content_value(msg.content.as_ref()));
+                out.push_str(&render_content_value(msg.content.as_ref(), &mut images));
                 out.push_str("\n<|im_end|>\n");
             }
             other => {
                 out.push_str("<|im_start|>");
                 out.push_str(other);
                 out.push('\n');
-                out.push_str(&render_content_value(msg.content.as_ref()));
+                out.push_str(&render_content_value(msg.content.as_ref(), &mut images));
                 out.push_str("<|im_end|>\n");
             }
         }
@@ -356,7 +450,7 @@ pub fn render_qwen4_chat(
     } else {
         true
     };
-    (out, thinking_open)
+    (out, thinking_open, images)
 }
 
 fn coerce_param_value(raw: &str, expected_type: Option<&str>) -> Value {
@@ -828,5 +922,34 @@ mod tests {
         let a1: Value = serde_json::from_str(&p.tool_calls[1].function.arguments).unwrap();
         assert_eq!(a1["path"], json!("bar.rs"));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::ToolCall { index: 1, .. })));
+    }
+
+    #[test]
+    fn test_multimodal_image_url_extraction_and_split() {
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: Some(serde_json::json!([
+                {"type": "text", "text": "Compare "},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": " and "},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "BBBB"}},
+                {"type": "text", "text": "."}
+            ])),
+            reasoning_content: None,
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        let (prompt, _, imgs) = render_qwen4_chat_multimodal(&msgs, None, None, Some(false), None);
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0], "data:image/png;base64,AAAA");
+        assert_eq!(imgs[1], "data:image/jpeg;base64,BBBB");
+        let parts = split_multimodal_prompt(&prompt);
+        let img_indices: Vec<usize> = parts.iter().filter_map(|p| match p {
+            PromptPart::Image(i) => Some(*i),
+            _ => None,
+        }).collect();
+        assert_eq!(img_indices, vec![0, 1]);
+        assert!(prompt.contains("<|vision_start|>") && prompt.contains("<|vision_end|>"));
     }
 }

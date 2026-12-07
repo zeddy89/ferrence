@@ -11,6 +11,7 @@ mod server;
 mod telemetry;
 mod tokenizer;
 mod tools;
+mod vision;
 mod weights;
 
 use anyhow::Result;

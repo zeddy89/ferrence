@@ -53,6 +53,7 @@ struct StageScratch {
     // Input / Output
     tok_ids: DevBuf,
     d_pos: DevBuf,
+    mrope_tyx: DevBuf,
     logits: Option<DevBuf>,
     argmax_out: Option<DevBuf>,
 }
@@ -109,7 +110,8 @@ impl StageScratch {
             qx_cur: DevBuf::alloc(dev, m * (hp.n_embd / 32) * 36),
             qh_moe: DevBuf::alloc(dev, m * hp.n_expert_used * (hp.n_ff_exp / 32) * 36),
             tok_ids: f(m),
-            d_pos: f(1),
+            d_pos: f(2),
+            mrope_tyx: f(m * 3),
             logits: if is_stage1 { Some(f(hp.n_vocab)) } else { None },
             argmax_out: if is_stage1 { Some(f(1)) } else { None },
         }
@@ -241,6 +243,8 @@ pub struct Qwen4Engine {
     pub use_graphs: bool,
     pub history_tokens: Vec<i32>,
     pub pos: usize,
+    pub rope_delta: i32,
+    pub has_multimodal: bool,
     pub max_ctx: usize,
     pub kv_q8: bool,
     pub verify: Option<VerifyRollbackBufs>,
@@ -428,6 +432,7 @@ impl Qwen4Engine {
         let ple_host_buf = PinnedHostBuf::alloc(max_batch * hp.n_embd * 4);
         let tok_host_buf = PinnedHostBuf::alloc(max_batch * 4);
         let pos_host_buf = PinnedHostBuf::alloc(16);
+        unsafe { std::ptr::write_bytes(pos_host_buf.ptr, 0, 16); }
         let next_tok_host_buf = PinnedHostBuf::alloc(16);
         let topk_bytes = 8 * TOPK_CANDIDATES * 4;
         let topk_vals_dev = DevBuf::alloc(weights.stage1_dev, topk_bytes);
@@ -460,6 +465,8 @@ impl Qwen4Engine {
             use_graphs,
             history_tokens: Vec::with_capacity(max_ctx),
             pos: 0,
+            rope_delta: 0,
+            has_multimodal: false,
             max_ctx,
             kv_q8,
             verify: None,
@@ -486,7 +493,7 @@ impl Qwen4Engine {
         cuda_check(unsafe { fc_stream_begin_capture(self.s0.stream) }, "begin_cap s0");
         unsafe {
             cuda_check(fc_memcpy_h2d_async(self.s0.tok_ids.ptr, self.tok_host_buf.ptr, 4, self.s0.stream), "cap h2d tok");
-            cuda_check(fc_memcpy_h2d_async(self.s0.d_pos.ptr, self.pos_host_buf.ptr, 4, self.s0.stream), "cap h2d pos0");
+            cuda_check(fc_memcpy_h2d_async(self.s0.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s0.stream), "cap h2d pos0");
             if self.hp.ple_layer.is_some() {
                 cuda_check(fc_memcpy_h2d_async(self.s0.ple_emb.ptr, self.ple_host_buf.ptr, self.hp.n_embd * 4, self.s0.stream), "cap h2d ple");
             }
@@ -525,7 +532,7 @@ impl Qwen4Engine {
             } else {
                 cuda_check(fc_memcpy_h2d_async(self.s1.res_hc.ptr, self.hop_buf.ptr, hop_bytes, self.s1.stream), "cap hop h2d");
             }
-            cuda_check(fc_memcpy_h2d_async(self.s1.d_pos.ptr, self.pos_host_buf.ptr, 4, self.s1.stream), "cap h2d pos1");
+            cuda_check(fc_memcpy_h2d_async(self.s1.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s1.stream), "cap h2d pos1");
         }
         for il in self.weights.split_layer..self.hp.n_layer {
             let skip_in = il > self.weights.split_layer;
@@ -571,6 +578,8 @@ impl Qwen4Engine {
         }
         self.history_tokens.clear();
         self.pos = 0;
+        self.rope_delta = 0;
+        self.has_multimodal = false;
         cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "set_dev s0");
         cuda_check(unsafe { fc_memset(self.gdn_pool_s0.ptr, 0, self.gdn_pool_s0.bytes) }, "reset gdn_pool_s0");
         cuda_check(unsafe { fc_set_device(self.weights.stage1_dev) }, "set_dev s1");
@@ -772,7 +781,30 @@ impl Qwen4Engine {
         hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
         Self::run_layer_inner_c2(
-            s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, None,
+            s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, None, None,
+            #[cfg(feature = "hybrid")]
+            hybrid,
+        );
+    }
+
+    fn run_layer_inner_rope(
+        s: &StageScratch,
+        hp: &Qwen4HParams,
+        lw: &LayerWeights,
+        st: &LayerState,
+        ple_conv_state: Option<&DevBuf>,
+        m: c_int,
+        pos_start: c_int,
+        use_dpos: bool,
+        gdn_rec: Option<GdnVerifyRec>,
+        skip_attn_norm: bool,
+        next_hc_norm: Option<*const f32>,
+        rope_override: Option<(c_int, *const i32)>,
+        #[cfg(feature = "hybrid")]
+        hybrid: Option<&crate::hybrid::HybridBridge>,
+    ) {
+        Self::run_layer_inner_c2(
+            s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, None, rope_override,
             #[cfg(feature = "hybrid")]
             hybrid,
         );
@@ -791,6 +823,7 @@ impl Qwen4Engine {
         skip_attn_norm: bool,
         next_hc_norm: Option<*const f32>,
         c2_split: Option<C2Split>,
+        rope_override: Option<(c_int, *const i32)>,
         #[cfg(feature = "hybrid")]
         hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
@@ -1046,13 +1079,25 @@ impl Qwen4Engine {
                         }
                     } else {
                         if use_kv_q8 {
-                            cuda_check(fc_attn_prep_qk_store_kv_q8(
-                                s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
-                                aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
-                                s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
-                                k_cache.ptr, v_cache.ptr,
-                                m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
-                            ), "attn_prep_q8");
+                            if let Some((rope_pos_start, mrope_tyx)) = rope_override {
+                                cuda_check(fc_attn_prep_qk_store_kv_mrope_q8(
+                                    s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                    aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                    s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    m, pos_start, rope_pos_start, mrope_tyx,
+                                    hp.rope_sections[1] as c_int, hp.rope_sections[2] as c_int,
+                                    nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                                ), "attn_prep_mrope_q8");
+                            } else {
+                                cuda_check(fc_attn_prep_qk_store_kv_q8(
+                                    s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                    aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                    s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                                ), "attn_prep_q8");
+                            }
                             if aw.attn_output.dt() == 8 && m < 16 {
                                 cuda_check(fc_attn_gqa_causal_gated_q8_1_kvq8(
                                     s.q_rot.as_f32(), s.attn_gate.as_f32(),
@@ -1069,13 +1114,25 @@ impl Qwen4Engine {
                                 ), "attn_gqa_kvq8");
                             }
                         } else {
-                            cuda_check(fc_attn_prep_qk_store_kv(
-                                s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
-                                aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
-                                s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
-                                k_cache.ptr, v_cache.ptr,
-                                m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
-                            ), "attn_prep");
+                            if let Some((rope_pos_start, mrope_tyx)) = rope_override {
+                                cuda_check(fc_attn_prep_qk_store_kv_mrope(
+                                    s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                    aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                    s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    m, pos_start, rope_pos_start, mrope_tyx,
+                                    hp.rope_sections[1] as c_int, hp.rope_sections[2] as c_int,
+                                    nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                                ), "attn_prep_mrope");
+                            } else {
+                                cuda_check(fc_attn_prep_qk_store_kv(
+                                    s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
+                                    aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                    s.q_rot.as_f32_mut(), s.attn_gate.as_f32_mut(),
+                                    k_cache.ptr, v_cache.ptr,
+                                    m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                                ), "attn_prep");
+                            }
                             if aw.attn_output.dt() == 8 && m < 16 {
                                 cuda_check(fc_attn_gqa_causal_gated_q8_1(
                                     s.q_rot.as_f32(), s.attn_gate.as_f32(),
@@ -1353,6 +1410,7 @@ impl Qwen4Engine {
             unsafe {
                 *(self.tok_host_buf.ptr as *mut i32) = tokens[0];
                 *(self.pos_host_buf.ptr as *mut i32) = self.pos as i32;
+                *(self.pos_host_buf.ptr as *mut i32).add(1) = self.rope_delta;
                 cuda_check(fc_set_device(self.weights.stage0_dev), "g set s0");
                 if !self.hop_ev.is_null() {
                     cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "g ev rec s1->s0");
@@ -1402,9 +1460,10 @@ impl Qwen4Engine {
             let next_w = if il + 1 < self.weights.split_layer && self.hp.ple_layer != Some(il + 1) {
                 Some(self.weights.layers[il + 1].hc_attn_norm.f32_ptr())
             } else { None };
-            Self::run_layer_inner(
+            let rope_ov = if self.rope_delta != 0 { Some((pos_start - self.rope_delta, std::ptr::null())) } else { None };
+            Self::run_layer_inner_rope(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w,
+                self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w, rope_ov,
                 #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
         }
@@ -1430,9 +1489,10 @@ impl Qwen4Engine {
             } else if m == 1 {
                 Some(self.weights.output_hc_norm.f32_ptr())
             } else { None };
-            Self::run_layer_inner(
+            let rope_ov = if self.rope_delta != 0 { Some((pos_start - self.rope_delta, std::ptr::null())) } else { None };
+            Self::run_layer_inner_rope(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                None, m_i, pos_start, false, None, skip_in, next_w,
+                None, m_i, pos_start, false, None, skip_in, next_w, rope_ov,
                 #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
         }
@@ -1597,7 +1657,7 @@ impl Qwen4Engine {
                 }
                 // V5D zero-copy: split conv_silu writes speculative conv_state directly to conv_snaps!
                 cuda_check(fc_memcpy_h2d_async(self.s0.tok_ids.ptr, self.tok_host_buf.ptr, m * 4, self.s0.stream), "v8 h2d tok");
-                cuda_check(fc_memcpy_h2d_async(self.s0.d_pos.ptr, self.pos_host_buf.ptr, 4, self.s0.stream), "v8 h2d pos0");
+                cuda_check(fc_memcpy_h2d_async(self.s0.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s0.stream), "v8 h2d pos0");
                 if self.hp.ple_layer.is_some() {
                     cuda_check(fc_memcpy_h2d_async(self.s0.ple_emb.ptr, self.ple_host_buf.ptr, m * self.hp.n_embd * 4, self.s0.stream), "v8 h2d ple");
                 }
@@ -1654,7 +1714,7 @@ impl Qwen4Engine {
                 } else {
                     cuda_check(fc_memcpy_h2d_async(self.s1.res_hc.ptr, self.hop_buf.ptr, hop_bytes, self.s1.stream), "v8 hop h2d");
                 }
-                cuda_check(fc_memcpy_h2d_async(self.s1.d_pos.ptr, self.pos_host_buf.ptr, 4, self.s1.stream), "v8 h2d pos1");
+                cuda_check(fc_memcpy_h2d_async(self.s1.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s1.stream), "v8 h2d pos1");
             }
             let n_taps = vb.tap_layers.len() as c_int;
             for il in self.weights.split_layer..self.hp.n_layer {
@@ -1710,6 +1770,121 @@ impl Qwen4Engine {
     }
 
     /// Run a chunk with feature tapping + optional rollback snapshot/recording + optional all-M argmax!
+    /// Prefill a chunk of `m <= max_batch` multimodal visual embeddings `[m, n_embd]`
+    /// with exact 3D IMRoPE coordinates `abs_tyx [m * 3]` and PLE image token IDs.
+    pub fn forward_image_chunk(
+        &mut self,
+        embd_f32: &[f32],
+        abs_tyx: &[i32],
+        tap_dflash: bool,
+    ) -> Result<()> {
+        let m = abs_tyx.len() / 3;
+        assert!(m >= 1 && m <= self.s0.max_batch);
+        assert_eq!(embd_f32.len(), m * self.hp.n_embd);
+        assert_eq!(abs_tyx.len(), m * 3);
+        assert!(self.pos + m <= self.max_ctx);
+
+        let m_i = m as c_int;
+        let pos_start = self.pos as c_int;
+        let batch_start = self.history_tokens.len();
+        let ple_img_tok = self.hp.ple_image_token_id;
+        self.history_tokens.resize(batch_start + m, ple_img_tok);
+        self.has_multimodal = true;
+
+        if self.hp.ple_layer.is_some() {
+            let ple_slice = unsafe {
+                std::slice::from_raw_parts_mut(self.ple_host_buf.ptr as *mut f32, m * self.hp.n_embd)
+            };
+            ple::gather_ple_embeddings(&self.gguf, &self.hp, &self.history_tokens, batch_start, ple_slice)?;
+        }
+
+        // === Stage 0 ===
+        cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "img s0");
+        unsafe {
+            if !self.hop_ev.is_null() {
+                cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "img ev rec s1->s0");
+                cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "img ev wait s1->s0");
+            }
+            if self.hp.ple_layer.is_some() {
+                cuda_check(fc_memcpy_h2d_async(self.s0.ple_emb.ptr, self.ple_host_buf.ptr, m * self.hp.n_embd * 4, self.s0.stream), "img h2d ple");
+            }
+            // Reuse s0.block_out [m, n_embd] as zero-extra-VRAM staging for visual embeddings!
+            cuda_check(fc_memcpy_h2d(self.s0.block_out.ptr, embd_f32.as_ptr() as *const c_void, m * self.hp.n_embd * 4), "img h2d embd");
+            cuda_check(fc_memcpy_h2d(self.s0.mrope_tyx.ptr, abs_tyx.as_ptr() as *const c_void, m * 3 * 4), "img h2d tyx0");
+            cuda_check(fc_embed_from_f32_hc(
+                self.s0.block_out.as_f32(),
+                self.s0.res_hc.as_f32_mut(),
+                m_i,
+                self.hp.n_embd as c_int,
+                self.hp.hc as c_int,
+                self.s0.stream,
+            ), "img emb hc");
+        }
+        let s0_tyx = self.s0.mrope_tyx.as_i32();
+        for il in 0..self.weights.split_layer {
+            let skip_in = il > 0 && self.hp.ple_layer != Some(il);
+            let next_w = if il + 1 < self.weights.split_layer && self.hp.ple_layer != Some(il + 1) {
+                Some(self.weights.layers[il + 1].hc_attn_norm.f32_ptr())
+            } else { None };
+            Self::run_layer_inner_rope(
+                &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
+                self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w,
+                Some((0, s0_tyx)),
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+            );
+        }
+
+        // Hop Stage 0 -> Stage 1
+        let hop_bytes = m * self.hp.hc * self.hp.n_embd * 4;
+        unsafe {
+            if !self.hop_ev.is_null() {
+                cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "img ev rec");
+                cuda_check(fc_stream_wait_event(self.s1.stream, self.hop_ev), "img ev wait");
+                cuda_check(fc_memcpy_d2d_async(self.s1.res_hc.ptr, self.s0.res_hc.ptr, hop_bytes, self.s1.stream), "img hop d2d");
+                cuda_check(fc_memcpy_d2d_async(self.s1.mrope_tyx.ptr, self.s0.mrope_tyx.ptr, m * 3 * 4, self.s1.stream), "img tyx d2d");
+            } else {
+                cuda_check(fc_memcpy_d2h_async(self.hop_buf.ptr, self.s0.res_hc.ptr, hop_bytes, self.s0.stream), "img hop d2h");
+                cuda_check(fc_stream_sync(self.s0.stream), "img sync s0");
+                cuda_check(fc_set_device(self.weights.stage1_dev), "img set s1");
+                cuda_check(fc_memcpy_h2d_async(self.s1.res_hc.ptr, self.hop_buf.ptr, hop_bytes, self.s1.stream), "img hop h2d");
+                cuda_check(fc_memcpy_h2d(self.s1.mrope_tyx.ptr, abs_tyx.as_ptr() as *const c_void, m * 3 * 4), "img h2d tyx1");
+            }
+        }
+
+        // === Stage 1 ===
+        let s1_tyx = self.s1.mrope_tyx.as_i32();
+        for il in self.weights.split_layer..self.hp.n_layer {
+            if tap_dflash {
+                if let Some(ref vb) = self.verify {
+                    let n_taps = vb.tap_layers.len() as c_int;
+                    if let Some(tap_idx) = vb.tap_layers.iter().position(|&x| x == il) {
+                        unsafe {
+                            cuda_check(fc_hc_stream_mean_tap(
+                                self.s1.res_hc.as_f32(), vb.target_features.as_f32_mut(),
+                                m_i, self.hp.n_embd as c_int, self.hp.hc as c_int, n_taps, tap_idx as c_int, self.s1.stream,
+                            ), "img df tap");
+                        }
+                    }
+                }
+            }
+            let skip_in = il > self.weights.split_layer;
+            let next_w = if il + 1 < self.hp.n_layer {
+                Some(self.weights.layers[il + 1].hc_attn_norm.f32_ptr())
+            } else { None };
+            Self::run_layer_inner_rope(
+                &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
+                None, m_i, pos_start, false, None, skip_in, next_w,
+                Some((0, s1_tyx)),
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+            );
+        }
+        unsafe {
+            cuda_check(fc_stream_sync(self.s1.stream), "img prefill sync");
+        }
+        self.pos += m;
+        Ok(())
+    }
+
     pub fn forward_dflash_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
         let _ = self.forward_dflash_inner(tokens, false, false, false)?;
         Ok(())
@@ -1756,6 +1931,7 @@ impl Qwen4Engine {
         if m <= 8 && snapshot_and_record && all_logits_argmax && !vb.graphs_s0[m].is_null() {
             unsafe {
                 *(self.pos_host_buf.ptr as *mut i32) = pos_start;
+                *(self.pos_host_buf.ptr as *mut i32).add(1) = self.rope_delta;
                 cuda_check(fc_set_device(self.weights.stage0_dev), "vml set s0");
                 if !self.hop_ev.is_null() {
                     cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "vml ev rec s1->s0");
@@ -1822,9 +1998,10 @@ impl Qwen4Engine {
             let next_w = if il + 1 < self.weights.split_layer && self.hp.ple_layer != Some(il + 1) {
                 Some(self.weights.layers[il + 1].hc_attn_norm.f32_ptr())
             } else { None };
-            Self::run_layer_inner(
+            let rope_ov = if self.rope_delta != 0 { Some((pos_start - self.rope_delta, std::ptr::null())) } else { None };
+            Self::run_layer_inner_rope(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                self.ple_conv_state.as_ref(), m_i, pos_start, false, rec, skip_in, next_w,
+                self.ple_conv_state.as_ref(), m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
                 #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
             if snapshot_and_record && self.hp.ple_layer == Some(il) {
@@ -1877,9 +2054,10 @@ impl Qwen4Engine {
             } else if all_logits_argmax || m == 1 {
                 Some(self.weights.output_hc_norm.f32_ptr())
             } else { None };
-            Self::run_layer_inner(
+            let rope_ov = if self.rope_delta != 0 { Some((pos_start - self.rope_delta, std::ptr::null())) } else { None };
+            Self::run_layer_inner_rope(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                None, m_i, pos_start, false, rec, skip_in, next_w,
+                None, m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
                 #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
         }
@@ -2359,7 +2537,7 @@ impl Qwen4Engine {
             };
             Self::run_layer_inner_c2(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                self.ple_conv_state.as_ref(), m_i, pos0_i, false, rec, skip_in, next_w, Some(sp),
+                self.ple_conv_state.as_ref(), m_i, pos0_i, false, rec, skip_in, next_w, Some(sp), None,
                 #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
             if snapshot_and_record && self.hp.ple_layer == Some(il) {
@@ -2422,7 +2600,7 @@ impl Qwen4Engine {
             };
             Self::run_layer_inner_c2(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                None, m_i, pos0_i, false, rec, skip_in, next_w, Some(sp),
+                None, m_i, pos0_i, false, rec, skip_in, next_w, Some(sp), None,
                 #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
         }

@@ -83,7 +83,9 @@ __global__ void k_attn_prep_qk_store_kv_q8(
     const int tok  = blockIdx.y;
     const int tid  = threadIdx.x;
     const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
+    const int rope_delta = USE_DPOS ? d_pos[1] : 0;
     const int pos  = pos_start + tok;
+    const int rope_pos = pos - rope_delta;
     const int half_rot = rope_dim >> 1;
 
     __shared__ float s_buf[256];
@@ -115,7 +117,7 @@ __global__ void k_attn_prep_qk_store_kv_q8(
 
         if (tid < half_rot) {
             const float freq = powf(rope_base, -2.0f * (float)tid / (float)rope_dim);
-            const float theta = (float)pos * freq;
+            const float theta = (float)rope_pos * freq;
             float sn, cs;
             sincosf(theta, &sn, &cs);
             const float x0 = s_buf[tid];
@@ -169,7 +171,7 @@ __global__ void k_attn_prep_qk_store_kv_q8(
 
         if (tid < half_rot) {
             const float freq = powf(rope_base, -2.0f * (float)tid / (float)rope_dim);
-            const float theta = (float)pos * freq;
+            const float theta = (float)rope_pos * freq;
             float sn, cs;
             sincosf(theta, &sn, &cs);
             const float x0 = s_buf[tid];
@@ -180,6 +182,143 @@ __global__ void k_attn_prep_qk_store_kv_q8(
         __syncthreads();
 
         // Pack K into 8 x Q8_0 blocks
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int blk = wid * 4 + kb;
+            const float val = s_buf[blk * 32 + lane];
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+            const float sc = amax * (1.0f / 127.0f);
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            k_dst->q[blk * 32 + lane] = (int8_t)__float2int_rn(val * inv);
+            if (lane == 0) k_dst->d[blk] = __float2half(sc);
+        }
+    }
+}
+
+// ======================== Q8_0 KV STORE WITH 3D IMRoPE / OFFSET ROPE ========================
+__global__ void k_attn_prep_qk_store_kv_mrope_q8(
+    const float* __restrict__ q_full,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    FcKvRowQ8* __restrict__ k_cache_q8,
+    FcKvRowQ8* __restrict__ v_cache_q8,
+    int pos_start, int rope_pos_start,
+    const int32_t* __restrict__ mrope_tyx,
+    int sect_h, int sect_w,
+    int n_head, int n_head_kv, int head_dim,
+    int rope_dim, float rope_base, float eps
+) {
+    const int bidx = blockIdx.x;
+    const int tok  = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int pos  = pos_start + tok;
+    const int half_rot = rope_dim >> 1;
+
+    __shared__ float s_buf[256];
+    __shared__ float s_v[256];
+    __shared__ float s_wsum[2];
+
+    int rpos = rope_pos_start + tok;
+    if (mrope_tyx && tid < half_rot) {
+        const int32_t* p = mrope_tyx + (size_t)tok * 3;
+        if ((tid % 3) == 1 && tid < 3 * sect_h)      rpos = p[1];
+        else if ((tid % 3) == 2 && tid < 3 * sect_w) rpos = p[2];
+        else                                         rpos = p[0];
+    }
+
+    if (bidx < n_head) {
+        const int h = bidx;
+        const float* q_src = q_full + ((size_t)tok * n_head + h) * (2 * head_dim);
+        const float* g_src = q_src + head_dim;
+        float* g_dst = gate_out + ((size_t)tok * n_head + h) * head_dim;
+        float* q_dst = q_out    + ((size_t)tok * n_head + h) * head_dim;
+
+        float ss = 0.0f;
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            float v = q_src[i];
+            s_buf[i] = v;
+            ss += v * v;
+            g_dst[i] = g_src[i];
+        }
+        ss = fc_warp_sum(ss);
+        if ((tid & 31) == 0) s_wsum[tid >> 5] = ss;
+        __syncthreads();
+        const float inv_rms = rsqrtf((s_wsum[0] + s_wsum[1]) / (float)head_dim + eps);
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            s_buf[i] = s_buf[i] * inv_rms * q_norm[i];
+        }
+        __syncthreads();
+
+        if (tid < half_rot) {
+            const float freq = powf(rope_base, -2.0f * (float)tid / (float)rope_dim);
+            const float theta = (float)rpos * freq;
+            float sn, cs;
+            sincosf(theta, &sn, &cs);
+            const float x0 = s_buf[tid];
+            const float x1 = s_buf[tid + half_rot];
+            q_dst[tid]            = x0 * cs - x1 * sn;
+            q_dst[tid + half_rot] = x0 * sn + x1 * cs;
+        }
+        for (int i = rope_dim + tid; i < head_dim; i += blockDim.x) {
+            q_dst[i] = s_buf[i];
+        }
+    } else {
+        const int kh = bidx - n_head;
+        const int wid = tid >> 5;
+        const int lane = tid & 31;
+        const float* k_src = k_in + ((size_t)tok * n_head_kv + kh) * head_dim;
+        const float* v_src = v_in + ((size_t)tok * n_head_kv + kh) * head_dim;
+        FcKvRowQ8* k_dst = k_cache_q8 + ((size_t)pos * n_head_kv + kh);
+        FcKvRowQ8* v_dst = v_cache_q8 + ((size_t)pos * n_head_kv + kh);
+
+        float ss = 0.0f;
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            float kv = k_src[i];
+            s_buf[i] = kv;
+            ss += kv * kv;
+            s_v[i] = v_src[i];
+        }
+        ss = fc_warp_sum(ss);
+        if (lane == 0) s_wsum[wid] = ss;
+        __syncthreads();
+
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int blk = wid * 4 + kb;
+            const float val = s_v[blk * 32 + lane];
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+            const float sc = amax * (1.0f / 127.0f);
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            v_dst->q[blk * 32 + lane] = (int8_t)__float2int_rn(val * inv);
+            if (lane == 0) v_dst->d[blk] = __float2half(sc);
+        }
+
+        const float inv_rms = rsqrtf((s_wsum[0] + s_wsum[1]) / (float)head_dim + eps);
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            s_buf[i] = s_buf[i] * inv_rms * k_norm[i];
+        }
+        __syncthreads();
+
+        if (tid < half_rot) {
+            const float freq = powf(rope_base, -2.0f * (float)tid / (float)rope_dim);
+            const float theta = (float)rpos * freq;
+            float sn, cs;
+            sincosf(theta, &sn, &cs);
+            const float x0 = s_buf[tid];
+            const float x1 = s_buf[tid + half_rot];
+            s_buf[tid]            = x0 * cs - x1 * sn;
+            s_buf[tid + half_rot] = x0 * sn + x1 * cs;
+        }
+        __syncthreads();
+
 #pragma unroll
         for (int kb = 0; kb < 4; ++kb) {
             const int blk = wid * 4 + kb;

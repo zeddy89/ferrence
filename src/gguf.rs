@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub enum GgmlType {
     F32 = 0,
     F16 = 1,
+    Q4_0 = 2,
+    Q5_0 = 6,
     Q5_1 = 7,
     Q8_0 = 8,
     Q4K = 12,
@@ -24,6 +26,8 @@ impl GgmlType {
         match v {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
+            2 => Ok(Self::Q4_0),
+            6 => Ok(Self::Q5_0),
             7 => Ok(Self::Q5_1),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4K),
@@ -38,7 +42,7 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q5_1 | Self::Q8_0 | Self::Iq4Nl => 32,
+            Self::Q4_0 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Iq4Nl => 32,
             Self::Q4K | Self::Q5K | Self::Q6K => 256,
         }
     }
@@ -47,6 +51,8 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
+            Self::Q4_0 => 18,
+            Self::Q5_0 => 22,
             Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::Iq4Nl => 18,
@@ -434,6 +440,7 @@ pub struct Qwen4HParams {
     pub n_head_kv: usize,    // 2
     pub head_dim: usize,     // 256
     pub rope_dim: usize,     // 64
+    pub rope_sections: [usize; 4], // IMRoPE sections (e.g. [11, 11, 10, 0])
     pub rope_freq_base: f32, // 10_000_000.0
     pub rms_eps: f32,        // 1e-6
     pub hc: usize,           // 4
@@ -455,6 +462,7 @@ pub struct Qwen4HParams {
     pub ple_head_dim: usize,
     pub ple_conv_kernel: usize,
     pub ple_eos_token_id: i32,
+    pub ple_image_token_id: i32,
     pub ple_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u64>,
     pub ple_head_vocab_sizes: Vec<u64>,
@@ -509,6 +517,21 @@ impl Qwen4HParams {
             n_head_kv: gguf.kv_u32("qwen4exp.attention.head_count_kv")? as usize,
             head_dim: gguf.kv_u32("qwen4exp.attention.key_length")? as usize,
             rope_dim: gguf.kv_u32("qwen4exp.rope.dimension_count")? as usize,
+            rope_sections: {
+                let mut secs = [11usize, 11, 10, 0];
+                if let Some(v) = gguf.kv.get("qwen4exp.rope.dimension_sections") {
+                    if let Ok(arr) = v.as_u32_vec() {
+                        for (i, &val) in arr.iter().take(4).enumerate() {
+                            secs[i] = val as usize;
+                        }
+                    } else if let Ok(arr) = v.as_i32_vec() {
+                        for (i, &val) in arr.iter().take(4).enumerate() {
+                            secs[i] = val.max(0) as usize;
+                        }
+                    }
+                }
+                secs
+            },
             rope_freq_base: gguf.kv_f32("qwen4exp.rope.freq_base")?,
             rms_eps: gguf.kv_f32("qwen4exp.attention.layer_norm_rms_epsilon")?,
             hc: gguf.kv_u32("qwen4exp.hyper_connection.count")? as usize,
@@ -530,6 +553,10 @@ impl Qwen4HParams {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id: {
+                let img_id = gguf.kv_u32("qwen4exp.ple.image_token_id").unwrap_or(0) as i32;
+                if img_id > 0 { img_id } else { ple_eos_token_id }
+            },
             ple_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
