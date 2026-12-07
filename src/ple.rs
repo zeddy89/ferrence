@@ -30,6 +30,22 @@ pub fn dequant_bf16_row(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+#[inline]
+pub fn dequant_q8_0_row(src: &[u8], dst: &mut [f32]) {
+    let k = dst.len();
+    debug_assert_eq!(k % 32, 0);
+    let nb = k / 32;
+    for b in 0..nb {
+        let blk = &src[b * 34..(b + 1) * 34];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs = &blk[2..34];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..32 {
+            out[j] = d * ((qs[j] as i8) as f32);
+        }
+    }
+}
+
 /// Compute PLE n-gram row indices and gather [n_tokens, ple_n_heads * ple_head_dim] FP32 from mmap'd table.
 /// Matches llama.cpp `llm_graph_input_qwen4exp_ple::set_input` bit-for-bit.
 pub fn gather_ple_embeddings(
@@ -83,6 +99,7 @@ pub fn gather_ple_embeddings(
                 let dst_slice = &mut tok_out[h_i * head_dim..(h_i + 1) * head_dim];
                 match info.dtype {
                     GgmlType::Iq4Nl => dequant_iq4_nl_row(row_slice, dst_slice),
+                    GgmlType::Q8_0 => dequant_q8_0_row(row_slice, dst_slice),
                     GgmlType::Bf16 => dequant_bf16_row(row_slice, dst_slice),
                     GgmlType::F16 => {
                         for j in 0..head_dim {

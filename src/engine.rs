@@ -730,7 +730,7 @@ impl<'a> Qwen4Engine<'a> {
                 ), "ple_gate_norm");
                 cuda_check(fc_ple_dilated_conv_add(
                     s.res_hc.as_f32_mut(), s.ple_gated.as_f32(), s.ple_normed.as_f32(),
-                    pw.ple_conv1d.ptr(), pst.as_f32_mut(),
+                    pw.ple_conv1d.ptr(), pw.ple_conv1d.dt(), pst.as_f32_mut(),
                     m, hc_dim, hp.ple_conv_kernel as c_int, hp.ple_ngram_size as c_int, s.stream,
                 ), "ple_conv_add");
             }
@@ -933,8 +933,8 @@ impl<'a> Qwen4Engine<'a> {
         let d_dt = lw.ffn_down_exps.dt();
         let can_pf_moe = m >= 16
             && g_dt == u_dt
-            && (g_dt == 12 || g_dt == 13)
-            && (d_dt == 13 || d_dt == 14)
+            && (g_dt == 8 || g_dt == 12 || g_dt == 13)
+            && (d_dt == 8 || d_dt == 13 || d_dt == 14)
             && n_exp == 256
             && top_k == 8
             && inter == 512;

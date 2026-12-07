@@ -336,7 +336,10 @@ __global__ void k_hip_moe_wmma_proj(
         #pragma unroll 1
         for (int b = 0; b < nb_sb; ++b) {
             const uint8_t* blk = w_row + (size_t)b * bs;
-            const float2 dm = __half22float2(*(const __half2*)blk);
+            float2 dm = make_float2(0.0f, 0.0f);
+            if constexpr (WTYPE != FC_TYPE_Q8_0) {
+                dm = __half22float2(*(const __half2*)blk);
+            }
 
             #pragma unroll 1
             for (int c = 0; c < 4; ++c) {
@@ -355,6 +358,53 @@ __global__ void k_hip_moe_wmma_proj(
                     }
                 }
                 __syncthreads();
+
+                if constexpr (WTYPE == FC_TYPE_Q8_0) {
+                    {
+                        const uint8_t* qb = w_row + (size_t)(b * 8 + 2 * c + 0) * 34;
+                        const float dw = fc_load_f16_unaligned(qb);
+                        const uint16_t* sp = (const uint16_t*)(qb + 2);
+                        fc_i32x4 wa = {(int)((uint32_t)sp[0]|((uint32_t)sp[1]<<16)),  (int)((uint32_t)sp[2]|((uint32_t)sp[3]<<16)),
+                                       (int)((uint32_t)sp[4]|((uint32_t)sp[5]<<16)),  (int)((uint32_t)sp[6]|((uint32_t)sp[7]<<16))};
+                        fc_i32x4 wb = {(int)((uint32_t)sp[8]|((uint32_t)sp[9]<<16)),  (int)((uint32_t)sp[10]|((uint32_t)sp[11]<<16)),
+                                       (int)((uint32_t)sp[12]|((uint32_t)sp[13]<<16)),(int)((uint32_t)sp[14]|((uint32_t)sp[15]<<16))};
+                        fc_i32x8 cc = {0,0,0,0,0,0,0,0};
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][0]),  true, wa, cc, false);
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][16]), true, wb, cc, false);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sXd[mr][0]); }
+                        if (two_m) {
+                            fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][0]),  true, wa, cc1, false);
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][16]), true, wb, cc1, false);
+                            #pragma unroll
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sXd[mr][0]); }
+                        }
+                    }
+                    {
+                        const uint8_t* qb = w_row + (size_t)(b * 8 + 2 * c + 1) * 34;
+                        const float dw = fc_load_f16_unaligned(qb);
+                        const uint16_t* sp = (const uint16_t*)(qb + 2);
+                        fc_i32x4 wa = {(int)((uint32_t)sp[0]|((uint32_t)sp[1]<<16)),  (int)((uint32_t)sp[2]|((uint32_t)sp[3]<<16)),
+                                       (int)((uint32_t)sp[4]|((uint32_t)sp[5]<<16)),  (int)((uint32_t)sp[6]|((uint32_t)sp[7]<<16))};
+                        fc_i32x4 wb = {(int)((uint32_t)sp[8]|((uint32_t)sp[9]<<16)),  (int)((uint32_t)sp[10]|((uint32_t)sp[11]<<16)),
+                                       (int)((uint32_t)sp[12]|((uint32_t)sp[13]<<16)),(int)((uint32_t)sp[14]|((uint32_t)sp[15]<<16))};
+                        fc_i32x8 cc = {0,0,0,0,0,0,0,0};
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][32]), true, wa, cc, false);
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][48]), true, wb, cc, false);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sXd[mr][1]); }
+                        if (two_m) {
+                            fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][32]), true, wa, cc1, false);
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][48]), true, wb, cc1, false);
+                            #pragma unroll
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sXd[mr][1]); }
+                        }
+                    }
+                    __syncthreads();
+                    continue;
+                }
 
                 uint8_t s0, m0, s1, m1;
                 fc_get_scale_min_k4(2 * c + 0, blk + 4, s0, m0);
@@ -486,7 +536,69 @@ __global__ void k_hip_moe_wmma_dn(
         #pragma unroll 1
         for (int b = 0; b < 2; ++b) {
             const uint8_t* blk = wd_row + (size_t)b * bs;
-            if constexpr (DTYPE == FC_TYPE_Q5_K) {
+            if constexpr (DTYPE == FC_TYPE_Q8_0) {
+                #pragma unroll 1
+                for (int c = 0; c < 4; ++c) {
+                    const int n_steps = two_m ? 2 : 1;
+                    for (int step = 0; step < n_steps; ++step) {
+                        const int mr = step * 16 + (tid >> 3);
+                        const int sb = (tid >> 2) & 1;
+                        const int q  = tid & 3;
+                        if (mr < n_t) {
+                            const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * 16 + b * 8 + 2 * c + sb;
+                            *(int2*)(&sH[mr][sb * 32 + q * 8]) = *(const int2*)(hb->qs + q * 8);
+                            if (q == 0) { const float2 ds = __half22float2(hb->ds); sHd[mr][sb] = ds.x; sHs[mr][sb] = ds.y; }
+                        } else {
+                            *(int2*)(&sH[mr][sb * 32 + q * 8]) = make_int2(0, 0);
+                            if (q == 0) { sHd[mr][sb] = 0.0f; sHs[mr][sb] = 0.0f; }
+                        }
+                    }
+                    __syncthreads();
+                    {
+                        const uint8_t* qb = wd_row + (size_t)(b * 8 + 2 * c + 0) * 34;
+                        const float dw = fc_load_f16_unaligned(qb);
+                        const uint16_t* sp = (const uint16_t*)(qb + 2);
+                        fc_i32x4 wa = {(int)((uint32_t)sp[0]|((uint32_t)sp[1]<<16)),  (int)((uint32_t)sp[2]|((uint32_t)sp[3]<<16)),
+                                       (int)((uint32_t)sp[4]|((uint32_t)sp[5]<<16)),  (int)((uint32_t)sp[6]|((uint32_t)sp[7]<<16))};
+                        fc_i32x4 wb = {(int)((uint32_t)sp[8]|((uint32_t)sp[9]<<16)),  (int)((uint32_t)sp[10]|((uint32_t)sp[11]<<16)),
+                                       (int)((uint32_t)sp[12]|((uint32_t)sp[13]<<16)),(int)((uint32_t)sp[14]|((uint32_t)sp[15]<<16))};
+                        fc_i32x8 cc = {0,0,0,0,0,0,0,0};
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][0]),  true, wa, cc, false);
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][16]), true, wb, cc, false);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sHd[mr][0]); }
+                        if (two_m) {
+                            fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][0]),  true, wa, cc1, false);
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][16]), true, wb, cc1, false);
+                            #pragma unroll
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][0]); }
+                        }
+                    }
+                    {
+                        const uint8_t* qb = wd_row + (size_t)(b * 8 + 2 * c + 1) * 34;
+                        const float dw = fc_load_f16_unaligned(qb);
+                        const uint16_t* sp = (const uint16_t*)(qb + 2);
+                        fc_i32x4 wa = {(int)((uint32_t)sp[0]|((uint32_t)sp[1]<<16)),  (int)((uint32_t)sp[2]|((uint32_t)sp[3]<<16)),
+                                       (int)((uint32_t)sp[4]|((uint32_t)sp[5]<<16)),  (int)((uint32_t)sp[6]|((uint32_t)sp[7]<<16))};
+                        fc_i32x4 wb = {(int)((uint32_t)sp[8]|((uint32_t)sp[9]<<16)),  (int)((uint32_t)sp[10]|((uint32_t)sp[11]<<16)),
+                                       (int)((uint32_t)sp[12]|((uint32_t)sp[13]<<16)),(int)((uint32_t)sp[14]|((uint32_t)sp[15]<<16))};
+                        fc_i32x8 cc = {0,0,0,0,0,0,0,0};
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][32]), true, wa, cc, false);
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][48]), true, wb, cc, false);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sHd[mr][1]); }
+                        if (two_m) {
+                            fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][32]), true, wa, cc1, false);
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][48]), true, wb, cc1, false);
+                            #pragma unroll
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][1]); }
+                        }
+                    }
+                    __syncthreads();
+                }
+            } else if constexpr (DTYPE == FC_TYPE_Q5_K) {
                 const float2 dm = __half22float2(*(const __half2*)blk);
                 #pragma unroll 1
                 for (int c = 0; c < 4; ++c) {

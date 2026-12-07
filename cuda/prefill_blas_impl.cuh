@@ -726,6 +726,48 @@ __global__ void k_pf_moe_gu_mma(
             }
             __syncthreads();
 
+            if constexpr (GTYPE == FC_TYPE_Q8_0) {
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const size_t q_off = (size_t)(sb * 8 + q) * 34;
+                    const uint8_t* bg0 = wg0 + q_off; const uint8_t* bg1 = wg1 + q_off;
+                    const uint8_t* bu0 = wu0 + q_off; const uint8_t* bu1 = wu1 + q_off;
+                    const float dg0 = fc_load_f16_unaligned(bg0);
+                    const float dg1 = fc_load_f16_unaligned(bg1);
+                    const float du0 = fc_load_f16_unaligned(bu0);
+                    const float du1 = fc_load_f16_unaligned(bu1);
+                    const uint32_t ga0 = fc_load_u32_a2(bg0 + 2 + t4 * 4);
+                    const uint32_t ga1 = fc_load_u32_a2(bg1 + 2 + t4 * 4);
+                    const uint32_t ga2 = fc_load_u32_a2(bg0 + 2 + (t4 + 4) * 4);
+                    const uint32_t ga3 = fc_load_u32_a2(bg1 + 2 + (t4 + 4) * 4);
+                    const uint32_t ua0 = fc_load_u32_a2(bu0 + 2 + t4 * 4);
+                    const uint32_t ua1 = fc_load_u32_a2(bu1 + 2 + t4 * 4);
+                    const uint32_t ua2 = fc_load_u32_a2(bu0 + 2 + (t4 + 4) * 4);
+                    const uint32_t ua3 = fc_load_u32_a2(bu1 + 2 + (t4 + 4) * 4);
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        if (nt >= n_tiles) break;
+                        const int bt = nt * 8 + grp;
+                        const int te = nt * 8 + t4 * 2;
+                        const int to = te + 1;
+                        const uint32_t bx0 = s_q[bt][q][t4];
+                        const uint32_t bx1 = s_q[bt][q][t4 + 4];
+                        const float2 dse = s_ds[te][q], dso = s_ds[to][q];
+                        int32_t d0, d1, d2, d3;
+                        fc_mma_s8_m16n8k32(d0, d1, d2, d3, ga0, ga1, ga2, ga3, bx0, bx1);
+                        ag[nt][0] += dg0 * dse.x * (float)d0;
+                        ag[nt][1] += dg0 * dso.x * (float)d1;
+                        ag[nt][2] += dg1 * dse.x * (float)d2;
+                        ag[nt][3] += dg1 * dso.x * (float)d3;
+
+                        fc_mma_s8_m16n8k32(d0, d1, d2, d3, ua0, ua1, ua2, ua3, bx0, bx1);
+                        au[nt][0] += du0 * dse.x * (float)d0;
+                        au[nt][1] += du0 * dso.x * (float)d1;
+                        au[nt][2] += du1 * dse.x * (float)d2;
+                        au[nt][3] += du1 * dso.x * (float)d3;
+                    }
+                }
+            } else {
             const size_t sb_off = (size_t)sb * ((GTYPE == FC_TYPE_Q4_K) ? 144 : 176);
             const uint8_t* bg0 = wg0 + sb_off; const uint8_t* bg1 = wg1 + sb_off;
             const uint8_t* bu0 = wu0 + sb_off; const uint8_t* bu1 = wu1 + sb_off;
@@ -853,6 +895,7 @@ __global__ void k_pf_moe_gu_mma(
                     au[nt][3] += fsu1b * dso2.x * (float)d3 - fmu1b * dso2.y;
                 }
             }
+            }
             __syncthreads();
         }
 
@@ -934,7 +977,34 @@ __global__ void k_pf_moe_dn_mma(
             }
             __syncthreads();
 
-            if constexpr (DTYPE == FC_TYPE_Q5_K) {
+            if constexpr (DTYPE == FC_TYPE_Q8_0) {
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const size_t q_off = (size_t)(sb * 8 + q) * 34;
+                    const uint8_t* b0 = wd0 + q_off;
+                    const uint8_t* b1 = wd1 + q_off;
+                    const float d_f0 = fc_load_f16_unaligned(b0);
+                    const float d_f1 = fc_load_f16_unaligned(b1);
+                    const uint32_t a0 = fc_load_u32_a2(b0 + 2 + t4 * 4);
+                    const uint32_t a1 = fc_load_u32_a2(b1 + 2 + t4 * 4);
+                    const uint32_t a2 = fc_load_u32_a2(b0 + 2 + (t4 + 4) * 4);
+                    const uint32_t a3 = fc_load_u32_a2(b1 + 2 + (t4 + 4) * 4);
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        if (nt >= n_tiles) break;
+                        const int bt = nt * 8 + grp;
+                        const int te = nt * 8 + t4 * 2;
+                        const int to = te + 1;
+                        const float2 dse = s_ds[te][q], dso = s_ds[to][q];
+                        int32_t d0, d1, d2, d3;
+                        fc_mma_s8_m16n8k32(d0, d1, d2, d3, a0, a1, a2, a3, s_q[bt][q][t4], s_q[bt][q][t4 + 4]);
+                        acc[nt][0] += d_f0 * dse.x * (float)d0;
+                        acc[nt][1] += d_f0 * dso.x * (float)d1;
+                        acc[nt][2] += d_f1 * dse.x * (float)d2;
+                        acc[nt][3] += d_f1 * dso.x * (float)d3;
+                    }
+                }
+            } else if constexpr (DTYPE == FC_TYPE_Q5_K) {
                 const uint8_t* b0 = wd0 + sb * 176;
                 const uint8_t* b1 = wd1 + sb * 176;
                 const float2 dm0 = __half22float2(*(const __half2*)b0);
@@ -1284,11 +1354,17 @@ int fc_moe_prefill_fused(
     k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(cur_x, ws.qx_pf, nb_k);
     k_pf_moe_build_csr<<<1, 256, 0, s>>>(expert_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
 
-    const size_t grb = (gate_type == FC_TYPE_Q4_K) ? (size_t)(K / 256) * 144 : (size_t)(K / 256) * 176;
-    const size_t urb = (up_type   == FC_TYPE_Q4_K) ? (size_t)(K / 256) * 144 : (size_t)(K / 256) * 176;
+    auto pf_rb = [](int dt, int dim) -> size_t {
+        if (dt == FC_TYPE_Q8_0) return (size_t)(dim / 32) * 34;
+        if (dt == FC_TYPE_Q4_K) return (size_t)(dim / 256) * 144;
+        if (dt == FC_TYPE_Q5_K) return (size_t)(dim / 256) * 176;
+        return (size_t)(dim / 256) * 210;
+    };
+    const size_t grb = pf_rb(gate_type, K);
+    const size_t urb = pf_rb(up_type, K);
     const int total_pairs = M * top_k;
     const int nb_i = inter >> 5; // 16
-    const size_t drb = (down_type == FC_TYPE_Q5_K) ? (size_t)(inter / 256) * 176 : (size_t)(inter / 256) * 210;
+    const size_t drb = pf_rb(down_type, inter);
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     dim3 g_gu(inter / 64, 256);
     if (gate_type == FC_TYPE_Q4_K) {
@@ -1299,6 +1375,10 @@ int fc_moe_prefill_fused(
         k_hip_moe_wmma_proj<FC_TYPE_Q5_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
         );
+    } else if (gate_type == FC_TYPE_Q8_0) {
+        k_hip_moe_wmma_proj<FC_TYPE_Q8_0, false><<<g_gu, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+        );
     } else { return -2; }
     if (up_type == FC_TYPE_Q4_K) {
         k_hip_moe_wmma_proj<FC_TYPE_Q4_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
@@ -1306,6 +1386,10 @@ int fc_moe_prefill_fused(
         );
     } else if (up_type == FC_TYPE_Q5_K) {
         k_hip_moe_wmma_proj<FC_TYPE_Q5_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+        );
+    } else if (up_type == FC_TYPE_Q8_0) {
+        k_hip_moe_wmma_proj<FC_TYPE_Q8_0, true><<<g_gu, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
         );
     } else { return -2; }
@@ -1321,6 +1405,11 @@ int fc_moe_prefill_fused(
         );
     } else if (down_type == FC_TYPE_Q6_K) {
         k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_down, drb, ws.qh_sorted,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+        );
+    } else if (down_type == FC_TYPE_Q8_0) {
+        k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.qh_sorted,
             ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
         );
@@ -1340,6 +1429,11 @@ int fc_moe_prefill_fused(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
                 ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
             );
+        } else if (gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0) {
+            k_pf_moe_gu_mma<FC_TYPE_Q8_0><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
         } else {
             return -2;
         }
@@ -1355,6 +1449,11 @@ int fc_moe_prefill_fused(
             );
         } else if (down_type == FC_TYPE_Q6_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            );
+        } else if (down_type == FC_TYPE_Q8_0) {
+            k_pf_moe_dn_mma<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
                 ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
             );
@@ -1443,11 +1542,17 @@ int fc_moe_prefill_hot_only(
     }
     k_pf_moe_build_csr<<<1, 256, 0, s>>>(hot_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
 
-    const size_t grb = (gate_type == FC_TYPE_Q4_K) ? (size_t)(K / 256) * 144 : (size_t)(K / 256) * 176;
-    const size_t urb = (up_type   == FC_TYPE_Q4_K) ? (size_t)(K / 256) * 144 : (size_t)(K / 256) * 176;
+    auto pf_rb = [](int dt, int dim) -> size_t {
+        if (dt == FC_TYPE_Q8_0) return (size_t)(dim / 32) * 34;
+        if (dt == FC_TYPE_Q4_K) return (size_t)(dim / 256) * 144;
+        if (dt == FC_TYPE_Q5_K) return (size_t)(dim / 256) * 176;
+        return (size_t)(dim / 256) * 210;
+    };
+    const size_t grb = pf_rb(gate_type, K);
+    const size_t urb = pf_rb(up_type, K);
     const int total_pairs = M * top_k;
     const int nb_i = inter >> 5;
-    const size_t drb = (down_type == FC_TYPE_Q5_K) ? (size_t)(inter / 256) * 176 : (size_t)(inter / 256) * 210;
+    const size_t drb = pf_rb(down_type, inter);
 
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && inter == 512) {
@@ -1459,6 +1564,11 @@ int fc_moe_prefill_hot_only(
             );
         } else if (gate_type == FC_TYPE_Q5_K && up_type == FC_TYPE_Q5_K) {
             k_pf_moe_gu_mma<FC_TYPE_Q5_K><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0) {
+            k_pf_moe_gu_mma<FC_TYPE_Q8_0><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
                 ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
             );
@@ -1477,6 +1587,11 @@ int fc_moe_prefill_hot_only(
             );
         } else if (down_type == FC_TYPE_Q6_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            );
+        } else if (down_type == FC_TYPE_Q8_0) {
+            k_pf_moe_dn_mma<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
                 ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
             );

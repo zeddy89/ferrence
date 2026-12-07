@@ -124,7 +124,7 @@ extern "C" {
 
     pub fn fc_ple_dilated_conv_add(
         res_hc: *mut f32, gated: *const f32, normed: *const f32,
-        w_conv_f16: *const c_void, ple_conv_state: *mut f32,
+        w_conv: *const c_void, w_dtype: c_int, ple_conv_state: *mut f32,
         m: c_int, hc_dim: c_int, kern: c_int, dil: c_int,
         stream: *mut c_void,
     ) -> c_int;

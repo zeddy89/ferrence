@@ -302,9 +302,12 @@ __global__ void k_moe_gate_up_grouped_dp4a(
         float g, u_v;
         if constexpr (GTYPE == FC_TYPE_Q4_K) {
             fc_dp4a_q4_k_pair(row_g, row_u, qx_tok, K, lane, g, u_v);
-        } else {
+        } else if constexpr (GTYPE == FC_TYPE_Q5_K) {
             g   = fc_dp4a_q5_k_range(row_g, qx_tok, K, lane, 0, 1);
             u_v = fc_dp4a_q5_k_range(row_u, qx_tok, K, lane, 0, 1);
+        } else {
+            g   = fc_dp4a_q8_0_range(row_g, qx_tok, K, lane, 0, 1);
+            u_v = fc_dp4a_q8_0_range(row_u, qx_tok, K, lane, 0, 1);
         }
         if (lane == 0) {
             h_out[((size_t)tok * top_k + slot) * inter + j] = fc_silu(g) * u_v;
@@ -433,6 +436,35 @@ __global__ void k_moe_gate_up_grouped_dp4a(
                 }
             }
         }
+    } else if constexpr (GTYPE == FC_TYPE_Q8_0) {
+        const int sub = lane & 3;
+        const int b_in_w = lane >> 2;
+        for (int b = b_in_w; b < nb_q8; b += 8) {
+            const uint8_t* bg = row_g + (size_t)b * 34;
+            const float dg = fc_load_f16_unaligned(bg);
+            const int gq0 = fc_load_i32_from_u16(bg + 2 + sub * 8);
+            const int gq1 = fc_load_i32_from_u16(bg + 2 + sub * 8 + 4);
+
+            const uint8_t* bu = row_u + (size_t)b * 34;
+            const float du = fc_load_f16_unaligned(bu);
+            const int uq0 = fc_load_i32_from_u16(bu + 2 + sub * 8);
+            const int uq1 = fc_load_i32_from_u16(bu + 2 + sub * 8 + 4);
+
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i < cnt) {
+                    const int tok = (int)s_toks[i];
+                    const FcBlockQ8_1* xblk = qx + (size_t)tok * nb_q8 + b;
+                    const float dx = __low2float(xblk->ds);
+                    const int* xp = ((const int*)xblk->qs) + sub * 2;
+                    const int x0 = xp[0], x1 = xp[1];
+                    const int gs = __dp4a(gq1, x1, __dp4a(gq0, x0, 0));
+                    const int us = __dp4a(uq1, x1, __dp4a(uq0, x0, 0));
+                    acc_g[i] += (dg * dx) * (float)gs;
+                    acc_u[i] += (du * dx) * (float)us;
+                }
+            }
+        }
     }
 
 #pragma unroll
@@ -447,6 +479,90 @@ __global__ void k_moe_gate_up_grouped_dp4a(
     }
 }
 
+
+// Q8_0 M<=8 grouped MoE Down (K=512, N%16==0): 2-row VMEM pipelining + LDS qh + 16-lane coalesced stores!
+// Grid: (N/16, max_u), Block: (32, 4) -> 16 rows/CTA (4 rows/warp, 2 pairs)
+__global__ void k_moe_down_grouped_512_q8_0_pipe2(
+    const uint8_t* __restrict__ W_down, size_t down_row_bytes,
+    const FcBlockQ8_1* __restrict__ qh_in,
+    const float* __restrict__ expert_weights,
+    const MoeGroupMeta* __restrict__ meta,
+    float* __restrict__ tmp_out,
+    int top_k, int N
+) {
+    const int u = blockIdx.y;
+    if (u >= meta->n_unique) return;
+    const int lane = threadIdx.x, wid = threadIdx.y, tid = wid * 32 + lane;
+    const int j_cta = blockIdx.x * 16;
+    const int j0 = j_cta + wid * 4;
+
+    __shared__ int s_exp_id, s_cnt;
+    __shared__ int s_flat_ts[8];
+    __shared__ float s_wts[8];
+    __shared__ float s_out[8][16];
+    __shared__ FcBlockQ8_1 s_qh[8][16];
+
+    if (tid == 0) { s_exp_id = meta->exp_id[u]; s_cnt = (int)meta->count[u]; }
+    if (tid < 8) {
+        const int t = (int)meta->toks[u][tid], sl = (int)meta->slots[u][tid];
+        s_flat_ts[tid] = t * top_k + sl;
+        s_wts[tid] = (tid < (int)meta->count[u]) ? expert_weights[(size_t)t * top_k + sl] : 0.0f;
+    }
+    __syncthreads();
+    const int exp_id = s_exp_id, cnt = s_cnt;
+
+    for (int i = 0; i < cnt; ++i) {
+        const int* src = (const int*)(qh_in + (size_t)s_flat_ts[i] * 16);
+        int* dst = (int*)s_qh[i];
+        dst[tid] = src[tid];
+        if (tid < 16) dst[tid + 128] = src[tid + 128];
+    }
+    __syncthreads();
+
+    const int b = lane >> 1;      // 0..15 (16 Q8_0 blocks = 512 elems)
+    const int half = lane & 1;    // 0 or 1 (16 elems = 4 int32s per lane)
+    const uint8_t* w_exp = W_down + (size_t)exp_id * N * down_row_bytes;
+
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const uint8_t* blkA = w_exp + (size_t)(j0 + pair * 2 + 0) * down_row_bytes + (size_t)b * 34;
+        const uint8_t* blkB = w_exp + (size_t)(j0 + pair * 2 + 1) * down_row_bytes + (size_t)b * 34;
+
+        const float dwA = fc_load_f16_unaligned(blkA);
+        const int wA0 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 0);
+        const int wA1 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 4);
+        const int wA2 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 8);
+        const int wA3 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 12);
+
+        const float dwB = fc_load_f16_unaligned(blkB);
+        const int wB0 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 0);
+        const int wB1 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 4);
+        const int wB2 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 8);
+        const int wB3 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 12);
+
+        for (int i = 0; i < cnt; ++i) {
+            const FcBlockQ8_1* xblk = &s_qh[i][b];
+            const float dx = __low2float(xblk->ds);
+            const int* xp = ((const int*)xblk->qs) + half * 4;
+            const int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+
+            int sA = __dp4a(wA0, x0, 0); sA = __dp4a(wA1, x1, sA); sA = __dp4a(wA2, x2, sA); sA = __dp4a(wA3, x3, sA);
+            int sB = __dp4a(wB0, x0, 0); sB = __dp4a(wB1, x1, sB); sB = __dp4a(wB2, x2, sB); sB = __dp4a(wB3, x3, sB);
+
+            const float dA = fc_warp_sum((dwA * dx) * (float)sA);
+            const float dB = fc_warp_sum((dwB * dx) * (float)sB);
+            if (lane == 0) {
+                s_out[i][wid * 4 + pair * 2 + 0] = s_wts[i] * dA;
+                s_out[i][wid * 4 + pair * 2 + 1] = s_wts[i] * dB;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < cnt * 16) {
+        const int i = tid >> 4, col = tid & 15;
+        tmp_out[(size_t)s_flat_ts[i] * N + j_cta + col] = s_out[i][col];
+    }
+}
 
 // Q5_K M<=8 grouped MoE Down (K=512, N%16==0): 2-row VMEM pipelining + LDS qh + 16-lane coalesced stores (204 GB/s!)
 // Grid: (N/16, 64), Block: (32, 4) -> 16 rows/CTA
@@ -923,6 +1039,11 @@ int fhc_moe_cold_run_async(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
                 fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
             );
+        } else if (gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0) {
+            fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q8_0><<<g_gu, b_gu, 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+            );
         } else {
             return -2;
         }
@@ -941,6 +1062,10 @@ int fhc_moe_cold_run_async(
         } else if (down_type == FC_TYPE_Q6_K) {
             fhc::k_moe_down_grouped_512_q6k_pipe2<<<g_dn, b_dn, 0, s>>>(
                 (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.xsum16, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+            );
+        } else if (down_type == FC_TYPE_Q8_0) {
+            fhc::k_moe_down_grouped_512_q8_0_pipe2<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
             );
         } else {
             return -3;
@@ -969,6 +1094,11 @@ int fhc_moe_cold_run_async(
                 (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
             );
+        } else if (gate_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
+                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+            );
         } else { return -2; }
 
         if (up_type == FC_TYPE_Q4_K) {
@@ -978,6 +1108,11 @@ int fhc_moe_cold_run_async(
             );
         } else if (up_type == FC_TYPE_Q5_K) {
             k_hip_moe_wmma_proj<FC_TYPE_Q5_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
+                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+            );
+        } else if (up_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, true><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
             );
@@ -996,6 +1131,11 @@ int fhc_moe_cold_run_async(
             );
         } else if (down_type == FC_TYPE_Q6_K) {
             k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh,
+                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N
+            );
+        } else if (down_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, fhc::g_st.qh,
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N
             );

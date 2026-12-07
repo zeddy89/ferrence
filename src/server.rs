@@ -598,6 +598,7 @@ pub fn serve(
     adapt_gamma: f32,
     prefix_cache_mb: usize,
     served_models: &[String],
+    model_display: &str,
 ) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     let mut prefix_cache = PrefixCache::new(prefix_cache_mb);
@@ -662,7 +663,7 @@ pub fn serve(
     } else {
         "CUDA".to_string()
     };
-    let model_display = "Qwen4-35B-A3B-UD-Q4_K_XL".to_string();
+    let model_display = model_display.to_string();
 
     let tel = TelemetryHandle::new(
         display_host.clone(),

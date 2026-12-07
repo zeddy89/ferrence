@@ -258,7 +258,8 @@ __global__ void k_ple_dilated_conv_add(
     float* __restrict__ res_hc,
     const float* __restrict__ gated,
     const float* __restrict__ normed,
-    const __half* __restrict__ w_conv_f16, // [hc_dim, 4]
+    const uint8_t* __restrict__ w_conv,    // F16/BF16/F32 [hc_dim, 4]
+    int w_dtype,
     float* __restrict__ state,             // [hc_dim, hist=9], state[ch*9 + 0] is oldest (t-9), state[ch*9 + 8] is t-1
     int M, int hc_dim, int kern, int dil
 ) {
@@ -267,9 +268,23 @@ __global__ void k_ple_dilated_conv_add(
 
     const int hist = (kern - 1) * dil; // 9
     float w[4];
+    if (w_dtype == FC_TYPE_BF16) {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        w[k] = __half2float(w_conv_f16[ch * 4 + k]);
+        for (int k = 0; k < 4; ++k) {
+            w[k] = fc_load_bf16_unaligned(w_conv + ((size_t)ch * 4 + k) * 2);
+        }
+    } else if (w_dtype == FC_TYPE_F32) {
+        const float* wf = (const float*)w_conv;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w[k] = wf[(size_t)ch * 4 + k];
+        }
+    } else {
+        const __half* wh = (const __half*)w_conv;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w[k] = __half2float(wh[(size_t)ch * 4 + k]);
+        }
     }
     float buf[10]; // [0..8] history + [9] current
     float* st = state + (size_t)ch * hist;
@@ -1375,11 +1390,11 @@ int fc_ple_gate_norm(
 
 int fc_ple_dilated_conv_add(
     float* res_hc, const float* gated, const float* normed,
-    const void* w_conv_f16, float* ple_conv_state,
+    const void* w_conv, int w_dtype, float* ple_conv_state,
     int M, int hc_dim, int kern, int dil, void* stream
 ) {
     k_ple_dilated_conv_add<<<(hc_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        res_hc, gated, normed, (const __half*)w_conv_f16, ple_conv_state, M, hc_dim, kern, dil
+        res_hc, gated, normed, (const uint8_t*)w_conv, w_dtype, ple_conv_state, M, hc_dim, kern, dil
     );
     return (int)cudaGetLastError();
 }

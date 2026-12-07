@@ -3305,6 +3305,67 @@ __global__ void k_gemm_q8_0_multi(
     }
 }
 
+template <int TILE_M>
+__global__ void k_hc_up_pre_mix_bf16_tile(
+    const uint8_t* __restrict__ W_up, size_t row_stride,
+    const float* __restrict__ lo,
+    const float* __restrict__ xn,
+    float* __restrict__ mixed,
+    int M, int embd, int hc
+) {
+    __shared__ float s_lo[TILE_M][256];
+    const int m0 = blockIdx.y * TILE_M;
+    const int m_cnt = min(TILE_M, M - m0);
+    const int wid = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid = wid * 32 + lane;
+
+    for (int t = 0; t < m_cnt; ++t) {
+        ((float2*)s_lo[t])[tid] = *(const float2*)(lo + (size_t)(m0 + t) * 256 + tid * 2);
+    }
+    __syncthreads();
+
+    const int d_idx = blockIdx.x * blockDim.y + wid;
+    if (d_idx >= embd) return;
+
+    float sum[TILE_M];
+#pragma unroll
+    for (int t = 0; t < TILE_M; ++t) sum[t] = 0.0f;
+
+    for (int c = 0; c < hc; ++c) {
+        const size_t row_idx = (size_t)c * embd + d_idx;
+        const uint4 wv = *(const uint4*)(W_up + row_idx * row_stride + lane * 16);
+        const float w0 = __uint_as_float(wv.x << 16);
+        const float w1 = __uint_as_float(wv.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float(wv.y << 16);
+        const float w3 = __uint_as_float(wv.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float(wv.z << 16);
+        const float w5 = __uint_as_float(wv.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float(wv.w << 16);
+        const float w7 = __uint_as_float(wv.w & 0xFFFF0000u);
+#pragma unroll
+        for (int t = 0; t < TILE_M; ++t) {
+            if (t < m_cnt) {
+                const float4 x0 = *(const float4*)(&s_lo[t][lane * 8 + 0]);
+                const float4 x1 = *(const float4*)(&s_lo[t][lane * 8 + 4]);
+                const float dot = w0 * x0.x + w1 * x0.y + w2 * x0.z + w3 * x0.w
+                                + w4 * x1.x + w5 * x1.y + w6 * x1.z + w7 * x1.w;
+                const float gate_val = fc_warp_sum(dot);
+                if (lane == 0) {
+                    sum[t] += xn[(size_t)(m0 + t) * hc * embd + row_idx] * fc_sigmoid(gate_val);
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+        const float inv_hc = 1.0f / (float)hc;
+#pragma unroll
+        for (int t = 0; t < TILE_M; ++t) {
+            if (t < m_cnt) mixed[(size_t)(m0 + t) * embd + d_idx] = sum[t] * inv_hc;
+        }
+    }
+}
+
 extern "C" {
 
 extern void fc_init_argmax_scratch_dev(int dev);
@@ -3512,8 +3573,18 @@ int fc_hc_up_pre_mix(
                 (const uint8_t*)W_up, rb, lo, xn, mixed, embd, hc, lr
             );
         }
+    } else if (up_type == FC_TYPE_BF16 && lr == 256) {
+        if (M == 1) {
+            k_hc_up_pre_mix_bf16_tile<1><<<grid, block, 0, (cudaStream_t)stream>>>(
+                (const uint8_t*)W_up, rb, lo, xn, mixed, M, embd, hc
+            );
+        } else {
+            dim3 g_tile((embd + 3) / 4, (M + 7) / 8);
+            k_hc_up_pre_mix_bf16_tile<8><<<g_tile, block, 0, (cudaStream_t)stream>>>(
+                (const uint8_t*)W_up, rb, lo, xn, mixed, M, embd, hc
+            );
+        }
     } else {
-        // fallback shouldn't be hit on UD-Q4_K_XL trunk
         return -2;
     }
     return (int)cudaGetLastError();

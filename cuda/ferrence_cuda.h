@@ -161,7 +161,8 @@ int fc_ple_dilated_conv_add(
     float* res_hc,            // [M, hc_dim] in/out
     const float* gated,       // [M, hc_dim]
     const float* normed,      // [M, hc_dim]
-    const void* w_conv_f16,   // F16 [hc_dim, 4] (ne0=4, ne1=hc_dim)
+    const void* w_conv,       // F16/BF16/F32 [hc_dim, 4] (ne0=4, ne1=hc_dim)
+    int w_dtype,
     float* ple_conv_state,    // [hc_dim, 9] in/out
     int M, int hc_dim, int kern, int dil,
     void* stream

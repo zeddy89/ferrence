@@ -184,10 +184,12 @@ fn main() -> Result<()> {
                 df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
             }
             let served = if args.served_model_names.is_empty() { vec!["qwen4-35b-a3b".to_string()] } else { args.served_model_names.clone() };
-            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served);
+            let m_disp = args.model.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("Qwen4-35B-A3B").split("-00001-of-").next().unwrap_or("Qwen4-35B-A3B").to_string();
+            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served, &m_disp);
         }
         let served = if args.served_model_names.is_empty() { vec!["qwen4-35b-a3b".to_string()] } else { args.served_model_names.clone() };
-        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served);
+        let m_disp = args.model.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("Qwen4-35B-A3B").split("-00001-of-").next().unwrap_or("Qwen4-35B-A3B").to_string();
+        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served, &m_disp);
     }
     if args.bench_m8 {
         let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];
