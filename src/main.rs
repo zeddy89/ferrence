@@ -156,8 +156,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let (split_layer, _reverse_stages) = if args.dflash.is_some() && !args.reverse_stages && args.split_layer == 23 {
-        (20, true) // Keep all 5 DFlash2 tap layers [20,24,28,32,36] + output.weight + DFlash2 on RTX 5080!
+    let (split_layer, _reverse_stages) = if let Some(ref df_path) = args.dflash {
+        if !args.reverse_stages && args.split_layer == 23 {
+            let min_tap = gguf::GgufModel::open(df_path, None)
+                .ok()
+                .and_then(|dg| dg.kv.get("dflash.target_layers").and_then(|v| v.as_u32_vec().ok()))
+                .and_then(|v| v.into_iter().min())
+                .map(|x| x as usize)
+                .unwrap_or(20);
+            (min_tap, true) // Keep all DFlash2 tap layers + output.weight + DFlash2 on Stage 1!
+        } else {
+            (args.split_layer, args.reverse_stages)
+        }
     } else {
         (args.split_layer, args.reverse_stages)
     };

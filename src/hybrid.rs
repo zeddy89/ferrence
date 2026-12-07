@@ -233,8 +233,8 @@ pub struct HybridBridge {
 
 pub struct RebalanceState {
     pub initialized: bool,
-    pub ema: Vec<[f32; 256]>,
-    pub prev_hist: Vec<[u32; 256]>,
+    pub ema: Vec<Vec<f32>>,
+    pub prev_hist: Vec<Vec<u32>>,
     pub swap_hot: Option<PinnedHostBuf>,
     pub swap_cold: Option<PinnedHostBuf>,
     pub total_swaps: u64,
@@ -383,13 +383,16 @@ impl HybridBridge {
         cuda_check(unsafe { fc_stream_sync(stream) }, "rebal cuda sync");
         hip_check(unsafe { fhc_sync() }, "rebal hip sync");
 
+        let n_exp = layers.first()
+            .and_then(|l| l.hybrid_cold.as_ref())
+            .map_or(256, |hc| hc.expert_map_host.len());
         if !self.rebal.initialized {
-            self.rebal.ema = vec![[0.0f32; 256]; n_layers];
-            self.rebal.prev_hist = vec![[0u32; 256]; n_layers];
+            self.rebal.ema = vec![vec![0.0f32; n_exp]; n_layers];
+            self.rebal.prev_hist = vec![vec![0u32; n_exp]; n_layers];
             for (il, lw) in layers.iter().enumerate() {
                 if let Some(ref hc) = lw.hybrid_cold {
                     let nh = hc.n_hot.max(1) as f32;
-                    for e in 0..256 {
+                    for e in 0..hc.expert_map_host.len() {
                         let m = hc.expert_map_host[e];
                         if m >= 0 {
                             self.rebal.ema[il][e] = 6.0 + 10.0 * (1.0 - (m as f32 / nh));
@@ -402,19 +405,20 @@ impl HybridBridge {
 
         let mut plan: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut max_bpe = 0usize;
-        let mut tmp = [0u32; 256];
+        let mut tmp = vec![0u32; n_exp];
+        let mut deltas = vec![0u32; n_exp];
 
         for il in 0..n_layers {
             let Some(ref hc) = layers[il].hybrid_cold else { continue };
             if hc.n_hot == 0 || hc.n_cold == 0 { continue; }
             let Some(ref hb) = hc.expert_hist_cuda else { continue };
+            let ne = hc.expert_map_host.len();
             cuda_check(
-                unsafe { fc_memcpy_d2h(tmp.as_mut_ptr() as *mut c_void, hb.ptr, 256 * 4) },
+                unsafe { fc_memcpy_d2h(tmp.as_mut_ptr() as *mut c_void, hb.ptr, ne * 4) },
                 "rebal hist d2h",
             );
             let mut layer_hits = 0u64;
-            let mut deltas = [0u32; 256];
-            for e in 0..256 {
+            for e in 0..ne {
                 let d = tmp[e].saturating_sub(self.rebal.prev_hist[il][e]);
                 self.rebal.prev_hist[il][e] = tmp[e];
                 deltas[e] = d;
@@ -424,13 +428,13 @@ impl HybridBridge {
                 continue;
             }
             let decay = 0.5_f32.powf((layer_hits as f32) / 6400.0).clamp(0.30, 0.96);
-            for e in 0..256 {
+            for e in 0..ne {
                 self.rebal.ema[il][e] = self.rebal.ema[il][e] * decay + (deltas[e] as f32);
             }
 
             let mut hot_scores: Vec<(f32, usize)> = Vec::with_capacity(hc.n_hot);
             let mut cold_scores: Vec<(f32, usize)> = Vec::with_capacity(hc.n_cold);
-            for e in 0..256 {
+            for e in 0..ne {
                 let s = self.rebal.ema[il][e];
                 if hc.expert_map_host[e] >= 0 {
                     hot_scores.push((s, e));
@@ -542,7 +546,7 @@ impl HybridBridge {
             let ema = &self.rebal.ema[il];
             let mut hot: Vec<(f32, usize)> = Vec::with_capacity(hc.n_hot);
             let mut cold: Vec<(f32, usize)> = Vec::with_capacity(hc.n_cold);
-            for e in 0..256 {
+            for e in 0..hc.expert_map_host.len() {
                 if hc.expert_map_host[e] >= 0 {
                     hot.push((ema[e], e));
                 } else {
@@ -581,11 +585,15 @@ impl HybridBridge {
         out_heat_640: &mut [u8; 640],
     ) -> bool {
         let n_layers = layers.len().min(40);
-        if prev.len() != n_layers * 256 {
-            prev.resize(n_layers * 256, 0);
+        let n_exp = layers.first()
+            .and_then(|l| l.hybrid_cold.as_ref())
+            .map_or(256, |hc| hc.expert_map_host.len());
+        let per_bucket = (n_exp / 16).max(1);
+        if prev.len() != n_layers * n_exp {
+            prev.resize(n_layers * n_exp, 0);
         }
         cuda_check(unsafe { fc_set_device(self.cuda_dev) }, "sample_hist set_dev");
-        let mut tmp = [0u32; 256];
+        let mut tmp = vec![0u32; n_exp];
         let mut any_new = false;
         let mut bucket_deltas = [0u32; 640];
         let mut max_delta = 1u32;
@@ -593,15 +601,17 @@ impl HybridBridge {
         for il in 0..n_layers {
             let Some(ref hc) = layers[il].hybrid_cold else { continue };
             let Some(ref hb) = hc.expert_hist_cuda else { continue };
+            let ne = hc.expert_map_host.len();
             cuda_check(
-                unsafe { fc_memcpy_d2h(tmp.as_mut_ptr() as *mut c_void, hb.ptr, 256 * 4) },
+                unsafe { fc_memcpy_d2h(tmp.as_mut_ptr() as *mut c_void, hb.ptr, ne * 4) },
                 "sample_hist d2h",
             );
-            let base = il * 256;
+            let base = il * n_exp;
             for b in 0..16 {
                 let mut sum_d = 0u32;
-                for j in 0..16 {
-                    let e = b * 16 + j;
+                for j in 0..per_bucket {
+                    let e = b * per_bucket + j;
+                    if e >= ne { break; }
                     let cur = tmp[e];
                     let old = prev[base + e];
                     let d = cur.saturating_sub(old);
@@ -712,19 +722,27 @@ pub fn dump_expert_profile(
     cuda_dev: c_int,
     path: &Path,
 ) -> Result<()> {
+    let n_exp = layers.first()
+        .and_then(|l| l.hybrid_cold.as_ref())
+        .map_or(256, |hc| hc.expert_map_host.len());
     let mut lines = Vec::with_capacity(layers.len() + 1);
-    lines.push("# Qwen4 per-layer expert hotness ranking (hottest first, 256 IDs/layer)".to_string());
+    lines.push(format!("# Qwen4 per-layer expert hotness ranking (hottest first, {n_exp} IDs/layer)"));
     let mut tot_all = 0u64;
-    let budgets = [96usize, 112, 120, 128, 144, 160, 192];
+    let budgets: Vec<usize> = if n_exp <= 256 {
+        vec![96, 112, 120, 128, 144, 160, 192]
+    } else {
+        vec![24, 32, 40, 48, 56, 64, 96, 128]
+    };
     let mut budget_hits = vec![0u64; budgets.len()];
 
     cuda_check(unsafe { fc_set_device(cuda_dev) }, "dump profile set_dev");
     for lw in layers {
         let hc = lw.hybrid_cold.as_ref().expect("hybrid_cold missing");
         let hbuf = hc.expert_hist_cuda.as_ref().expect("expert_hist_cuda missing");
-        let mut counts = vec![0u32; 256];
+        let ne = hc.expert_map_host.len();
+        let mut counts = vec![0u32; ne];
         cuda_check(
-            unsafe { fc_memcpy_d2h(counts.as_mut_ptr() as *mut c_void, hbuf.ptr, 256 * 4) },
+            unsafe { fc_memcpy_d2h(counts.as_mut_ptr() as *mut c_void, hbuf.ptr, ne * 4) },
             "dump profile d2h",
         );
         let mut ranked: Vec<(usize, u32)> = counts.iter().enumerate().map(|(i, &c)| (i, c)).collect();
@@ -744,8 +762,8 @@ pub fn dump_expert_profile(
     if tot_all > 0 {
         for (bi, &k) in budgets.iter().enumerate() {
             println!(
-                "  Top-{k:3}/256 ({:4.1}% VRAM) -> {:5.1}% activation hit rate",
-                100.0 * k as f64 / 256.0,
+                "  Top-{k:3}/{n_exp} ({:4.1}% VRAM) -> {:5.1}% activation hit rate",
+                100.0 * k as f64 / (n_exp as f64),
                 100.0 * budget_hits[bi] as f64 / tot_all as f64,
             );
         }
@@ -803,6 +821,7 @@ pub fn split_and_upload_layer_experts(
             DevBuf::upload(cuda_dev, &hot_bytes)
         };
         let cold_buf = HipDevBuf::upload(&cold_bytes);
+        gguf.evict_tensor(&name);
         Ok((GpuTensor { buf: hot_buf, dtype: info.dtype }, cold_buf))
     };
 

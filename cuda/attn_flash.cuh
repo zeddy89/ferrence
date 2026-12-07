@@ -33,7 +33,7 @@ static float* g_attn_part_o[8] = { nullptr };
 extern "C" void fc_init_attn_splitk_scratch_dev(int dev) {
     if (!g_attn_part_m[dev]) {
         cudaSetDevice(dev);
-        const size_t n_heads_max = 16;
+        const size_t n_heads_max = 32;
         const size_t slots = (size_t)FC_ATTN_SCRATCH_SLOTS * n_heads_max;
         cudaMalloc(&g_attn_part_m[dev], slots * sizeof(float));
         cudaMalloc(&g_attn_part_l[dev], slots * sizeof(float));
@@ -210,11 +210,16 @@ __global__ void k_attn_gqa_splitk_p1(
     int n_head, int n_head_kv
 ) {
     constexpr int BK = 8;
-    const int kv_h     = blockIdx.x;
+    const int gqa      = n_head / n_head_kv;
+    const int g_blocks = (gqa + 7) >> 3;
+    const int kv_h     = blockIdx.x / g_blocks;
+    const int g_blk    = blockIdx.x % g_blocks;
     const int split_id = blockIdx.y;
     const int lane     = threadIdx.x;
-    const int wid      = threadIdx.y; // 0..7 = GQA head offset within kv_h
-    const int h        = kv_h * 8 + wid;
+    const int wid      = threadIdx.y; // 0..7
+    const int q_local  = g_blk * 8 + wid;
+    const bool valid_h = (q_local < gqa);
+    const int h        = kv_h * gqa + (valid_h ? q_local : 0);
 
     const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
     const int total_k   = pos_start + TM;
@@ -260,7 +265,7 @@ __global__ void k_attn_gqa_splitk_p1(
     const int prefix_end = (t_end < pos_start) ? t_end : pos_start;
     for (int t_base = t_begin; t_base < prefix_end; t_base += BK) {
         const int t_load = t_base + wid;
-        if (t_load < prefix_end) {
+        if (wid < BK && t_load < prefix_end) {
             if (!KV_Q8) {
                 const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
                 const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
@@ -323,7 +328,7 @@ __global__ void k_attn_gqa_splitk_p1(
     const int tail_start = (t_begin > pos_start) ? t_begin : pos_start;
     if (tail_start < t_end) {
         const int n_tail = t_end - tail_start;
-        if (wid < n_tail) {
+        if (wid < BK && wid < n_tail) {
             const int t_load = tail_start + wid;
             if (!KV_Q8) {
                 const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
@@ -385,6 +390,7 @@ __global__ void k_attn_gqa_splitk_p1(
     }
 
     // Write per-split partials
+    if (!valid_h) return;
 #pragma unroll
     for (int tm = 0; tm < TM; ++tm) {
         const size_t slot = ((size_t)split_id * TM + tm) * n_head + h;
@@ -509,14 +515,18 @@ __global__ void k_attn_gqa_prefill_p1(
     constexpr int BLK_M = 2 * TM_W;
     constexpr int BK = 16;
 
-    const int kv_h     = blockIdx.x;
+    const int gqa      = n_head / n_head_kv;
+    const int g_blocks = (gqa + 7) >> 3;
+    const int kv_h     = blockIdx.x / g_blocks;
+    const int g_blk    = blockIdx.x % g_blocks;
     const int split_id = blockIdx.y;
     const int q_tile   = blockIdx.z;
     const int lane     = threadIdx.x;
     const int wid      = threadIdx.y; // 0..15
     const int half_id  = wid >> 3;    // 0 or 1
-    const int g        = wid & 7;     // 0..7 GQA head offset
-    const int h        = kv_h * 8 + g;
+    const int g_off    = g_blk * 8 + (wid & 7);
+    const bool valid_h = (g_off < gqa);
+    const int h        = kv_h * gqa + (valid_h ? g_off : 0);
 
     const int blk_tok_base = q_tile * BLK_M;
     const int blk_tok_end  = (blk_tok_base + BLK_M < M) ? (blk_tok_base + BLK_M) : M;
@@ -569,7 +579,7 @@ __global__ void k_attn_gqa_prefill_p1(
     const int prefix_end = (t_end < prefix_limit) ? t_end : prefix_limit;
     for (int t_base = t_begin; t_base < prefix_end; t_base += BK) {
         const int t_load = t_base + wid;
-        if (t_load < prefix_end) {
+        if (wid < BK && t_load < prefix_end) {
             if (!KV_Q8) {
                 const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
                 const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
@@ -632,7 +642,7 @@ __global__ void k_attn_gqa_prefill_p1(
     const int tail_start = (t_begin > prefix_limit) ? t_begin : prefix_limit;
     if (tail_start < t_end) {
         const int n_tail = t_end - tail_start;
-        if (wid < n_tail) {
+        if (wid < BK && wid < n_tail) {
             const int t_load = tail_start + wid;
             if (!KV_Q8) {
                 const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
@@ -695,6 +705,7 @@ __global__ void k_attn_gqa_prefill_p1(
     }
 
     // Write output directly (n_splits == 1) or partials (n_splits > 1)
+    if (!valid_h) return;
 #pragma unroll
     for (int tm = 0; tm < TM_W; ++tm) {
         const int tok = tok_sub_base + tm;
@@ -803,15 +814,17 @@ __global__ __launch_bounds__(256, 2) void k_attn_gqa_prefill_tc_p1(
     float* __restrict__ part_o,
     int M, int pos_start, int n_splits, int n_head, int n_head_kv
 ) {
-    const int kv_h     = blockIdx.x >> 1;
-    const int g_half   = blockIdx.x & 1;
+    const int gqa      = n_head / n_head_kv;
+    const int g_groups = gqa >> 2;
+    const int kv_h     = blockIdx.x / g_groups;
+    const int g_grp    = blockIdx.x % g_groups;
     const int split_id = blockIdx.y;
     const int q_tile   = blockIdx.z;
     const int lane     = threadIdx.x;
     const int wid      = threadIdx.y;
     const int g        = wid >> 1;
     const int d_half   = wid & 1;
-    const int h        = kv_h * 8 + g_half * 4 + g;
+    const int h        = kv_h * gqa + g_grp * 4 + g;
     const int grp      = lane >> 2;
     const int t4       = lane & 3;
     const int d_off    = d_half * 128;
@@ -1049,7 +1062,9 @@ static inline int fc_launch_attn_decode_flash(
 ) {
     int dev = 0; cudaGetDevice(&dev);
     if (!g_attn_part_m[dev]) fc_init_attn_splitk_scratch_dev(dev);
-    dim3 g1(n_head_kv, FC_ATTN_NS_MAX);
+    const int gqa = n_head / n_head_kv;
+    const int g_blocks = (gqa + 7) >> 3;
+    dim3 g1(n_head_kv * g_blocks, FC_ATTN_NS_MAX);
     dim3 b1(32, 8);
     switch (M) {
         case 1: k_attn_gqa_splitk_p1<1, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
@@ -1078,7 +1093,8 @@ static inline int fc_launch_attn_prefill_flash(
     int n_head, int n_head_kv, cudaStream_t stream
 ) {
 #ifndef __HIP_PLATFORM_AMD__
-    if (!OUT_Q8_1 && M >= 16 && n_head == n_head_kv * 8) {
+    if (!OUT_Q8_1 && M >= 16 && (n_head % (n_head_kv * 4)) == 0) {
+        const int g_groups = (n_head / n_head_kv) >> 2;
         const int n_q_tiles = (M + 15) / 16;
         const int total_k   = pos_start + M;
         int max_s_scratch = FC_ATTN_SCRATCH_SLOTS / M;
@@ -1087,7 +1103,7 @@ static inline int fc_launch_attn_prefill_flash(
         int n_splits = (total_k < 1024) ? 1 : (total_k < 4096 ? 2 : (total_k < 12288 ? 4 : 8));
         if (n_splits > max_s_scratch) n_splits = max_s_scratch;
         if (n_splits < 1) n_splits = 1;
-        dim3 g1(n_head_kv * 2, n_splits, n_q_tiles);
+        dim3 g1(n_head_kv * g_groups, n_splits, n_q_tiles);
         dim3 b1(32, 8);
         if (n_splits == 1) {
             k_attn_gqa_prefill_tc_p1<KV_Q8, true><<<g1, b1, 0, stream>>>(
@@ -1128,7 +1144,8 @@ static inline int fc_launch_attn_prefill_flash(
     if (n_splits > max_s_len) n_splits = max_s_len;
     if (n_splits < 1) n_splits = 1;
 
-    dim3 g1(n_head_kv, n_splits, n_q_tiles);
+    const int g_blocks = ((n_head / n_head_kv) + 7) >> 3;
+    dim3 g1(n_head_kv * g_blocks, n_splits, n_q_tiles);
     dim3 b1(32, 16);
     if (n_splits == 1) {
         k_attn_gqa_prefill_p1<KV_Q8, true, OUT_Q8_1><<<g1, b1, 0, stream>>>(

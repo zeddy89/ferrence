@@ -43,15 +43,18 @@ struct FcPrefillWs {
     float*       tmp_f32 = nullptr;     size_t tmp_f32_cap = 0;
     FcBlockQ8_1* qx_dense = nullptr;    size_t qx_dense_cap = 0;
     // MoE prefill CSR & sorted buffers (supports up to max_m tokens)
-    int32_t*     exp_cnt = nullptr;     // [256]
-    int32_t*     exp_off = nullptr;     // [257]
-    int32_t*     sorted_tok = nullptr;  // [max_m * 8]
-    float*       sorted_wt = nullptr;   // [max_m * 8]
-    FcBlockQ8_1* qx_pf = nullptr;       // [max_m * 64]
-    float*       h_sorted = nullptr;    // [max_m * 8 * 512]
-    FcBlockQ8_1* qh_sorted = nullptr;   // [max_m * 8 * 16]
-    int16_t*     xsum16_sorted = nullptr; // [max_m * 8 * 32]
+    int32_t*     exp_cnt = nullptr;     // [512]
+    int32_t*     exp_off = nullptr;     // [513]
+    int32_t*     sorted_tok = nullptr;  // [max_m * max_tk]
+    float*       sorted_wt = nullptr;   // [max_m * max_tk]
+    FcBlockQ8_1* qx_pf = nullptr;       // [max_m * (max_k/32)]
+    float*       h_sorted = nullptr;    // [max_m * max_tk * max_inter]
+    FcBlockQ8_1* qh_sorted = nullptr;   // [max_m * max_tk * (max_inter/32)]
+    int16_t*     xsum16_sorted = nullptr; // [max_m * max_tk * (max_inter/16)]
     int          moe_max_m = 0;
+    int          moe_max_tk = 0;
+    int          moe_max_inter = 0;
+    int          moe_max_k = 0;
 };
 
 static FcPrefillWs g_pf_ws[8];
@@ -98,28 +101,35 @@ static inline FcBlockQ8_1* ensure_pf_qx(int dev, size_t need_blks) {
     return ws.qx_dense;
 }
 
-static inline FcPrefillWs& ensure_pf_moe(int dev, int M) {
+static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k = 8, int inter = 512, int K = 2048) {
     FcPrefillWs& ws = g_pf_ws[dev];
-    if (M > ws.moe_max_m) {
+    if (M > ws.moe_max_m || top_k > ws.moe_max_tk || inter > ws.moe_max_inter || K > ws.moe_max_k) {
         cudaSetDevice(dev);
         int cap = M < 256 ? 256 : M;
+        if (cap < ws.moe_max_m) cap = ws.moe_max_m;
+        int tk = top_k < ws.moe_max_tk ? ws.moe_max_tk : top_k;
+        int it = inter < ws.moe_max_inter ? ws.moe_max_inter : inter;
+        int kk = K < ws.moe_max_k ? ws.moe_max_k : K;
         if (ws.exp_cnt) {
             cudaFree(ws.exp_cnt); cudaFree(ws.exp_off);
             cudaFree(ws.sorted_tok); cudaFree(ws.sorted_wt);
             cudaFree(ws.qx_pf); cudaFree(ws.h_sorted);
             cudaFree(ws.qh_sorted); cudaFree(ws.xsum16_sorted);
         }
-        cudaMalloc(&ws.exp_cnt,       256 * sizeof(int32_t));
-        cudaMalloc(&ws.exp_off,       257 * sizeof(int32_t));
-        cudaMalloc(&ws.sorted_tok,    (size_t)cap * 8 * sizeof(int32_t));
-        cudaMalloc(&ws.sorted_wt,     (size_t)cap * 8 * sizeof(float));
-        cudaMalloc(&ws.qx_pf,         (size_t)cap * 64 * sizeof(FcBlockQ8_1));
-        cudaMalloc(&ws.h_sorted,      (size_t)cap * 8 * 512 * sizeof(float));
-        cudaMalloc(&ws.qh_sorted,     (size_t)cap * 8 * 16 * sizeof(FcBlockQ8_1));
-        cudaMalloc(&ws.xsum16_sorted, (size_t)cap * 8 * 32 * sizeof(int16_t));
-        cudaMemset(ws.qh_sorted, 0, (size_t)cap * 8 * 16 * sizeof(FcBlockQ8_1));
-        cudaMemset(ws.xsum16_sorted, 0, (size_t)cap * 8 * 32 * sizeof(int16_t));
+        cudaMalloc(&ws.exp_cnt,       512 * sizeof(int32_t));
+        cudaMalloc(&ws.exp_off,       513 * sizeof(int32_t));
+        cudaMalloc(&ws.sorted_tok,    (size_t)cap * tk * sizeof(int32_t));
+        cudaMalloc(&ws.sorted_wt,     (size_t)cap * tk * sizeof(float));
+        cudaMalloc(&ws.qx_pf,         (size_t)cap * (kk >> 5) * sizeof(FcBlockQ8_1));
+        cudaMalloc(&ws.h_sorted,      (size_t)cap * tk * it * sizeof(float));
+        cudaMalloc(&ws.qh_sorted,     (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1));
+        cudaMalloc(&ws.xsum16_sorted, (size_t)cap * tk * (it >> 4) * sizeof(int16_t));
+        cudaMemset(ws.qh_sorted, 0, (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1));
+        cudaMemset(ws.xsum16_sorted, 0, (size_t)cap * tk * (it >> 4) * sizeof(int16_t));
         ws.moe_max_m = cap;
+        ws.moe_max_tk = tk;
+        ws.moe_max_inter = it;
+        ws.moe_max_k = kk;
     }
     return ws;
 }
@@ -154,6 +164,21 @@ __global__ void k_pf_bf16_to_f16(const uint16_t* __restrict__ src, __half* __res
             dst[j] = __float2half(__uint_as_float((uint32_t)src[j] << 16));
         }
     }
+}
+
+// Q5_1 -> FP16: 1 warp per 32-elem block
+__global__ void k_pf_dequant_q5_1_f16(const uint8_t* __restrict__ src, __half* __restrict__ dst, size_t n_blocks) {
+    const size_t b = (size_t)blockIdx.x * blockDim.y + threadIdx.y;
+    if (b >= n_blocks) return;
+    const int lane = threadIdx.x;
+    const uint8_t* blk = src + b * 24;
+    const float2 dm = __half22float2(*(const __half2*)blk);
+    const uint32_t qh = *(const uint32_t*)(blk + 4);
+    const int j = lane & 15;
+    const uint8_t qv = blk[8 + j];
+    const int q4 = (lane < 16) ? (qv & 0x0Fu) : (qv >> 4);
+    const int hb = (int)((qh >> lane) & 1u) << 4;
+    dst[b * 32 + lane] = __float2half(dm.x * (float)(q4 | hb) + dm.y);
 }
 
 // Q8_0 -> FP16: 1 warp per 32-elem block (4 warps/CTA = 128 threads, 100% coalesced FP16 stores!)
@@ -290,33 +315,34 @@ __global__ void k_pf_moe_build_csr(
     int M, int top_k
 ) {
     const int tid = threadIdx.x; // 0..255
-    __shared__ int s_cnt[256];
-    __shared__ int s_cur[256];
+    __shared__ int s_cnt[512];
+    __shared__ int s_cur[512];
     s_cnt[tid] = 0;
+    s_cnt[tid + 256] = 0;
     __syncthreads();
 
     const int total = M * top_k;
     for (int i = tid; i < total; i += 256) {
         const int e = expert_ids[i];
-        if (e >= 0 && e < 256) atomicAdd(&s_cnt[e], 1);
+        if (e >= 0 && e < 512) atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
 
     if (tid == 0) {
         int acc = 0;
-        for (int e = 0; e < 256; ++e) {
+        for (int e = 0; e < 512; ++e) {
             exp_off[e] = acc;
             s_cur[e] = acc;
             exp_cnt[e] = s_cnt[e];
             acc += s_cnt[e];
         }
-        exp_off[256] = acc;
+        exp_off[512] = acc;
     }
     __syncthreads();
 
     for (int i = tid; i < total; i += 256) {
         const int e = expert_ids[i];
-        if (e >= 0 && e < 256) {
+        if (e >= 0 && e < 512) {
             const int p = atomicAdd(&s_cur[e], 1);
             sorted_tok[p] = i / top_k;
             sorted_wt[p]  = expert_wts[i];
@@ -927,7 +953,7 @@ __global__ void k_pf_moe_dn_mma(
     const int32_t* __restrict__ sorted_tok,
     const float* __restrict__ sorted_wt,
     float* __restrict__ block_out,
-    int N
+    int N, int inter = 512
 ) {
     const int e = blockIdx.y;
     const int cnt = exp_cnt[e];
@@ -964,22 +990,60 @@ __global__ void k_pf_moe_dn_mma(
         float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
         const int n_tiles = (n_t > 8) ? 2 : 1;
 
-        for (int sb = 0; sb < 2; ++sb) {
+        const int nb_q8 = inter >> 5;
+        const int n_sb = (nb_q8 + 7) >> 3;
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const int q_lim = min(8, nb_q8 - sb * 8);
             {
                 const int st_tok = tid >> 3;
                 const int st_sub = tid & 7;
-                const int p_idx = off + p0 + min(st_tok, n_t - 1);
-                const FcBlockQ8_1* src = qh_sorted + (size_t)p_idx * 16 + sb * 8 + st_sub;
-                const uint32_t* qp = (const uint32_t*)src->qs;
+                if (st_sub < q_lim) {
+                    const int p_idx = off + p0 + min(st_tok, n_t - 1);
+                    const FcBlockQ8_1* src = qh_sorted + (size_t)p_idx * nb_q8 + sb * 8 + st_sub;
+                    const uint32_t* qp = (const uint32_t*)src->qs;
 #pragma unroll
-                for (int k = 0; k < 8; ++k) s_q[st_tok][st_sub][k] = qp[k];
-                s_ds[st_tok][st_sub] = __half22float2(src->ds);
+                    for (int k = 0; k < 8; ++k) s_q[st_tok][st_sub][k] = qp[k];
+                    s_ds[st_tok][st_sub] = __half22float2(src->ds);
+                }
             }
             __syncthreads();
 
-            if constexpr (DTYPE == FC_TYPE_Q8_0) {
+            if constexpr (DTYPE == FC_TYPE_Q5_1) {
+                for (int q = 0; q < q_lim; ++q) {
+                    const size_t q_off = (size_t)(sb * 8 + q) * 24;
+                    const uint8_t* b0 = wd0 + q_off;
+                    const uint8_t* b1 = wd1 + q_off;
+                    const float2 dm0 = __half22float2(*(const __half2*)b0);
+                    const float2 dm1 = __half22float2(*(const __half2*)b1);
+                    const uint32_t qh0 = *(const uint32_t*)(b0 + 4);
+                    const uint32_t qh1 = *(const uint32_t*)(b1 + 4);
+                    const uint32_t v0  = ((const uint32_t*)(b0 + 8))[t4];
+                    const uint32_t v1  = ((const uint32_t*)(b1 + 8))[t4];
+                    const uint32_t h0l = (((qh0 >> (4 * t4)) & 0xFu) * 0x02040810u) & 0x10101010u;
+                    const uint32_t h1l = (((qh1 >> (4 * t4)) & 0xFu) * 0x02040810u) & 0x10101010u;
+                    const uint32_t h0h = (((qh0 >> (16 + 4 * t4)) & 0xFu) * 0x02040810u) & 0x10101010u;
+                    const uint32_t h1h = (((qh1 >> (16 + 4 * t4)) & 0xFu) * 0x02040810u) & 0x10101010u;
+                    const uint32_t a0 = (v0 & 0x0F0F0F0Fu) | h0l;
+                    const uint32_t a1 = (v1 & 0x0F0F0F0Fu) | h1l;
+                    const uint32_t a2 = ((v0 >> 4) & 0x0F0F0F0Fu) | h0h;
+                    const uint32_t a3 = ((v1 >> 4) & 0x0F0F0F0Fu) | h1h;
 #pragma unroll
-                for (int q = 0; q < 8; ++q) {
+                    for (int nt = 0; nt < 2; ++nt) {
+                        if (nt >= n_tiles) break;
+                        const int bt = nt * 8 + grp;
+                        const int te = nt * 8 + t4 * 2;
+                        const int to = te + 1;
+                        const float2 dse = s_ds[te][q], dso = s_ds[to][q];
+                        int32_t d0, d1, d2, d3;
+                        fc_mma_s8_m16n8k32(d0, d1, d2, d3, a0, a1, a2, a3, s_q[bt][q][t4], s_q[bt][q][t4 + 4]);
+                        acc[nt][0] += dm0.x * dse.x * (float)d0 + dm0.y * dse.y;
+                        acc[nt][1] += dm0.x * dso.x * (float)d1 + dm0.y * dso.y;
+                        acc[nt][2] += dm1.x * dse.x * (float)d2 + dm1.y * dse.y;
+                        acc[nt][3] += dm1.x * dso.x * (float)d3 + dm1.y * dso.y;
+                    }
+                }
+            } else if constexpr (DTYPE == FC_TYPE_Q8_0) {
+                for (int q = 0; q < q_lim; ++q) {
                     const size_t q_off = (size_t)(sb * 8 + q) * 34;
                     const uint8_t* b0 = wd0 + q_off;
                     const uint8_t* b1 = wd1 + q_off;
@@ -1257,6 +1321,9 @@ int fc_blas_gemm(
     const __half* w_ptr = ws.w_f16;
     if (ggml_type == FC_TYPE_F16) {
         w_ptr = (const __half*)W;
+    } else if (ggml_type == FC_TYPE_Q5_1) {
+        size_t nb = w_elems >> 5;
+        k_pf_dequant_q5_1_f16<<<(unsigned)((nb + 3) / 4), dim3(32, 4), 0, s>>>((const uint8_t*)W, ws.w_f16, nb);
     } else if (ggml_type == FC_TYPE_Q8_0) {
         size_t nb = w_elems >> 5;
         k_pf_dequant_q8_0_f16<<<(unsigned)((nb + 3) / 4), dim3(32, 4), 0, s>>>((const uint8_t*)W, ws.w_f16, nb);
@@ -1348,13 +1415,14 @@ int fc_moe_prefill_fused(
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
     // Allocate +16 extra safety rows in qh_sorted/xsum16_sorted so padded TM=16 reads at the end of CSR never OOB!
-    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2);
+    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K);
 
     const int nb_k = K >> 5;
     k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(cur_x, ws.qx_pf, nb_k);
     k_pf_moe_build_csr<<<1, 256, 0, s>>>(expert_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
 
     auto pf_rb = [](int dt, int dim) -> size_t {
+        if (dt == FC_TYPE_Q5_1) return (size_t)(dim / 32) * 24;
         if (dt == FC_TYPE_Q8_0) return (size_t)(dim / 32) * 34;
         if (dt == FC_TYPE_Q4_K) return (size_t)(dim / 256) * 144;
         if (dt == FC_TYPE_Q5_K) return (size_t)(dim / 256) * 176;
@@ -1363,10 +1431,10 @@ int fc_moe_prefill_fused(
     const size_t grb = pf_rb(gate_type, K);
     const size_t urb = pf_rb(up_type, K);
     const int total_pairs = M * top_k;
-    const int nb_i = inter >> 5; // 16
+    const int nb_i = inter >> 5;
     const size_t drb = pf_rb(down_type, inter);
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-    dim3 g_gu(inter / 64, 256);
+    dim3 g_gu(inter / 64, 512);
     if (gate_type == FC_TYPE_Q4_K) {
         k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
@@ -1397,28 +1465,33 @@ int fc_moe_prefill_fused(
         ws.h_sorted, ws.qh_sorted, nb_i
     );
     cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-    dim3 g_dn(N / 64, 256);
+    dim3 g_dn(N / 64, 512);
     if (down_type == FC_TYPE_Q5_K) {
         k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.qh_sorted,
-            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
         );
     } else if (down_type == FC_TYPE_Q6_K) {
         k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.qh_sorted,
-            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+        );
+    } else if (down_type == FC_TYPE_Q5_1) {
+        k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_down, drb, ws.qh_sorted,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
         );
     } else if (down_type == FC_TYPE_Q8_0) {
         k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.qh_sorted,
-            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
         );
     } else {
         return -3;
     }
 #else
-    if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && inter == 512) {
-        dim3 g_gu(inter / 64, 256);
+    if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
+        dim3 g_gu(inter / 64, 512);
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
             k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
@@ -1441,27 +1514,32 @@ int fc_moe_prefill_fused(
             ws.h_sorted, ws.qh_sorted, nb_i
         );
         cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-        dim3 g_dn(N / 64, 256);
+        dim3 g_dn(N / 64, 512);
         if (down_type == FC_TYPE_Q5_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
             );
         } else if (down_type == FC_TYPE_Q6_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+            );
+        } else if (down_type == FC_TYPE_Q5_1) {
+            k_pf_moe_dn_mma<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
             );
         } else if (down_type == FC_TYPE_Q8_0) {
             k_pf_moe_dn_mma<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
             );
         } else {
             return -3;
         }
     } else {
-    dim3 g_gu((inter + 3) / 4, 256);
+    dim3 g_gu((inter + 3) / 4, 512);
     if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
         k_pf_moe_gu_grouped<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
@@ -1481,7 +1559,7 @@ int fc_moe_prefill_fused(
     );
 
     cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-    dim3 g_dn((N + 3) / 4, 256);
+    dim3 g_dn((N + 3) / 4, 512);
     if (down_type == FC_TYPE_Q5_K) {
         k_pf_moe_dn_grouped<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.qh_sorted, ws.xsum16_sorted,
@@ -1532,7 +1610,7 @@ int fc_moe_prefill_hot_only(
 ) {
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
-    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2);
+    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K);
 
     const FcBlockQ8_1* qx_use = (const FcBlockQ8_1*)qx_in;
     if (qx_use == nullptr) {
@@ -1543,6 +1621,7 @@ int fc_moe_prefill_hot_only(
     k_pf_moe_build_csr<<<1, 256, 0, s>>>(hot_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
 
     auto pf_rb = [](int dt, int dim) -> size_t {
+        if (dt == FC_TYPE_Q5_1) return (size_t)(dim / 32) * 24;
         if (dt == FC_TYPE_Q8_0) return (size_t)(dim / 32) * 34;
         if (dt == FC_TYPE_Q4_K) return (size_t)(dim / 256) * 144;
         if (dt == FC_TYPE_Q5_K) return (size_t)(dim / 256) * 176;
@@ -1555,8 +1634,8 @@ int fc_moe_prefill_hot_only(
     const size_t drb = pf_rb(down_type, inter);
 
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-    if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && inter == 512) {
-        dim3 g_gu(inter / 64, 256);
+    if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
+        dim3 g_gu(inter / 64, 512);
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
             k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
@@ -1579,21 +1658,26 @@ int fc_moe_prefill_hot_only(
             ws.h_sorted, ws.qh_sorted, nb_i
         );
         cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-        dim3 g_dn(N / 64, 256);
+        dim3 g_dn(N / 64, 512);
         if (down_type == FC_TYPE_Q5_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
             );
         } else if (down_type == FC_TYPE_Q6_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+            );
+        } else if (down_type == FC_TYPE_Q5_1) {
+            k_pf_moe_dn_mma<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
             );
         } else if (down_type == FC_TYPE_Q8_0) {
             k_pf_moe_dn_mma<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
             );
         } else {
             return -3;
@@ -1601,7 +1685,7 @@ int fc_moe_prefill_hot_only(
         return (int)cudaGetLastError();
     }
 #endif
-    dim3 g_gu((inter + 3) / 4, 256);
+    dim3 g_gu((inter + 3) / 4, 512);
     if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
         k_pf_moe_gu_grouped<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
@@ -1621,7 +1705,7 @@ int fc_moe_prefill_hot_only(
     );
 
     cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-    dim3 g_dn((N + 3) / 4, 256);
+    dim3 g_dn((N + 3) / 4, 512);
     if (down_type == FC_TYPE_Q5_K) {
         k_pf_moe_dn_grouped<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.qh_sorted, ws.xsum16_sorted,

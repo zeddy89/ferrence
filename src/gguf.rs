@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub enum GgmlType {
     F32 = 0,
     F16 = 1,
+    Q5_1 = 7,
     Q8_0 = 8,
     Q4K = 12,
     Q5K = 13,
@@ -23,6 +24,7 @@ impl GgmlType {
         match v {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
+            7 => Ok(Self::Q5_1),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4K),
             13 => Ok(Self::Q5K),
@@ -36,7 +38,7 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q8_0 | Self::Iq4Nl => 32,
+            Self::Q5_1 | Self::Q8_0 | Self::Iq4Nl => 32,
             Self::Q4K | Self::Q5K | Self::Q6K => 256,
         }
     }
@@ -45,6 +47,7 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
+            Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::Iq4Nl => 18,
             Self::Q4K => 144,
@@ -157,6 +160,7 @@ impl TensorInfo {
 
 pub struct GgufModel {
     pub mmaps: Vec<Mmap>,
+    pub files: Vec<File>,
     pub kv: HashMap<String, GgufValue>,
     pub tensors: HashMap<String, TensorInfo>,
 }
@@ -287,6 +291,7 @@ impl GgufModel {
         }
 
         let mut mmaps = Vec::with_capacity(paths.len());
+        let mut files = Vec::with_capacity(paths.len());
         let mut kv = HashMap::new();
         let mut tensors = HashMap::new();
 
@@ -355,9 +360,10 @@ impl GgufModel {
                 );
             }
             mmaps.push(mmap);
+            files.push(file);
         }
 
-        Ok(Self { mmaps, kv, tensors })
+        Ok(Self { mmaps, files, kv, tensors })
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Result<(&TensorInfo, &[u8])> {
@@ -367,6 +373,41 @@ impl GgufModel {
             .ok_or_else(|| anyhow!("missing tensor: {name}"))?;
         let slice = &self.mmaps[info.shard_idx][info.data_offset..info.data_offset + info.nbytes];
         Ok((info, slice))
+    }
+
+    /// Synchronously drop clean file-backed page-cache pages for an already-uploaded tensor
+    /// so 70+ GiB GGUF weights do not compete with ROCm/TTM unified-RAM allocations.
+    pub fn evict_tensor(&self, name: &str) {
+        #[cfg(target_os = "linux")]
+        if let Some(info) = self.tensors.get(name) {
+            if info.nbytes < 1024 * 1024 { return; }
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn madvise(addr: *mut std::os::raw::c_void, length: usize, advice: std::os::raw::c_int) -> std::os::raw::c_int;
+                fn posix_fadvise(fd: std::os::raw::c_int, offset: i64, len: i64, advice: std::os::raw::c_int) -> std::os::raw::c_int;
+            }
+            const PAGE: usize = 4096;
+            const MADV_DONTNEED: std::os::raw::c_int = 4;
+            const POSIX_FADV_DONTNEED: std::os::raw::c_int = 4;
+            let slice = &self.mmaps[info.shard_idx][info.data_offset..info.data_offset + info.nbytes];
+            let start = slice.as_ptr() as usize;
+            let end = start + slice.len();
+            let a_start = (start + PAGE - 1) & !(PAGE - 1);
+            let a_end = end & !(PAGE - 1);
+            if a_end > a_start {
+                unsafe {
+                    let _ = madvise(a_start as *mut std::os::raw::c_void, a_end - a_start, MADV_DONTNEED);
+                }
+            }
+            let fd = self.files[info.shard_idx].as_raw_fd();
+            let f_start = (info.data_offset + PAGE - 1) & !(PAGE - 1);
+            let f_end = (info.data_offset + info.nbytes) & !(PAGE - 1);
+            if f_end > f_start {
+                unsafe {
+                    let _ = posix_fadvise(fd, f_start as i64, (f_end - f_start) as i64, POSIX_FADV_DONTNEED);
+                }
+            }
+        }
     }
 
     pub fn kv_u32(&self, key: &str) -> Result<u32> {
@@ -428,11 +469,14 @@ impl Qwen4HParams {
         let n_embd = gguf.kv_u32("qwen4exp.embedding_length")? as usize;
         let n_vocab = gguf.tensors.get("token_embd.weight")
             .ok_or_else(|| anyhow!("missing token_embd.weight"))?.dims[1];
-        let is_recr = gguf
-            .kv
-            .get("qwen4exp.attention.recurrent_layers")
-            .ok_or_else(|| anyhow!("missing recurrent_layers"))?
-            .as_bool_vec()?;
+        let is_recr = if let Some(v) = gguf.kv.get("qwen4exp.attention.recurrent_layers") {
+            v.as_bool_vec()?
+        } else if let Some(v) = gguf.kv.get("qwen4exp.attention.compress_ratios") {
+            v.as_u32_vec()?.into_iter().take(n_layer).map(|r| r == 0).collect()
+        } else {
+            let interval = gguf.kv_u32("qwen4exp.full_attention_interval").unwrap_or(4).max(1) as usize;
+            (0..n_layer).map(|i| (i + 1) % interval != 0).collect()
+        };
 
         let ple_layers = gguf
             .kv

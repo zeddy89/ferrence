@@ -502,7 +502,7 @@ __global__ void k_hip_moe_wmma_dn(
     const int32_t* __restrict__ sorted_tok,
     const float*   __restrict__ sorted_wt,
     float* __restrict__ block_out,
-    int N
+    int N, int inter = 512
 ) {
     const int e = blockIdx.y;
     const int cnt = exp_cnt[e];
@@ -532,20 +532,80 @@ __global__ void k_hip_moe_wmma_dn(
 
         const bool two_m = (n_t > 16);
         float a0[8] = {0}, a1[8] = {0};
+        const int nb_q8 = inter >> 5;
+        const int n_sb = (nb_q8 + 7) >> 3;
 
         #pragma unroll 1
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < n_sb; ++b) {
             const uint8_t* blk = wd_row + (size_t)b * bs;
-            if constexpr (DTYPE == FC_TYPE_Q8_0) {
+            const int pairs_in_sb = min(4, (nb_q8 - b * 8 + 1) >> 1);
+            if constexpr (DTYPE == FC_TYPE_Q5_1) {
                 #pragma unroll 1
-                for (int c = 0; c < 4; ++c) {
+                for (int c = 0; c < pairs_in_sb; ++c) {
                     const int n_steps = two_m ? 2 : 1;
                     for (int step = 0; step < n_steps; ++step) {
                         const int mr = step * 16 + (tid >> 3);
                         const int sb = (tid >> 2) & 1;
                         const int q  = tid & 3;
-                        if (mr < n_t) {
-                            const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * 16 + b * 8 + 2 * c + sb;
+                        const int b_idx = b * 8 + 2 * c + sb;
+                        if (mr < n_t && b_idx < nb_q8) {
+                            const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * nb_q8 + b_idx;
+                            *(int2*)(&sH[mr][sb * 32 + q * 8]) = *(const int2*)(hb->qs + q * 8);
+                            if (q == 0) { const float2 ds = __half22float2(hb->ds); sHd[mr][sb] = ds.x; sHs[mr][sb] = ds.y; }
+                        } else {
+                            *(int2*)(&sH[mr][sb * 32 + q * 8]) = make_int2(0, 0);
+                            if (q == 0) { sHd[mr][sb] = 0.0f; sHs[mr][sb] = 0.0f; }
+                        }
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int b_idx = b * 8 + 2 * c + sub;
+                        if (b_idx >= nb_q8) break;
+                        const uint8_t* qb = wd_row + (size_t)b_idx * 24;
+                        const float2 dm = __half22float2(*(const __half2*)qb);
+                        const uint32_t qh = *(const uint32_t*)(qb + 4);
+                        const uint2 v0 = *(const uint2*)(qb + 8);
+                        const uint2 v1 = *(const uint2*)(qb + 16);
+                        fc_i32x4 wa = {
+                            (int)((v0.x & 0x0F0F0F0Fu) | ((((qh >>  0) & 0xFu) * 0x02040810u) & 0x10101010u)),
+                            (int)((v0.y & 0x0F0F0F0Fu) | ((((qh >>  4) & 0xFu) * 0x02040810u) & 0x10101010u)),
+                            (int)((v1.x & 0x0F0F0F0Fu) | ((((qh >>  8) & 0xFu) * 0x02040810u) & 0x10101010u)),
+                            (int)((v1.y & 0x0F0F0F0Fu) | ((((qh >> 12) & 0xFu) * 0x02040810u) & 0x10101010u))
+                        };
+                        fc_i32x4 wb = {
+                            (int)(((v0.x >> 4) & 0x0F0F0F0Fu) | ((((qh >> 16) & 0xFu) * 0x02040810u) & 0x10101010u)),
+                            (int)(((v0.y >> 4) & 0x0F0F0F0Fu) | ((((qh >> 20) & 0xFu) * 0x02040810u) & 0x10101010u)),
+                            (int)(((v1.x >> 4) & 0x0F0F0F0Fu) | ((((qh >> 24) & 0xFu) * 0x02040810u) & 0x10101010u)),
+                            (int)(((v1.y >> 4) & 0x0F0F0F0Fu) | ((((qh >> 28) & 0xFu) * 0x02040810u) & 0x10101010u))
+                        };
+                        const int ko = sub * 32;
+                        fc_i32x8 cc = {0,0,0,0,0,0,0,0};
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][ko + 0]),  true, wa, cc, false);
+                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][ko + 16]), true, wb, cc, false);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dm.x * sHd[mr][sub]) + dm.y * sHs[mr][sub]; }
+                        if (two_m) {
+                            fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][ko + 0]),  true, wa, cc1, false);
+                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][ko + 16]), true, wb, cc1, false);
+                            #pragma unroll
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dm.x * sHd[mr][sub]) + dm.y * sHs[mr][sub]; }
+                        }
+                    }
+                    __syncthreads();
+                }
+            } else if constexpr (DTYPE == FC_TYPE_Q8_0) {
+                #pragma unroll 1
+                for (int c = 0; c < pairs_in_sb; ++c) {
+                    const int n_steps = two_m ? 2 : 1;
+                    for (int step = 0; step < n_steps; ++step) {
+                        const int mr = step * 16 + (tid >> 3);
+                        const int sb = (tid >> 2) & 1;
+                        const int q  = tid & 3;
+                        const int b_idx = b * 8 + 2 * c + sb;
+                        if (mr < n_t && b_idx < nb_q8) {
+                            const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * nb_q8 + b_idx;
                             *(int2*)(&sH[mr][sb * 32 + q * 8]) = *(const int2*)(hb->qs + q * 8);
                             if (q == 0) { const float2 ds = __half22float2(hb->ds); sHd[mr][sb] = ds.x; sHs[mr][sb] = ds.y; }
                         } else {
@@ -575,7 +635,7 @@ __global__ void k_hip_moe_wmma_dn(
                             for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][0]); }
                         }
                     }
-                    {
+                    if (b * 8 + 2 * c + 1 < nb_q8) {
                         const uint8_t* qb = wd_row + (size_t)(b * 8 + 2 * c + 1) * 34;
                         const float dw = fc_load_f16_unaligned(qb);
                         const uint16_t* sp = (const uint16_t*)(qb + 2);
@@ -608,7 +668,7 @@ __global__ void k_hip_moe_wmma_dn(
                         const int sb = (tid >> 2) & 1;
                         const int q  = tid & 3;
                         if (mr < n_t) {
-                            const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * 16 + b * 8 + 2 * c + sb;
+                            const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * nb_q8 + b * 8 + 2 * c + sb;
                             *(int2*)(&sH[mr][sb * 32 + q * 8]) = *(const int2*)(hb->qs + q * 8);
                             if (q == 0) { const float2 ds = __half22float2(hb->ds); sHd[mr][sb] = ds.x; sHs[mr][sb] = ds.y; }
                         } else {
@@ -699,7 +759,7 @@ __global__ void k_hip_moe_wmma_dn(
                             const int sb = (tid >> 2) & 1;
                             const int q  = tid & 3;
                             if (mr < n_t) {
-                                const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * 16 + b * 8 + hi * 4 + pass * 2 + sb;
+                                const FcBlockQ8_1* hb = qh_sorted + (size_t)(off + p0 + mr) * nb_q8 + b * 8 + hi * 4 + pass * 2 + sb;
                                 *(int2*)(&sH[mr][sb * 32 + q * 8]) = *(const int2*)(hb->qs + q * 8);
                                 if (q == 0) sHd[mr][sb] = __low2float(hb->ds);
                             } else {

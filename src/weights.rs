@@ -13,7 +13,36 @@ impl GpuTensor {
     fn load(gguf: &GgufModel, name: &str, dev: c_int) -> Result<Self> {
         let (info, slice) = gguf.tensor_bytes(name)?;
         let buf = DevBuf::upload(dev, slice);
+        gguf.evict_tensor(name);
         Ok(Self { buf, dtype: info.dtype })
+    }
+    fn load_concat(gguf: &GgufModel, name_a: &str, name_b: &str, dev: c_int) -> Result<Self> {
+        let (info_a, slice_a) = gguf.tensor_bytes(name_a)?;
+        let (info_b, slice_b) = gguf.tensor_bytes(name_b)?;
+        anyhow::ensure!(
+            info_a.dtype == info_b.dtype,
+            "load_concat dtype mismatch for {name_a} ({:?}) vs {name_b} ({:?})",
+            info_a.dtype, info_b.dtype
+        );
+        let mut combined = Vec::with_capacity(slice_a.len() + slice_b.len());
+        combined.extend_from_slice(slice_a);
+        combined.extend_from_slice(slice_b);
+        let buf = DevBuf::upload(dev, &combined);
+        gguf.evict_tensor(name_a);
+        gguf.evict_tensor(name_b);
+        Ok(Self { buf, dtype: info_a.dtype })
+    }
+    fn load_f32_scaled(gguf: &GgufModel, name: &str, scale: f32, dev: c_int) -> Result<Self> {
+        let (info, slice) = gguf.tensor_bytes(name)?;
+        anyhow::ensure!(info.dtype == GgmlType::F32, "{name} must be F32 for load_f32_scaled, got {:?}", info.dtype);
+        anyhow::ensure!(slice.len() % 4 == 0, "{name} F32 byte len {} not divisible by 4", slice.len());
+        let mut scaled = Vec::with_capacity(slice.len());
+        for chunk in slice.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * scale;
+            scaled.extend_from_slice(&v.to_le_bytes());
+        }
+        let buf = DevBuf::upload(dev, &scaled);
+        Ok(Self { buf, dtype: GgmlType::F32 })
     }
     pub fn ptr(&self) -> *const std::os::raw::c_void { self.buf.ptr }
     pub fn f32_ptr(&self) -> *const f32 { self.buf.as_f32() }
@@ -57,9 +86,11 @@ pub struct LayerWeights {
     pub dev: c_int,
     pub hc_attn_norm: GpuTensor,
     pub hc_attn_down_inject: GpuTensor,
+    pub hc_attn_inject: Option<GpuTensor>,
     pub hc_attn_up: GpuTensor,
     pub hc_ffn_norm: GpuTensor,
     pub hc_ffn_down_inject: GpuTensor,
+    pub hc_ffn_inject: Option<GpuTensor>,
     pub hc_ffn_up: GpuTensor,
     pub ple: Option<PleLayerWeights>,
     pub mixer: MixerWeights,
@@ -134,11 +165,27 @@ impl ModelWeights {
                 Ok(t)
             };
 
+            let inv_hc = 1.0f32 / (hp.hc as f32);
+            let mut extra_bytes: usize = 0;
             let hc_attn_norm = load_t("hc_attn_norm.weight")?;
-            let hc_attn_down_inject = load_t("hc_attn_down_inject.weight")?;
+            let (hc_attn_down_inject, hc_attn_inject) = if gguf.tensors.contains_key(&format!("{p}.hc_attn_down_inject.weight")) {
+                (load_t("hc_attn_down_inject.weight")?, None)
+            } else {
+                let d = load_t("hc_attn_down.weight")?;
+                let inj = GpuTensor::load_f32_scaled(gguf, &format!("{p}.hc_attn_inject.weight"), inv_hc, dev)?;
+                extra_bytes += inj.buf.bytes;
+                (d, Some(inj))
+            };
             let hc_attn_up = load_t("hc_attn_up.weight")?;
             let hc_ffn_norm = load_t("hc_ffn_norm.weight")?;
-            let hc_ffn_down_inject = load_t("hc_ffn_down_inject.weight")?;
+            let (hc_ffn_down_inject, hc_ffn_inject) = if gguf.tensors.contains_key(&format!("{p}.hc_ffn_down_inject.weight")) {
+                (load_t("hc_ffn_down_inject.weight")?, None)
+            } else {
+                let d = load_t("hc_ffn_down.weight")?;
+                let inj = GpuTensor::load_f32_scaled(gguf, &format!("{p}.hc_ffn_inject.weight"), inv_hc, dev)?;
+                extra_bytes += inj.buf.bytes;
+                (d, Some(inj))
+            };
             let hc_ffn_up = load_t("hc_ffn_up.weight")?;
 
             let ple = if hp.ple_layer == Some(il) {
@@ -155,9 +202,23 @@ impl ModelWeights {
             };
 
             let mixer = if hp.is_recr[il] {
+                let attn_qkv_gate = if gguf.tensors.contains_key(&format!("{p}.attn_qkv_gate.weight")) {
+                    load_t("attn_qkv_gate.weight")?
+                } else {
+                    let t = GpuTensor::load_concat(gguf, &format!("{p}.attn_qkv.weight"), &format!("{p}.attn_gate.weight"), dev)?;
+                    extra_bytes += t.buf.bytes;
+                    t
+                };
+                let ssm_beta_alpha = if gguf.tensors.contains_key(&format!("{p}.ssm_beta_alpha.weight")) {
+                    load_t("ssm_beta_alpha.weight")?
+                } else {
+                    let t = GpuTensor::load_concat(gguf, &format!("{p}.ssm_beta.weight"), &format!("{p}.ssm_alpha.weight"), dev)?;
+                    extra_bytes += t.buf.bytes;
+                    t
+                };
                 MixerWeights::Gdn(GdnWeights {
-                    attn_qkv_gate: load_t("attn_qkv_gate.weight")?,
-                    ssm_beta_alpha: load_t("ssm_beta_alpha.weight")?,
+                    attn_qkv_gate,
+                    ssm_beta_alpha,
                     ssm_conv1d: load_t("ssm_conv1d.weight")?,
                     ssm_dt: load_t("ssm_dt.bias")?,
                     ssm_a: load_t("ssm_a")?,
@@ -184,15 +245,19 @@ impl ModelWeights {
             let ffn_up_shexp = load_t("ffn_up_shexp.weight")?;
             let ffn_down_shexp = load_t("ffn_down_shexp.weight")?;
 
+            drop(load_t);
+            lbytes += extra_bytes;
             if il < split_layer { bytes_s0 += lbytes; } else { bytes_s1 += lbytes; }
 
             layers.push(LayerWeights {
                 dev,
                 hc_attn_norm,
                 hc_attn_down_inject,
+                hc_attn_inject,
                 hc_attn_up,
                 hc_ffn_norm,
                 hc_ffn_down_inject,
+                hc_ffn_inject,
                 hc_ffn_up,
                 ple,
                 mixer,
@@ -264,11 +329,27 @@ impl ModelWeights {
                 cuda_dense_bytes += t.buf.bytes;
                 Ok(t)
             };
+            let inv_hc = 1.0f32 / (hp.hc as f32);
+            let mut extra_dense_bytes: usize = 0;
             let hc_attn_norm = load_t("hc_attn_norm.weight")?;
-            let hc_attn_down_inject = load_t("hc_attn_down_inject.weight")?;
+            let (hc_attn_down_inject, hc_attn_inject) = if gguf.tensors.contains_key(&format!("{p}.hc_attn_down_inject.weight")) {
+                (load_t("hc_attn_down_inject.weight")?, None)
+            } else {
+                let d = load_t("hc_attn_down.weight")?;
+                let inj = GpuTensor::load_f32_scaled(gguf, &format!("{p}.hc_attn_inject.weight"), inv_hc, dev)?;
+                extra_dense_bytes += inj.buf.bytes;
+                (d, Some(inj))
+            };
             let hc_attn_up = load_t("hc_attn_up.weight")?;
             let hc_ffn_norm = load_t("hc_ffn_norm.weight")?;
-            let hc_ffn_down_inject = load_t("hc_ffn_down_inject.weight")?;
+            let (hc_ffn_down_inject, hc_ffn_inject) = if gguf.tensors.contains_key(&format!("{p}.hc_ffn_down_inject.weight")) {
+                (load_t("hc_ffn_down_inject.weight")?, None)
+            } else {
+                let d = load_t("hc_ffn_down.weight")?;
+                let inj = GpuTensor::load_f32_scaled(gguf, &format!("{p}.hc_ffn_inject.weight"), inv_hc, dev)?;
+                extra_dense_bytes += inj.buf.bytes;
+                (d, Some(inj))
+            };
             let hc_ffn_up = load_t("hc_ffn_up.weight")?;
             let ple = if hp.ple_layer == Some(il) {
                 Some(PleLayerWeights {
@@ -283,9 +364,23 @@ impl ModelWeights {
                 None
             };
             let mixer = if hp.is_recr[il] {
+                let attn_qkv_gate = if gguf.tensors.contains_key(&format!("{p}.attn_qkv_gate.weight")) {
+                    load_t("attn_qkv_gate.weight")?
+                } else {
+                    let t = GpuTensor::load_concat(gguf, &format!("{p}.attn_qkv.weight"), &format!("{p}.attn_gate.weight"), dev)?;
+                    extra_dense_bytes += t.buf.bytes;
+                    t
+                };
+                let ssm_beta_alpha = if gguf.tensors.contains_key(&format!("{p}.ssm_beta_alpha.weight")) {
+                    load_t("ssm_beta_alpha.weight")?
+                } else {
+                    let t = GpuTensor::load_concat(gguf, &format!("{p}.ssm_beta.weight"), &format!("{p}.ssm_alpha.weight"), dev)?;
+                    extra_dense_bytes += t.buf.bytes;
+                    t
+                };
                 MixerWeights::Gdn(GdnWeights {
-                    attn_qkv_gate: load_t("attn_qkv_gate.weight")?,
-                    ssm_beta_alpha: load_t("ssm_beta_alpha.weight")?,
+                    attn_qkv_gate,
+                    ssm_beta_alpha,
                     ssm_conv1d: load_t("ssm_conv1d.weight")?,
                     ssm_dt: load_t("ssm_dt.bias")?,
                     ssm_a: load_t("ssm_a")?,
@@ -308,14 +403,16 @@ impl ModelWeights {
             let ffn_up_shexp = load_t("ffn_up_shexp.weight")?;
             let ffn_down_shexp = load_t("ffn_down_shexp.weight")?;
 
+            drop(load_t);
+            cuda_dense_bytes += extra_dense_bytes;
             for sfx in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
                 let (_, sl) = gguf.tensor_bytes(&format!("{p}.{sfx}"))?;
                 total_routed_bytes += sl.len();
             }
 
             partial_layers.push((
-                hc_attn_norm, hc_attn_down_inject, hc_attn_up,
-                hc_ffn_norm, hc_ffn_down_inject, hc_ffn_up,
+                hc_attn_norm, hc_attn_down_inject, hc_attn_inject, hc_attn_up,
+                hc_ffn_norm, hc_ffn_down_inject, hc_ffn_inject, hc_ffn_up,
                 ple, mixer, ffn_gate_inp,
                 ffn_gate_inp_shexp, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp,
             ));
@@ -337,9 +434,14 @@ impl ModelWeights {
             let n_full = hp.is_recr.iter().filter(|&&r| !r).count();
             let kv_row_b = if kv_q8 { 272 } else { hp.head_dim * 2 };
             let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b;
-            // Scale VRAM reserve cleanly for max_batch > 256 (+1 MiB per extra batch slot across s0/s1 + prefill ws)
-            let extra_mb = max_batch.saturating_sub(256);
-            let reserve = (1300 + extra_mb) * 1024 * 1024;
+            // Scale VRAM reserve cleanly for larger embd/DFlash2 and max_batch > 256
+            let base_res = if hp.n_embd > 2048 { 2150 } else { 1300 };
+            let extra_mb = if hp.n_embd > 2048 {
+                max_batch.saturating_sub(256) * 2
+            } else {
+                max_batch.saturating_sub(256)
+            };
+            let reserve = (base_res + extra_mb) * 1024 * 1024;
             let avail = free_b.saturating_sub(kv_total + reserve);
             let bytes_per_slot = (total_routed_bytes / hp.n_expert).max(1);
             (avail / bytes_per_slot).min(hp.n_expert)
@@ -387,20 +489,22 @@ impl ModelWeights {
                 dev,
                 hc_attn_norm: part.0,
                 hc_attn_down_inject: part.1,
-                hc_attn_up: part.2,
-                hc_ffn_norm: part.3,
-                hc_ffn_down_inject: part.4,
-                hc_ffn_up: part.5,
-                ple: part.6,
-                mixer: part.7,
-                ffn_gate_inp: part.8,
+                hc_attn_inject: part.2,
+                hc_attn_up: part.3,
+                hc_ffn_norm: part.4,
+                hc_ffn_down_inject: part.5,
+                hc_ffn_inject: part.6,
+                hc_ffn_up: part.7,
+                ple: part.8,
+                mixer: part.9,
+                ffn_gate_inp: part.10,
                 ffn_gate_exps,
                 ffn_up_exps,
                 ffn_down_exps,
-                ffn_gate_inp_shexp: part.9,
-                ffn_gate_shexp: part.10,
-                ffn_up_shexp: part.11,
-                ffn_down_shexp: part.12,
+                ffn_gate_inp_shexp: part.11,
+                ffn_gate_shexp: part.12,
+                ffn_up_shexp: part.13,
+                ffn_down_shexp: part.14,
                 hybrid_cold: Some(cold),
             });
         }

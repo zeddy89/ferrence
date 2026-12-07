@@ -37,7 +37,29 @@ int fc_malloc(void** ptr, size_t bytes) { return (int)hipMalloc(ptr, bytes); }
 int fc_free(void* ptr) { return (int)hipFree(ptr); }
 int fc_malloc_host(void** ptr, size_t bytes) { return (int)hipHostMalloc(ptr, bytes, hipHostMallocDefault); }
 int fc_free_host(void* ptr) { return (int)hipHostFree(ptr); }
-int fc_memcpy_h2d(void* dst, const void* src, size_t bytes) { return (int)hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice); }
+static void* g_hip_h2d_stage = nullptr;
+static constexpr size_t FC_HIP_STAGE_BYTES = 16ULL * 1024 * 1024;
+int fc_memcpy_h2d(void* dst, const void* src, size_t bytes) {
+    if (bytes <= 256 * 1024) {
+        return (int)hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+    }
+    if (!g_hip_h2d_stage) {
+        hipError_t se = hipHostMalloc(&g_hip_h2d_stage, FC_HIP_STAGE_BYTES, hipHostMallocDefault);
+        if (se != hipSuccess) return (int)hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+    }
+    const uint8_t* sp = (const uint8_t*)src;
+    uint8_t* dp = (uint8_t*)dst;
+    size_t off = 0;
+    while (off < bytes) {
+        size_t chunk = bytes - off;
+        if (chunk > FC_HIP_STAGE_BYTES) chunk = FC_HIP_STAGE_BYTES;
+        __builtin_memcpy(g_hip_h2d_stage, sp + off, chunk);
+        hipError_t e = hipMemcpy(dp + off, g_hip_h2d_stage, chunk, hipMemcpyHostToDevice);
+        if (e != hipSuccess) return (int)e;
+        off += chunk;
+    }
+    return 0;
+}
 int fc_memcpy_d2h(void* dst, const void* src, size_t bytes) { return (int)hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost); }
 int fc_memcpy_d2d(void* dst, const void* src, size_t bytes) { return (int)hipMemcpy(dst, src, bytes, hipMemcpyDeviceToDevice); }
 int fc_memset(void* dst, int val, size_t bytes) { return (int)hipMemset(dst, val, bytes); }

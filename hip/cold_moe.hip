@@ -11,14 +11,15 @@ namespace fhc {
 
 struct MoeGroupMeta {
     int32_t n_unique;
-    int32_t exp_id[64];
-    uint8_t count[64];
-    uint8_t toks[64][8];
-    uint8_t slots[64][8];
+    int32_t exp_id[128];
+    uint8_t count[128];
+    uint8_t toks[128][8];
+    uint8_t slots[128][8];
 };
 
 static inline size_t row_bytes(int dtype, int K) {
     switch (dtype) {
+        case FC_TYPE_Q5_1: return (size_t)(K / 32)  * 24;
         case FC_TYPE_Q4_K: return (size_t)(K / 256) * 144;
         case FC_TYPE_Q5_K: return (size_t)(K / 256) * 176;
         case FC_TYPE_Q6_K: return (size_t)(K / 256) * 210;
@@ -209,13 +210,14 @@ __global__ void k_moe_build_groups_and_stage(
         qx_c[i] = qx_gtt[i];
     }
 
-    // 2. First 64 threads stage ids/wts + build unique expert groups
-    __shared__ int s_eid_to_u[256];
-    __shared__ int s_cnt[64];
+    // 2. Stage ids/wts + build unique expert groups (up to 512 experts, 128 slots)
+    __shared__ int s_eid_to_u[512];
+    __shared__ int s_cnt[128];
     __shared__ int s_n_u;
 
     s_eid_to_u[tid] = -1;
-    if (tid < 64) s_cnt[tid] = 0;
+    s_eid_to_u[tid + 256] = -1;
+    if (tid < 128) s_cnt[tid] = 0;
     if (tid == 0) s_n_u = 0;
     __syncthreads();
 
@@ -225,18 +227,20 @@ __global__ void k_moe_build_groups_and_stage(
         eid = cold_ids_gtt[tid];
         cold_ids_c[tid] = eid;
         cold_wts_c[tid] = cold_wts_gtt[tid];
-        if (eid >= 0) s_eid_to_u[eid] = 1;
+        if (eid >= 0 && eid < 512) s_eid_to_u[eid] = 1;
     }
     __syncthreads();
 
-    if (s_eid_to_u[tid] == 1) {
-        const int my_u = atomicAdd(&s_n_u, 1);
-        s_eid_to_u[tid] = my_u;
-        meta->exp_id[my_u] = tid;
+    for (int e = tid; e < 512; e += 256) {
+        if (s_eid_to_u[e] == 1) {
+            const int my_u = atomicAdd(&s_n_u, 1);
+            s_eid_to_u[e] = my_u;
+            meta->exp_id[my_u] = e;
+        }
     }
     __syncthreads();
 
-    if (tid < total && eid >= 0) {
+    if (tid < total && eid >= 0 && eid < 512) {
         const int u = s_eid_to_u[eid];
         const int c = atomicAdd(&s_cnt[u], 1);
         meta->toks[u][c] = (uint8_t)(tid / top_k);
@@ -480,27 +484,27 @@ __global__ void k_moe_gate_up_grouped_dp4a(
 }
 
 
-// Q8_0 M<=8 grouped MoE Down (K=512, N%16==0): 2-row VMEM pipelining + LDS qh + 16-lane coalesced stores!
-// Grid: (N/16, max_u), Block: (32, 4) -> 16 rows/CTA (4 rows/warp, 2 pairs)
-__global__ void k_moe_down_grouped_512_q8_0_pipe2(
+// Q5_1 M<=8 grouped MoE Down (inter<=768, N%16==0): 2-row VMEM pipelining + LDS qh + 16-lane coalesced stores!
+__global__ void k_moe_down_grouped_q5_1_pipe2(
     const uint8_t* __restrict__ W_down, size_t down_row_bytes,
     const FcBlockQ8_1* __restrict__ qh_in,
     const float* __restrict__ expert_weights,
     const MoeGroupMeta* __restrict__ meta,
     float* __restrict__ tmp_out,
-    int top_k, int N
+    int top_k, int N, int inter
 ) {
     const int u = blockIdx.y;
     if (u >= meta->n_unique) return;
     const int lane = threadIdx.x, wid = threadIdx.y, tid = wid * 32 + lane;
     const int j_cta = blockIdx.x * 16;
     const int j0 = j_cta + wid * 4;
+    const int nb_i = inter >> 5;
 
     __shared__ int s_exp_id, s_cnt;
     __shared__ int s_flat_ts[8];
     __shared__ float s_wts[8];
     __shared__ float s_out[8][16];
-    __shared__ FcBlockQ8_1 s_qh[8][16];
+    __shared__ FcBlockQ8_1 s_qh[8][24];
 
     if (tid == 0) { s_exp_id = meta->exp_id[u]; s_cnt = (int)meta->count[u]; }
     if (tid < 8) {
@@ -511,46 +515,163 @@ __global__ void k_moe_down_grouped_512_q8_0_pipe2(
     __syncthreads();
     const int exp_id = s_exp_id, cnt = s_cnt;
 
+    const int n_i32 = nb_i * 9;
     for (int i = 0; i < cnt; ++i) {
-        const int* src = (const int*)(qh_in + (size_t)s_flat_ts[i] * 16);
+        const int* src = (const int*)(qh_in + (size_t)s_flat_ts[i] * nb_i);
         int* dst = (int*)s_qh[i];
-        dst[tid] = src[tid];
-        if (tid < 16) dst[tid + 128] = src[tid + 128];
+        for (int k = tid; k < n_i32; k += 128) dst[k] = src[k];
     }
     __syncthreads();
 
-    const int b = lane >> 1;      // 0..15 (16 Q8_0 blocks = 512 elems)
+    const int b_in_w = lane >> 1; // 0..15
+    const int half = lane & 1;    // 0 or 1
+    const int sh = half << 2;
+    const uint8_t* w_exp = W_down + (size_t)exp_id * N * down_row_bytes;
+
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        float accA[8], accB[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { accA[i] = 0.0f; accB[i] = 0.0f; }
+
+        for (int b = b_in_w; b < nb_i; b += 16) {
+            const uint8_t* blkA = w_exp + (size_t)(j0 + pair * 2 + 0) * down_row_bytes + (size_t)b * 24;
+            const uint8_t* blkB = w_exp + (size_t)(j0 + pair * 2 + 1) * down_row_bytes + (size_t)b * 24;
+
+            const float2 dmA = __half22float2(*(const __half2*)blkA);
+            const uint32_t qhA = *(const uint32_t*)(blkA + 4);
+            const uint2 vA0 = *(const uint2*)(blkA + 8), vA1 = *(const uint2*)(blkA + 16);
+
+            const float2 dmB = __half22float2(*(const __half2*)blkB);
+            const uint32_t qhB = *(const uint32_t*)(blkB + 4);
+            const uint2 vB0 = *(const uint2*)(blkB + 8), vB1 = *(const uint2*)(blkB + 16);
+
+            const uint32_t qhA_h = (half == 0) ? qhA : (qhA >> 16);
+            const uint32_t qhB_h = (half == 0) ? qhB : (qhB >> 16);
+            const int wA0 = (int)(((vA0.x >> sh) & 0x0F0F0F0Fu) | ((((qhA_h >>  0) & 0xFu) * 0x02040810u) & 0x10101010u));
+            const int wA1 = (int)(((vA0.y >> sh) & 0x0F0F0F0Fu) | ((((qhA_h >>  4) & 0xFu) * 0x02040810u) & 0x10101010u));
+            const int wA2 = (int)(((vA1.x >> sh) & 0x0F0F0F0Fu) | ((((qhA_h >>  8) & 0xFu) * 0x02040810u) & 0x10101010u));
+            const int wA3 = (int)(((vA1.y >> sh) & 0x0F0F0F0Fu) | ((((qhA_h >> 12) & 0xFu) * 0x02040810u) & 0x10101010u));
+            const int wB0 = (int)(((vB0.x >> sh) & 0x0F0F0F0Fu) | ((((qhB_h >>  0) & 0xFu) * 0x02040810u) & 0x10101010u));
+            const int wB1 = (int)(((vB0.y >> sh) & 0x0F0F0F0Fu) | ((((qhB_h >>  4) & 0xFu) * 0x02040810u) & 0x10101010u));
+            const int wB2 = (int)(((vB1.x >> sh) & 0x0F0F0F0Fu) | ((((qhB_h >>  8) & 0xFu) * 0x02040810u) & 0x10101010u));
+            const int wB3 = (int)(((vB1.y >> sh) & 0x0F0F0F0Fu) | ((((qhB_h >> 12) & 0xFu) * 0x02040810u) & 0x10101010u));
+
+            for (int i = 0; i < cnt; ++i) {
+                const FcBlockQ8_1* xblk = &s_qh[i][b];
+                const float2 ds = __half22float2(xblk->ds);
+                const int* xp = ((const int*)xblk->qs) + half * 4;
+                const int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                int sA = __dp4a(wA0, x0, 0); sA = __dp4a(wA1, x1, sA); sA = __dp4a(wA2, x2, sA); sA = __dp4a(wA3, x3, sA);
+                int sB = __dp4a(wB0, x0, 0); sB = __dp4a(wB1, x1, sB); sB = __dp4a(wB2, x2, sB); sB = __dp4a(wB3, x3, sB);
+                accA[i] += (dmA.x * ds.x) * (float)sA;
+                accB[i] += (dmB.x * ds.x) * (float)sB;
+                if (half == 0) {
+                    accA[i] += dmA.y * ds.y;
+                    accB[i] += dmB.y * ds.y;
+                }
+            }
+        }
+
+        for (int i = 0; i < cnt; ++i) {
+            const float dA = fc_warp_sum(accA[i]);
+            const float dB = fc_warp_sum(accB[i]);
+            if (lane == 0) {
+                s_out[i][wid * 4 + pair * 2 + 0] = s_wts[i] * dA;
+                s_out[i][wid * 4 + pair * 2 + 1] = s_wts[i] * dB;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < cnt * 16) {
+        const int i = tid >> 4, col = tid & 15;
+        tmp_out[(size_t)s_flat_ts[i] * N + j_cta + col] = s_out[i][col];
+    }
+}
+
+// Q8_0 M<=8 grouped MoE Down (inter<=768, N%16==0): 2-row VMEM pipelining + LDS qh + 16-lane coalesced stores!
+// Grid: (N/16, max_u), Block: (32, 4) -> 16 rows/CTA (4 rows/warp, 2 pairs)
+__global__ void k_moe_down_grouped_512_q8_0_pipe2(
+    const uint8_t* __restrict__ W_down, size_t down_row_bytes,
+    const FcBlockQ8_1* __restrict__ qh_in,
+    const float* __restrict__ expert_weights,
+    const MoeGroupMeta* __restrict__ meta,
+    float* __restrict__ tmp_out,
+    int top_k, int N, int inter = 512
+) {
+    const int u = blockIdx.y;
+    if (u >= meta->n_unique) return;
+    const int lane = threadIdx.x, wid = threadIdx.y, tid = wid * 32 + lane;
+    const int j_cta = blockIdx.x * 16;
+    const int j0 = j_cta + wid * 4;
+    const int nb_i = inter >> 5;
+
+    __shared__ int s_exp_id, s_cnt;
+    __shared__ int s_flat_ts[8];
+    __shared__ float s_wts[8];
+    __shared__ float s_out[8][16];
+    __shared__ FcBlockQ8_1 s_qh[8][24];
+
+    if (tid == 0) { s_exp_id = meta->exp_id[u]; s_cnt = (int)meta->count[u]; }
+    if (tid < 8) {
+        const int t = (int)meta->toks[u][tid], sl = (int)meta->slots[u][tid];
+        s_flat_ts[tid] = t * top_k + sl;
+        s_wts[tid] = (tid < (int)meta->count[u]) ? expert_weights[(size_t)t * top_k + sl] : 0.0f;
+    }
+    __syncthreads();
+    const int exp_id = s_exp_id, cnt = s_cnt;
+
+    const int n_i32 = nb_i * 9;
+    for (int i = 0; i < cnt; ++i) {
+        const int* src = (const int*)(qh_in + (size_t)s_flat_ts[i] * nb_i);
+        int* dst = (int*)s_qh[i];
+        for (int k = tid; k < n_i32; k += 128) dst[k] = src[k];
+    }
+    __syncthreads();
+
+    const int b_in_w = lane >> 1; // 0..15
     const int half = lane & 1;    // 0 or 1 (16 elems = 4 int32s per lane)
     const uint8_t* w_exp = W_down + (size_t)exp_id * N * down_row_bytes;
 
 #pragma unroll
     for (int pair = 0; pair < 2; ++pair) {
-        const uint8_t* blkA = w_exp + (size_t)(j0 + pair * 2 + 0) * down_row_bytes + (size_t)b * 34;
-        const uint8_t* blkB = w_exp + (size_t)(j0 + pair * 2 + 1) * down_row_bytes + (size_t)b * 34;
+        float accA[8], accB[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { accA[i] = 0.0f; accB[i] = 0.0f; }
 
-        const float dwA = fc_load_f16_unaligned(blkA);
-        const int wA0 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 0);
-        const int wA1 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 4);
-        const int wA2 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 8);
-        const int wA3 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 12);
+        for (int b = b_in_w; b < nb_i; b += 16) {
+            const uint8_t* blkA = w_exp + (size_t)(j0 + pair * 2 + 0) * down_row_bytes + (size_t)b * 34;
+            const uint8_t* blkB = w_exp + (size_t)(j0 + pair * 2 + 1) * down_row_bytes + (size_t)b * 34;
 
-        const float dwB = fc_load_f16_unaligned(blkB);
-        const int wB0 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 0);
-        const int wB1 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 4);
-        const int wB2 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 8);
-        const int wB3 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 12);
+            const float dwA = fc_load_f16_unaligned(blkA);
+            const int wA0 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 0);
+            const int wA1 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 4);
+            const int wA2 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 8);
+            const int wA3 = fc_load_i32_from_u16(blkA + 2 + half * 16 + 12);
+
+            const float dwB = fc_load_f16_unaligned(blkB);
+            const int wB0 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 0);
+            const int wB1 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 4);
+            const int wB2 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 8);
+            const int wB3 = fc_load_i32_from_u16(blkB + 2 + half * 16 + 12);
+
+            for (int i = 0; i < cnt; ++i) {
+                const FcBlockQ8_1* xblk = &s_qh[i][b];
+                const float dx = __low2float(xblk->ds);
+                const int* xp = ((const int*)xblk->qs) + half * 4;
+                const int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+
+                int sA = __dp4a(wA0, x0, 0); sA = __dp4a(wA1, x1, sA); sA = __dp4a(wA2, x2, sA); sA = __dp4a(wA3, x3, sA);
+                int sB = __dp4a(wB0, x0, 0); sB = __dp4a(wB1, x1, sB); sB = __dp4a(wB2, x2, sB); sB = __dp4a(wB3, x3, sB);
+
+                accA[i] += (dwA * dx) * (float)sA;
+                accB[i] += (dwB * dx) * (float)sB;
+            }
+        }
 
         for (int i = 0; i < cnt; ++i) {
-            const FcBlockQ8_1* xblk = &s_qh[i][b];
-            const float dx = __low2float(xblk->ds);
-            const int* xp = ((const int*)xblk->qs) + half * 4;
-            const int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-
-            int sA = __dp4a(wA0, x0, 0); sA = __dp4a(wA1, x1, sA); sA = __dp4a(wA2, x2, sA); sA = __dp4a(wA3, x3, sA);
-            int sB = __dp4a(wB0, x0, 0); sB = __dp4a(wB1, x1, sB); sB = __dp4a(wB2, x2, sB); sB = __dp4a(wB3, x3, sB);
-
-            const float dA = fc_warp_sum((dwA * dx) * (float)sA);
-            const float dB = fc_warp_sum((dwB * dx) * (float)sB);
+            const float dA = fc_warp_sum(accA[i]);
+            const float dB = fc_warp_sum(accB[i]);
             if (lane == 0) {
                 s_out[i][wid * 4 + pair * 2 + 0] = s_wts[i] * dA;
                 s_out[i][wid * 4 + pair * 2 + 1] = s_wts[i] * dB;
@@ -816,9 +937,8 @@ __global__ void k_reduce_cold_sum(
     float sum = 0.0f;
     const size_t base = (size_t)tok * top_k * N + j;
     const int32_t* cids = cold_ids + (size_t)tok * top_k;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        if (k < top_k && cids[k] >= 0) {
+    for (int k = 0; k < top_k; ++k) {
+        if (cids[k] >= 0) {
             sum += tmp_out[base + (size_t)k * N];
         }
     }
@@ -836,33 +956,34 @@ __global__ void k_pf_build_csr(
     int M, int top_k
 ) {
     const int tid = threadIdx.x; // 0..255
-    __shared__ int s_cnt[256];
-    __shared__ int s_cur[256];
+    __shared__ int s_cnt[512];
+    __shared__ int s_cur[512];
     s_cnt[tid] = 0;
+    s_cnt[tid + 256] = 0;
     __syncthreads();
 
     const int total = M * top_k;
     for (int i = tid; i < total; i += 256) {
         const int e = expert_ids[i];
-        if (e >= 0 && e < 256) atomicAdd(&s_cnt[e], 1);
+        if (e >= 0 && e < 512) atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
 
     if (tid == 0) {
         int acc = 0;
-        for (int e = 0; e < 256; ++e) {
+        for (int e = 0; e < 512; ++e) {
             exp_off[e] = acc;
             s_cur[e] = acc;
             exp_cnt[e] = s_cnt[e];
             acc += s_cnt[e];
         }
-        exp_off[256] = acc;
+        exp_off[512] = acc;
     }
     __syncthreads();
 
     for (int i = tid; i < total; i += 256) {
         const int e = expert_ids[i];
-        if (e >= 0 && e < 256) {
+        if (e >= 0 && e < 512) {
             const int p = atomicAdd(&s_cur[e], 1);
             sorted_tok[p] = i / top_k;
             sorted_wt[p]  = expert_wts[i];
@@ -877,7 +998,7 @@ __global__ void k_pf_quantize_q8_1(
     int n_blocks_per_row
 ) {
     const int row = blockIdx.y;
-    if (row >= exp_off[256]) return;
+    if (row >= exp_off[512]) return;
     const int b = blockIdx.x * blockDim.y + threadIdx.y;
     if (b >= n_blocks_per_row) return;
     const int lane = threadIdx.x;
@@ -901,6 +1022,9 @@ __global__ void k_pf_quantize_q8_1(
 struct State {
     bool ready = false;
     int max_batch = 0;
+    int embd = 0;
+    int inter = 0;
+    int top_k = 0;
     hipStream_t stream = nullptr;
     MoeGroupMeta* grp = nullptr;
     float* moe_h = nullptr;        // [max_batch * top_k, inter]
@@ -923,7 +1047,7 @@ static State g_st;
 extern "C" {
 
 int fhc_init(int max_batch, int embd, int inter, int top_k) {
-    if (fhc::g_st.ready && fhc::g_st.max_batch >= max_batch) return 0;
+    if (fhc::g_st.ready && fhc::g_st.max_batch >= max_batch && fhc::g_st.embd >= embd && fhc::g_st.inter >= inter && fhc::g_st.top_k >= top_k) return 0;
     (void)hipSetDeviceFlags(hipDeviceScheduleSpin);
     hipError_t e = hipSetDevice(0);
     if (e != hipSuccess) return (int)e;
@@ -950,10 +1074,10 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
     if ((e = hipMalloc(&fhc::g_st.grp, sizeof(fhc::MoeGroupMeta))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.moe_h, max_pairs * inter * sizeof(float))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.qh, max_pairs * (inter >> 5) * sizeof(FcBlockQ8_1))) != hipSuccess) return (int)e;
-    if ((e = hipMalloc(&fhc::g_st.xsum16, 64 * 32 * sizeof(int16_t))) != hipSuccess) return (int)e;
-    if ((e = hipMalloc(&fhc::g_st.tmp_out, 64 * embd * sizeof(float))) != hipSuccess) return (int)e;
-    if ((e = hipMalloc(&fhc::g_st.exp_cnt, 256 * sizeof(int32_t))) != hipSuccess) return (int)e;
-    if ((e = hipMalloc(&fhc::g_st.exp_off, 257 * sizeof(int32_t))) != hipSuccess) return (int)e;
+    if ((e = hipMalloc(&fhc::g_st.xsum16, 128 * (inter >> 4) * sizeof(int16_t))) != hipSuccess) return (int)e;
+    if ((e = hipMalloc(&fhc::g_st.tmp_out, 128 * embd * sizeof(float))) != hipSuccess) return (int)e;
+    if ((e = hipMalloc(&fhc::g_st.exp_cnt, 512 * sizeof(int32_t))) != hipSuccess) return (int)e;
+    if ((e = hipMalloc(&fhc::g_st.exp_off, 513 * sizeof(int32_t))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.sorted_tok, max_pairs * sizeof(int32_t))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.sorted_wt, max_pairs * sizeof(float))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.qx_c, (size_t)(max_batch + 2) * (embd >> 5) * sizeof(FcBlockQ8_1))) != hipSuccess) return (int)e;
@@ -961,8 +1085,35 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
     if ((e = hipMalloc(&fhc::g_st.cwts_c, max_pairs * sizeof(float))) != hipSuccess) return (int)e;
 
     fhc::g_st.max_batch = max_batch;
+    fhc::g_st.embd = embd;
+    fhc::g_st.inter = inter;
+    fhc::g_st.top_k = top_k;
     fhc::g_st.ready = true;
     return 0;
+}
+
+static void* g_fhc_h2d_stage = nullptr;
+static constexpr size_t FHC_STAGE_BYTES = 16ULL * 1024 * 1024;
+static hipError_t fhc_staged_h2d(void* dst, const void* src, size_t bytes) {
+    if (bytes <= 256 * 1024) {
+        return hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+    }
+    if (!g_fhc_h2d_stage) {
+        hipError_t se = hipHostMalloc(&g_fhc_h2d_stage, FHC_STAGE_BYTES, hipHostMallocDefault);
+        if (se != hipSuccess) return hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+    }
+    const uint8_t* sp = (const uint8_t*)src;
+    uint8_t* dp = (uint8_t*)dst;
+    size_t off = 0;
+    while (off < bytes) {
+        size_t chunk = bytes - off;
+        if (chunk > FHC_STAGE_BYTES) chunk = FHC_STAGE_BYTES;
+        __builtin_memcpy(g_fhc_h2d_stage, sp + off, chunk);
+        hipError_t e = hipMemcpy(dp + off, g_fhc_h2d_stage, chunk, hipMemcpyHostToDevice);
+        if (e != hipSuccess) return e;
+        off += chunk;
+    }
+    return hipSuccess;
 }
 
 int fhc_alloc_upload(void** out_ptr, const void* host_src, size_t bytes) {
@@ -972,7 +1123,7 @@ int fhc_alloc_upload(void** out_ptr, const void* host_src, size_t bytes) {
     if (bytes == 0) { *out_ptr = nullptr; return 0; }
     e = hipMalloc(&p, bytes);
     if (e != hipSuccess) return (int)e;
-    e = hipMemcpy(p, host_src, bytes, hipMemcpyHostToDevice);
+    e = fhc_staged_h2d(p, host_src, bytes);
     if (e != hipSuccess) { hipFree(p); return (int)e; }
     *out_ptr = p;
     return 0;
@@ -1026,7 +1177,7 @@ int fhc_moe_cold_run_async(
         );
 
         int max_u = (n_cold > 0) ? n_cold : (M * top_k);
-        if (max_u > 64) max_u = 64;
+        if (max_u > 128) max_u = 128;
         dim3 b_gu(32, 4);
         dim3 g_gu((inter + 3) / 4, max_u);
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
@@ -1063,9 +1214,13 @@ int fhc_moe_cold_run_async(
             fhc::k_moe_down_grouped_512_q6k_pipe2<<<g_dn, b_dn, 0, s>>>(
                 (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.xsum16, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
             );
+        } else if (down_type == FC_TYPE_Q5_1) {
+            fhc::k_moe_down_grouped_q5_1_pipe2<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+            );
         } else if (down_type == FC_TYPE_Q8_0) {
             fhc::k_moe_down_grouped_512_q8_0_pipe2<<<g_dn, b_dn, 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
             );
         } else {
             return -3;
@@ -1083,7 +1238,7 @@ int fhc_moe_cold_run_async(
             fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt,
             M, top_k
         );
-        dim3 g_gu(inter / 64, 256);
+        dim3 g_gu(inter / 64, 512);
         if (gate_type == FC_TYPE_Q4_K) {
             k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
@@ -1123,21 +1278,26 @@ int fhc_moe_cold_run_async(
             fhc::g_st.moe_h, fhc::g_st.exp_off, fhc::g_st.qh, nb_i
         );
         hipMemsetAsync(out_hip, 0, (size_t)M * N * sizeof(float), s);
-        dim3 g_dn(N / 64, 256);
+        dim3 g_dn(N / 64, 512);
         if (down_type == FC_TYPE_Q5_K) {
             k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, fhc::g_st.qh,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N
+                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
             );
         } else if (down_type == FC_TYPE_Q6_K) {
             k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, fhc::g_st.qh,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N
+                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
+            );
+        } else if (down_type == FC_TYPE_Q5_1) {
+            k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh,
+                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
             );
         } else if (down_type == FC_TYPE_Q8_0) {
             k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, fhc::g_st.qh,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N
+                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
             );
         } else { return -3; }
     }

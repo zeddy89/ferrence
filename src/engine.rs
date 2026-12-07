@@ -64,6 +64,10 @@ impl StageScratch {
         let f = |n: usize| DevBuf::alloc(dev, n * 4);
         let m = max_batch;
         let hc_dim = hp.hc * hp.n_embd;
+        let qkv_dim = (2 * hp.ssm_n_group + hp.ssm_dt_rank) * hp.ssm_d_state;
+        let d_inner = hp.ssm_d_inner;
+        let total_qkvz = qkv_dim + d_inner;
+        let n_v = hp.ssm_dt_rank;
         Self {
             dev,
             stream,
@@ -75,13 +79,13 @@ impl StageScratch {
             inject: f(m * hp.hc),
             cur: f(m * hp.n_embd),
             block_out: f(m * hp.n_embd),
-            qkv_z: f(m * 12288),
-            qkv_conv: f(m * 8192),
-            ba: f(m * 64),
-            beta: f(m * 32),
-            gdn_gate: f(m * 32),
-            gdn_out: f(m * 4096),
-            gdn_normed: f(m * 4096),
+            qkv_z: f(m * total_qkvz),
+            qkv_conv: f(m * qkv_dim),
+            ba: f(m * 2 * n_v),
+            beta: f(m * n_v),
+            gdn_gate: f(m * n_v),
+            gdn_out: f(m * d_inner),
+            gdn_normed: f(m * d_inner),
             q_full: f(m * hp.n_head * 2 * hp.head_dim),
             k_tmp: f(m * hp.n_head_kv * hp.head_dim),
             v_tmp: f(m * hp.n_head_kv * hp.head_dim),
@@ -317,20 +321,32 @@ impl<'a> Qwen4Engine<'a> {
         let gdn_pool_s1 = DevBuf::alloc_zero(weights.stage1_dev, (n_gdn_s1 * gdn_bytes_per_layer).max(16));
 
         if use_l2_persist {
-            if n_gdn_s0 > 0 {
-                cuda_check(
-                    unsafe { fc_set_l2_persist(weights.stage0_dev, s0.stream, gdn_pool_s0.ptr, gdn_pool_s0.bytes) },
-                    "l2_persist_s0",
-                );
-            }
-            if n_gdn_s1 > 0 && weights.stage1_dev != weights.stage0_dev {
+            if weights.stage1_dev != weights.stage0_dev {
+                if n_gdn_s0 > 0 {
+                    cuda_check(
+                        unsafe { fc_set_l2_persist(weights.stage0_dev, s0.stream, gdn_pool_s0.ptr, gdn_pool_s0.bytes) },
+                        "l2_persist_s0",
+                    );
+                }
+                if n_gdn_s1 > 0 {
+                    cuda_check(
+                        unsafe { fc_set_l2_persist(weights.stage1_dev, s1.stream, gdn_pool_s1.ptr, gdn_pool_s1.bytes) },
+                        "l2_persist_s1",
+                    );
+                }
+            } else if n_gdn_s1 > n_gdn_s0 {
                 cuda_check(
                     unsafe { fc_set_l2_persist(weights.stage1_dev, s1.stream, gdn_pool_s1.ptr, gdn_pool_s1.bytes) },
-                    "l2_persist_s1",
+                    "l2_persist_s1_single",
+                );
+            } else if n_gdn_s0 > 0 {
+                cuda_check(
+                    unsafe { fc_set_l2_persist(weights.stage0_dev, s0.stream, gdn_pool_s0.ptr, gdn_pool_s0.bytes) },
+                    "l2_persist_s0_single",
                 );
             }
             println!(
-                "Hardware L2 Persistence ON: Stage0 pinned {:.1} MiB ({} GDN layers) | Stage1 pinned {:.1} MiB ({} GDN layers)",
+                "Hardware L2 Persistence ON: Stage0 pool {:.1} MiB ({} GDN layers) | Stage1 pool {:.1} MiB ({} GDN layers)",
                 gdn_pool_s0.bytes as f64 / 1048576.0, n_gdn_s0,
                 gdn_pool_s1.bytes as f64 / 1048576.0, n_gdn_s1,
             );
@@ -491,7 +507,7 @@ impl<'a> Qwen4Engine<'a> {
         }
         Self::run_hc_mix(
             &self.s1, &self.hp,
-            &self.weights.output_hc_norm, &self.weights.output_hc_down, &self.weights.output_hc_up,
+            &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
             false, self.s1.res_hc.as_f32(), 1, true,
         );
         let logits_buf = self.s1.logits.as_ref().unwrap();
@@ -642,6 +658,7 @@ impl<'a> Qwen4Engine<'a> {
         hp: &Qwen4HParams,
         w_norm: &crate::weights::GpuTensor,
         w_down_inject: &crate::weights::GpuTensor,
+        w_inject_opt: Option<&crate::weights::GpuTensor>,
         w_up: &crate::weights::GpuTensor,
         has_inject: bool,
         res_hc_ptr: *const f32,
@@ -652,7 +669,8 @@ impl<'a> Qwen4Engine<'a> {
         let hc = hp.hc as c_int;
         let hc_dim = embd * hc;
         let lr = hp.hc_low_rank as c_int;
-        let down_n = if has_inject { lr + hc } else { lr };
+        let merged_inject = has_inject && w_inject_opt.is_none();
+        let down_n = if merged_inject { lr + hc } else { lr };
 
         unsafe {
             if m >= 16 {
@@ -663,31 +681,41 @@ impl<'a> Qwen4Engine<'a> {
                 cuda_check(fc_hc_scale_silu_split(
                     s.lo_inject.as_f32(),
                     s.lo.as_f32_mut(),
-                    if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
-                    m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
+                    if merged_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
+                    m, lr, hc, if merged_inject { 1 } else { 0 }, s.stream,
                 ), "hc_scale_silu");
                 cuda_check(fc_blas_hc_up_pre_mix(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "blas_hc_up");
+                if has_inject {
+                    if let Some(w_inj) = w_inject_opt {
+                        cuda_check(fc_blas_gemm(w_inj.ptr(), w_inj.dt(), s.xn.as_f32(), s.inject.as_f32_mut(), m, hc, hc_dim, s.stream), "blas_hc_inj");
+                    }
+                }
             } else {
                 if !skip_norm {
                     cuda_check(fc_hc_norm_q8_1(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), s.qx_xn.ptr, m, embd, hc, hp.rms_eps, s.stream), "hc_norm_q8_1");
                 }
                 cuda_check(fc_gemv_q8_1(w_down_inject.ptr(), w_down_inject.dt(), s.qx_xn.ptr, s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "hc_down");
-                if w_up.dt() == 8 && lr == 256 {
+                if w_up.dt() == 8 && (lr % 32) == 0 {
                     cuda_check(fc_hc_scale_silu_split_q8_1(
                         s.lo_inject.as_f32(),
                         s.lo.ptr,
-                        if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
-                        m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
+                        if merged_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
+                        m, lr, hc, if merged_inject { 1 } else { 0 }, s.stream,
                     ), "hc_scale_silu_q8");
                     cuda_check(fc_hc_up_pre_mix_qlo(w_up.ptr(), w_up.dt(), s.lo.ptr, s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "hc_up_pre_mix_qlo");
                 } else {
                     cuda_check(fc_hc_scale_silu_split(
                         s.lo_inject.as_f32(),
                         s.lo.as_f32_mut(),
-                        if has_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
-                        m, lr, hc, if has_inject { 1 } else { 0 }, s.stream,
+                        if merged_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
+                        m, lr, hc, if merged_inject { 1 } else { 0 }, s.stream,
                     ), "hc_scale_silu");
                     cuda_check(fc_hc_up_pre_mix(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "hc_up_pre_mix");
+                }
+                if has_inject {
+                    if let Some(w_inj) = w_inject_opt {
+                        cuda_check(fc_gemv(w_inj.ptr(), w_inj.dt(), s.xn.as_f32(), s.inject.as_f32_mut(), m, hc, hc_dim, s.stream), "hc_inj");
+                    }
                 }
             }
         }
@@ -736,7 +764,7 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
 
-        Self::run_hc_mix(s, hp, &lw.hc_attn_norm, &lw.hc_attn_down_inject, &lw.hc_attn_up, true, s.res_hc.as_f32(), m, skip_attn_norm);
+        Self::run_hc_mix(s, hp, &lw.hc_attn_norm, &lw.hc_attn_down_inject, lw.hc_attn_inject.as_ref(), &lw.hc_attn_up, true, s.res_hc.as_f32(), m, skip_attn_norm);
 
         match (&lw.mixer, st) {
             (MixerWeights::Gdn(gw), LayerState::Gdn { conv_state, ssm_ptr }) => {
@@ -922,7 +950,7 @@ impl<'a> Qwen4Engine<'a> {
             ), "hc_combine_norm_ffn");
         }
 
-        Self::run_hc_mix(s, hp, &lw.hc_ffn_norm, &lw.hc_ffn_down_inject, &lw.hc_ffn_up, true, s.res_hc.as_f32(), m, true);
+        Self::run_hc_mix(s, hp, &lw.hc_ffn_norm, &lw.hc_ffn_down_inject, lw.hc_ffn_inject.as_ref(), &lw.hc_ffn_up, true, s.res_hc.as_f32(), m, true);
 
         let n_exp = hp.n_expert as c_int;
         let top_k = hp.n_expert_used as c_int;
@@ -934,10 +962,10 @@ impl<'a> Qwen4Engine<'a> {
         let can_pf_moe = m >= 16
             && g_dt == u_dt
             && (g_dt == 8 || g_dt == 12 || g_dt == 13)
-            && (d_dt == 8 || d_dt == 13 || d_dt == 14)
-            && n_exp == 256
-            && top_k == 8
-            && inter == 512;
+            && (d_dt == 7 || d_dt == 8 || d_dt == 13 || d_dt == 14)
+            && (n_exp == 256 || n_exp == 512)
+            && (top_k == 8 || top_k == 10)
+            && (inter == 512 || inter == 640);
         unsafe {
             let nxt_w = next_hc_norm.unwrap_or(std::ptr::null());
             #[cfg(feature = "hybrid")]
@@ -1256,7 +1284,7 @@ impl<'a> Qwen4Engine<'a> {
         let last_res_ptr = unsafe { self.s1.res_hc.as_f32().add((m - 1) * self.hp.hc * self.hp.n_embd) };
         Self::run_hc_mix(
             &self.s1, &self.hp,
-            &self.weights.output_hc_norm, &self.weights.output_hc_down, &self.weights.output_hc_up,
+            &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
             false, last_res_ptr, 1, m == 1,
         );
 
@@ -1340,12 +1368,16 @@ impl<'a> Qwen4Engine<'a> {
                     let p = unsafe { (gdn_snap_s1.ptr as *mut u8).add(idx_s1 * gdn_bytes_per_layer) as *mut f32 };
                     idx_s1 += 1; p
                 };
+                let qkv_dim = (2 * self.hp.ssm_n_group + self.hp.ssm_dt_rank) * self.hp.ssm_d_state;
+                let total_qkvz = qkv_dim + self.hp.ssm_d_inner;
+                let conv_hist = self.hp.ssm_d_conv - 1;
+                let n_v = self.hp.ssm_dt_rank;
                 spec_ssm_ptrs.push(Some(sp));
-                conv_snaps.push(Some(DevBuf::alloc(dev, 8192 * 3 * 4)));
-                saved_qkv_raw.push(Some(DevBuf::alloc(dev, 8 * 12288 * 4)));
-                saved_qkv_conv.push(Some(DevBuf::alloc(dev, 8 * 8192 * 4)));
-                saved_gate.push(Some(DevBuf::alloc(dev, 8 * 32 * 4)));
-                saved_beta.push(Some(DevBuf::alloc(dev, 8 * 32 * 4)));
+                conv_snaps.push(Some(DevBuf::alloc(dev, qkv_dim * conv_hist * 4)));
+                saved_qkv_raw.push(Some(DevBuf::alloc(dev, 8 * total_qkvz * 4)));
+                saved_qkv_conv.push(Some(DevBuf::alloc(dev, 8 * qkv_dim * 4)));
+                saved_gate.push(Some(DevBuf::alloc(dev, 8 * n_v * 4)));
+                saved_beta.push(Some(DevBuf::alloc(dev, 8 * n_v * 4)));
             } else {
                 spec_ssm_ptrs.push(None);
                 conv_snaps.push(None);
@@ -1494,7 +1526,7 @@ impl<'a> Qwen4Engine<'a> {
             }
             Self::run_hc_mix(
                 &self.s1, &self.hp,
-                &self.weights.output_hc_norm, &self.weights.output_hc_down, &self.weights.output_hc_up,
+                &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
                 false, self.s1.res_hc.as_f32(), m_i, true,
             );
             unsafe {
@@ -1693,7 +1725,7 @@ impl<'a> Qwen4Engine<'a> {
         if all_logits_argmax {
             Self::run_hc_mix(
                 &self.s1, &self.hp,
-                &self.weights.output_hc_norm, &self.weights.output_hc_down, &self.weights.output_hc_up,
+                &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
                 false, self.s1.res_hc.as_f32(), m_i, true,
             );
             unsafe {
@@ -1715,7 +1747,7 @@ impl<'a> Qwen4Engine<'a> {
             let last_res_ptr = unsafe { self.s1.res_hc.as_f32().add((m - 1) * self.hp.hc * self.hp.n_embd) };
             Self::run_hc_mix(
                 &self.s1, &self.hp,
-                &self.weights.output_hc_norm, &self.weights.output_hc_down, &self.weights.output_hc_up,
+                &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
                 false, last_res_ptr, 1, m == 1,
             );
             let logits_buf = self.s1.logits.as_ref().unwrap();
@@ -1849,18 +1881,23 @@ impl<'a> Qwen4Engine<'a> {
         let n_k = self.hp.ssm_n_group as c_int;
         let n_v = self.hp.ssm_dt_rank as c_int;
         let hd = self.hp.ssm_d_state as c_int;
+        let hc_dim = (self.hp.hc * self.hp.n_embd) as c_int;
+        let ple_hist = ((self.hp.ple_conv_kernel.saturating_sub(1)) * self.hp.ple_ngram_size) as c_int;
+        let qkv_dim = ((2 * self.hp.ssm_n_group + self.hp.ssm_dt_rank) * self.hp.ssm_d_state) as c_int;
+        let conv_hist = (self.hp.ssm_d_conv.saturating_sub(1)) as c_int;
+        let total_qkvz = qkv_dim + (self.hp.ssm_d_inner as c_int);
 
         unsafe {
             // Stage 0 replay n_commit steps (ZERO 30MB gdn_pool restore copy!)
             cuda_check(fc_set_device(self.weights.stage0_dev), "rb s0");
             if let (Some(ref ps), Some(ref pcs), Some(ref psv)) = (&vb.ple_snap, &self.ple_conv_state, &vb.ple_saved_normed) {
                 cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, self.s0.stream), "rb ple");
-                cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, 8192, 9, 8192, self.s0.stream), "rb ple adv");
+                cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, hc_dim, ple_hist, hc_dim, self.s0.stream), "rb ple adv");
             }
             for il in 0..self.weights.split_layer {
                 if let LayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[il] {
                     // V5D zero-copy: conv_state was untouched during verify!
-                    cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), vb.saved_qkv_raw[il].as_ref().unwrap().as_f32(), nc, 8192, 3, 12288, self.s0.stream), "rb cadv0");
+                    cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), vb.saved_qkv_raw[il].as_ref().unwrap().as_f32(), nc, qkv_dim, conv_hist, total_qkvz, self.s0.stream), "rb cadv0");
                     cuda_check(fc_gdn_recurrence(
                         vb.saved_qkv_conv[il].as_ref().unwrap().as_f32(),
                         vb.saved_gate[il].as_ref().unwrap().as_f32(),
@@ -1876,7 +1913,7 @@ impl<'a> Qwen4Engine<'a> {
             for il in self.weights.split_layer..self.hp.n_layer {
                 if let LayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[il] {
                     // V5D zero-copy: conv_state was untouched during verify!
-                    cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), vb.saved_qkv_raw[il].as_ref().unwrap().as_f32(), nc, 8192, 3, 12288, self.s1.stream), "rb cadv1");
+                    cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), vb.saved_qkv_raw[il].as_ref().unwrap().as_f32(), nc, qkv_dim, conv_hist, total_qkvz, self.s1.stream), "rb cadv1");
                     cuda_check(fc_gdn_recurrence(
                         vb.saved_qkv_conv[il].as_ref().unwrap().as_f32(),
                         vb.saved_gate[il].as_ref().unwrap().as_f32(),

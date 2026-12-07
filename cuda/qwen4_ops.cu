@@ -702,13 +702,12 @@ __global__ void k_moe_router_topk(
 ) {
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ float s_probs[256];
+    __shared__ float s_probs[512];
     __shared__ float s_red[8];
 
-    float v = (tid < n_expert) ? logits[(size_t)tok * n_expert + tid] : -FLT_MAX;
-
-    // Max across block
-    float wmax = v;
+    const float* row = logits + (size_t)tok * n_expert;
+    float wmax = -FLT_MAX;
+    for (int i = tid; i < n_expert; i += 256) wmax = fmaxf(wmax, row[i]);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffff, wmax, off));
@@ -723,8 +722,13 @@ __global__ void k_moe_router_topk(
     __syncthreads();
     const float max_v = s_red[0];
 
-    float ex = (tid < n_expert) ? expf(v - max_v) : 0.0f;
-    float wsum = fc_warp_sum(ex);
+    float ex_sum = 0.0f;
+    for (int i = tid; i < n_expert; i += 256) {
+        float ev = expf(row[i] - max_v);
+        s_probs[i] = ev;
+        ex_sum += ev;
+    }
+    float wsum = fc_warp_sum(ex_sum);
     if ((tid & 31) == 0) s_red[tid >> 5] = wsum;
     __syncthreads();
     if (tid == 0) {
@@ -733,12 +737,10 @@ __global__ void k_moe_router_topk(
         s_red[0] = 1.0f / tot;
     }
     __syncthreads();
-    if (tid < n_expert) {
-        s_probs[tid] = ex * s_red[0];
-    }
+    const float inv_s = s_red[0];
+    for (int i = tid; i < n_expert; i += 256) s_probs[i] *= inv_s;
     __syncthreads();
 
-    // Thread 0 selects exact top-K in descending order & renormalizes
     if (tid == 0) {
         int32_t* ids_out = expert_ids + (size_t)tok * top_k;
         float*   wts_out = expert_weights + (size_t)tok * top_k;
@@ -762,6 +764,63 @@ __global__ void k_moe_router_topk(
         for (int k = 0; k < top_k; ++k) {
             wts_out[k] *= inv_w;
         }
+    }
+}
+
+// 1-warp register-resident softmax + top-10 selection for n_expert=512, top_k=10 (0 smem!)
+__global__ void k_moe_router_topk_512_10(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ expert_ids,
+    float* __restrict__ expert_weights
+) {
+    const int tok = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float* row = logits + (size_t)tok * 512;
+    float p[16];
+    float mx = -FLT_MAX;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        p[i] = row[i * 32 + lane];
+        mx = fmaxf(mx, p[i]);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
+    float sm = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        p[i] = expf(p[i] - mx);
+        sm += p[i];
+    }
+    const float inv_s = 1.0f / fc_warp_sum(sm);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) p[i] *= inv_s;
+
+    int32_t ids[10];
+    float wts[10];
+    float w_sum = 0.0f;
+    for (int k = 0; k < 10; ++k) {
+        float lv = -1.0f;
+        int li = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (p[i] > lv) { lv = p[i]; li = i * 32 + lane; }
+        }
+        float bv = lv;
+        int bi = li;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffff, bv, off);
+            int   oi = __shfl_xor_sync(0xffffffff, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        ids[k] = bi;
+        wts[k] = bv;
+        w_sum += bv;
+        if ((bi & 31) == lane) p[bi >> 5] = -2.0f;
+    }
+    if (lane < 10) {
+        expert_ids[(size_t)tok * 10 + lane] = ids[lane];
+        expert_weights[(size_t)tok * 10 + lane] = wts[lane] * (w_sum > 0.0f ? (1.0f / w_sum) : 1.0f);
     }
 }
 
@@ -1320,6 +1379,7 @@ static size_t qops_row_bytes(int t, int K) {
         case FC_TYPE_F32:    return (size_t)K * 4;
         case FC_TYPE_F16:
         case FC_TYPE_BF16:   return (size_t)K * 2;
+        case FC_TYPE_Q5_1:   return (size_t)(K / 32) * 24;
         case FC_TYPE_Q8_0:   return (size_t)(K / 32) * 34;
         case FC_TYPE_IQ4_NL: return (size_t)(K / 32) * 18;
         case FC_TYPE_Q4_K:   return (size_t)(K / 256) * 144;
@@ -1415,7 +1475,8 @@ int fc_gdn_beta_alpha(
     const float* ba, const float* ssm_dt, const float* ssm_a,
     float* beta_out, float* gate_out, int M, int n_v_heads, void* stream
 ) {
-    k_gdn_beta_alpha<<<M, 32, 0, (cudaStream_t)stream>>>(ba, ssm_dt, ssm_a, beta_out, gate_out, n_v_heads);
+    int threads = ((n_v_heads + 31) / 32) * 32;
+    k_gdn_beta_alpha<<<M, threads, 0, (cudaStream_t)stream>>>(ba, ssm_dt, ssm_a, beta_out, gate_out, n_v_heads);
     return (int)cudaGetLastError();
 }
 
@@ -1478,7 +1539,7 @@ int fc_attn_gqa_causal_gated(
     const void* k_cache_f16, const void* v_cache_f16,
     float* out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    if (n_head == 16 && n_head_kv == 2 && head_dim == 256) {
+    if (n_head <= 32 && n_head_kv > 0 && (n_head % n_head_kv) == 0 && (n_head / n_head_kv) <= 16 && head_dim == 256) {
         if (M >= 1 && M <= 8) {
             return fc_launch_attn_decode_flash<false, false, false>(
                 q, gate, k_cache_f16, v_cache_f16, out, M, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
@@ -1503,6 +1564,8 @@ int fc_moe_router_topk(
 ) {
     if (n_expert == 256 && top_k == 8) {
         k_moe_router_topk_256_8<<<M, 32, 0, (cudaStream_t)stream>>>(logits, expert_ids, expert_weights);
+    } else if (n_expert == 512 && top_k == 10) {
+        k_moe_router_topk_512_10<<<M, 32, 0, (cudaStream_t)stream>>>(logits, expert_ids, expert_weights);
     } else {
         k_moe_router_topk<<<M, 256, 0, (cudaStream_t)stream>>>(logits, expert_ids, expert_weights, n_expert, top_k);
     }
@@ -1570,7 +1633,7 @@ int fc_attn_gqa_causal_gated_dpos(
     const void* k_cache_f16, const void* v_cache_f16,
     float* out, const int32_t* d_pos, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    if (n_head == 16 && n_head_kv == 2 && head_dim == 256) {
+    if (n_head <= 32 && n_head_kv > 0 && (n_head % n_head_kv) == 0 && (n_head / n_head_kv) <= 16 && head_dim == 256) {
         return fc_launch_attn_decode_flash<true, false, false>(
             q, gate, k_cache_f16, v_cache_f16, out, 1, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
         );
@@ -1606,7 +1669,7 @@ int fc_attn_gqa_causal_gated_dpos_m(
     const void* k_cache_f16, const void* v_cache_f16,
     float* out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    if (n_head == 16 && n_head_kv == 2 && head_dim == 256 && M >= 1 && M <= 8) {
+    if (n_head <= 32 && n_head_kv > 0 && (n_head % n_head_kv) == 0 && (n_head / n_head_kv) <= 16 && head_dim == 256 && M >= 1 && M <= 8) {
         return fc_launch_attn_decode_flash<true, false, false>(
             q, gate, k_cache_f16, v_cache_f16, out, M, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
         );
@@ -1648,7 +1711,7 @@ int fc_attn_gqa_causal_gated_q8_1(
     const float* q, const float* gate, const void* k_cache_f16, const void* v_cache_f16,
     void* qx_out, int M, int pos_start, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    if (n_head == 16 && n_head_kv == 2 && head_dim == 256) {
+    if (n_head <= 32 && n_head_kv > 0 && (n_head % n_head_kv) == 0 && (n_head / n_head_kv) <= 16 && head_dim == 256) {
         if (M >= 1 && M <= 8) {
             return fc_launch_attn_decode_flash<false, false, true>(
                 q, gate, k_cache_f16, v_cache_f16, qx_out, M, pos_start, nullptr, n_head, n_head_kv, (cudaStream_t)stream
@@ -1671,7 +1734,7 @@ int fc_attn_gqa_causal_gated_dpos_m_q8_1(
     const float* q, const float* gate, const void* k_cache_f16, const void* v_cache_f16,
     void* qx_out, const int32_t* d_pos, int M, int n_head, int n_head_kv, int head_dim, void* stream
 ) {
-    if (n_head == 16 && n_head_kv == 2 && head_dim == 256 && M >= 1 && M <= 8) {
+    if (n_head <= 32 && n_head_kv > 0 && (n_head % n_head_kv) == 0 && (n_head / n_head_kv) <= 16 && head_dim == 256 && M >= 1 && M <= 8) {
         return fc_launch_attn_decode_flash<true, false, true>(
             q, gate, k_cache_f16, v_cache_f16, qx_out, M, 0, d_pos, n_head, n_head_kv, (cudaStream_t)stream
         );

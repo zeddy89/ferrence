@@ -1162,7 +1162,7 @@ int fc_dflash2_dyn_conv_add(const float* x, const float* dyn, const float* base,
     return (int)cudaGetLastError();
 }
 int fc_dflash_gqa_attn_q8_1(const float* q, const void* kc, const void* vc, const float* kb, const float* vb, void* qx_out, int B, int ctx_len, int max_ctx, int swa, int nh, int nkv, int causal, void* stream) {
-    if (nh == 16 && nkv == 2 && B == 8) {
+    if (nh <= 32 && nkv > 0 && (nh % nkv) == 0 && (nh / nkv) <= 8 && B == 8) {
         int dev = 0; cudaGetDevice(&dev);
         if (!g_df_part_m[dev]) fc_init_dflash_attn_scratch_dev(dev);
         cudaStream_t st = (cudaStream_t)stream;
@@ -1181,7 +1181,7 @@ int fc_dflash_gqa_attn_q8_1(const float* q, const void* kc, const void* vc, cons
     return (int)cudaGetLastError();
 }
 int fc_dflash_gqa_attn_dmeta_q8_1(const float* q, const void* kc, const void* vc, const float* kb, const float* vb, void* qx_out, int B, const int32_t* d_meta, int max_ctx, int swa, int nh, int nkv, int causal, void* stream) {
-    if (nh == 16 && nkv == 2 && B == 8) {
+    if (nh <= 32 && nkv > 0 && (nh % nkv) == 0 && (nh / nkv) <= 8 && B == 8) {
         int dev = 0; cudaGetDevice(&dev);
         if (!g_df_part_m[dev]) fc_init_dflash_attn_scratch_dev(dev);
         cudaStream_t st = (cudaStream_t)stream;

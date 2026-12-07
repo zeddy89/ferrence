@@ -550,10 +550,12 @@ fn sync_hybrid_telemetry(
             let tot = h + c;
             let zl = br.zero_cold_layers.load(Ordering::Relaxed);
             let tl = br.total_layers.load(Ordering::Relaxed);
-            let steps = (tl as f64 / 40.0).max(1.0);
+            let n_layers_f = eng.weights.layers.len().max(1) as f64;
+            let steps = (tl as f64 / n_layers_f).max(1.0);
             let hot_pct = if tot > 0 { 100.0 * (h as f64) / (tot as f64) } else {
                 let nh = eng.weights.layers.first().and_then(|l| l.hybrid_cold.as_ref()).map_or(0, |x| x.n_hot);
-                100.0 * (nh as f64) / 256.0
+                let n_exp_f = eng.hp.n_expert.max(1) as f64;
+                100.0 * (nh as f64) / n_exp_f
             };
             let cold_pct = (100.0 - hot_pct).max(0.0);
             let zc_pct = if tl > 0 { 100.0 * (zl as f64) / (tl as f64) } else { 0.0 };
@@ -645,10 +647,11 @@ pub fn serve(
             cuda_enq_ms: 0.0,
             profiled: is_prof,
         };
+        let hex_stride = (n_exp / 16).max(1);
         for il in 0..n_layers.min(40) {
             if let Some(ref hc) = eng.weights.layers[il].hybrid_cold {
                 for b in 0..16 {
-                    let eid = b * 16 + ((il * 5 + b * 3) % 16);
+                    let eid = b * hex_stride + ((il * 5 + b * 3) % hex_stride);
                     let is_hot = hc.expert_map_host.get(eid).copied().unwrap_or(-1) >= 0;
                     hex_tiers[il * 16 + b] = if is_hot { 0 } else { 1 };
                 }
@@ -1491,11 +1494,12 @@ pub fn serve(
             if swaps > 0 {
                 let tot_swaps = eng.hybrid.as_ref().map_or(0, |b| b.rebal.total_swaps);
                 let nl = eng.weights.layers.len().min(40);
+                let hex_stride = (eng.hp.n_expert / 16).max(1);
                 let mut new_tiers = [0u8; HEX_COUNT];
                 for il in 0..nl {
                     if let Some(ref hc) = eng.weights.layers[il].hybrid_cold {
                         for b in 0..16 {
-                            let eid = b * 16 + ((il * 5 + b * 3) % 16);
+                            let eid = b * hex_stride + ((il * 5 + b * 3) % hex_stride);
                             let is_hot = hc.expert_map_host.get(eid).copied().unwrap_or(-1) >= 0;
                             new_tiers[il * 16 + b] = if is_hot { 0 } else { 1 };
                         }

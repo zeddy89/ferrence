@@ -15,7 +15,7 @@ static float* g_df_part_o[8] = { nullptr };
 extern "C" void fc_init_dflash_attn_scratch_dev(int dev) {
     if (!g_df_part_m[dev]) {
         cudaSetDevice(dev);
-        const size_t slots = (size_t)FC_DF_NS_MAX * 8 * 16; // 2048 slots
+        const size_t slots = (size_t)FC_DF_NS_MAX * 8 * 32; // up to 32 heads
         cudaMalloc(&g_df_part_m[dev], slots * sizeof(float));
         cudaMalloc(&g_df_part_l[dev], slots * sizeof(float));
         cudaMalloc(&g_df_part_o[dev], slots * 128 * sizeof(float)); // 1.0 MiB
@@ -56,8 +56,10 @@ __global__ void k_dflash_gqa_splitk_p1(
     const int kv_h     = blockIdx.x;
     const int split_id = blockIdx.y;
     const int lane     = threadIdx.x;
-    const int wid      = threadIdx.y; // 0..7 GQA head offset
-    const int h        = kv_h * 8 + wid;
+    const int wid      = threadIdx.y; // 0..7
+    const int gqa      = n_head / n_kv;
+    const bool valid_h = (wid < gqa);
+    const int h        = kv_h * gqa + (valid_h ? wid : 0);
 
     const int ctx_len = USE_DMETA ? d_meta[1] : ctx_len_imm;
     // Earliest KV position needed by token b=0
@@ -163,6 +165,7 @@ __global__ void k_dflash_gqa_splitk_p1(
         }
     }
 
+    if (!valid_h) return;
 #pragma unroll
     for (int b = 0; b < B; ++b) {
         const size_t slot = ((size_t)split_id * B + b) * n_head + h;

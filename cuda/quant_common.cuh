@@ -7,6 +7,7 @@
 enum FcGgmlType {
     FC_TYPE_F32    = 0,
     FC_TYPE_F16    = 1,
+    FC_TYPE_Q5_1   = 7,
     FC_TYPE_Q8_0   = 8,
     FC_TYPE_Q4_K   = 12,
     FC_TYPE_Q5_K   = 13,
@@ -67,6 +68,41 @@ static __device__ __forceinline__ void fc_get_scale_min_k4(int j, const uint8_t*
 }
 
 // ======================== HARDWARE __dp4a DOT PRODUCTS (Q8_1 activations) ========================
+
+// Q5_1 x Q8_1: 2 lanes/block -> 16 blocks in parallel per warp (100% 4-byte aligned, 24 B/block)!
+static __device__ __forceinline__ float fc_dp4a_q5_1_range(
+    const uint8_t* __restrict__ row,
+    const FcBlockQ8_1* __restrict__ qx,
+    int K, int lane, int warp_id, int n_warps
+) {
+    const int nb = K >> 5;
+    const int b_in_w = lane >> 1; // 0..15 -> 16 blocks per warp
+    const int half   = lane & 1;  // 0 -> elems 0..15, 1 -> elems 16..31
+    const int b_stride = n_warps * 16;
+    const int sh = half * 4;
+    float acc = 0.0f;
+
+    for (int b = warp_id * 16 + b_in_w; b < nb; b += b_stride) {
+        const uint8_t* blk = row + (size_t)b * 24;
+        const float2 dm = __half22float2(*(const __half2*)blk);
+        const uint32_t qh = *(const uint32_t*)(blk + 4);
+        const uint32_t* qsp = (const uint32_t*)(blk + 8);
+        const uint32_t qh_h = (half == 0) ? qh : (qh >> 16);
+        const float2 ds_x = __half22float2(qx[b].ds);
+        const int* xp = ((const int*)qx[b].qs) + half * 4;
+        int sumi = 0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t lo4 = (qsp[u] >> sh) & 0x0F0F0F0Fu;
+            const uint32_t h4  = (qh_h >> (u * 4)) & 0xFu;
+            const uint32_t hi4 = (h4 * 0x02040810u) & 0x10101010u;
+            sumi = __dp4a((int)(lo4 | hi4), xp[u], sumi);
+        }
+        acc += (dm.x * ds_x.x) * (float)sumi;
+        if (half == 0) acc += dm.y * ds_x.y;
+    }
+    return fc_warp_sum(acc);
+}
 
 // Q8_0 x Q8_1: 4 lanes/block -> 8 blocks in parallel per warp!
 // Each lane loads 8 int8s (2 int32s via 2-byte aligned u16 loads) and runs 2 __dp4a instructions!
@@ -314,7 +350,23 @@ static __device__ __forceinline__ float fc_warp_dot_row(
 ) {
     float acc = 0.0f;
 
-    if (ggml_type == FC_TYPE_Q8_0) {
+    if (ggml_type == FC_TYPE_Q5_1) {
+        const int nb = K >> 5;
+        for (int b = lane; b < nb; b += 32) {
+            const uint8_t* blk = row + (size_t)b * 24;
+            const float2 dm = __half22float2(*(const __half2*)blk);
+            const uint32_t qh = *(const uint32_t*)(blk + 4);
+            const uint8_t* qs = blk + 8;
+            const float* xb = x + (size_t)b * 32;
+            float s = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const int q0 = (qs[j] & 0x0F) | (((qh >> j) & 1u) << 4);
+                const int q1 = (qs[j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4);
+                s += (dm.x * (float)q0 + dm.y) * xb[j] + (dm.x * (float)q1 + dm.y) * xb[j + 16];
+            }
+            acc += s;
+        }
+    } else if (ggml_type == FC_TYPE_Q8_0) {
         const int nb = K >> 5;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* blk = row + b * 34;
