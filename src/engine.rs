@@ -275,11 +275,14 @@ impl<'a> Qwen4Engine<'a> {
         enable_profile: bool,
     ) -> Result<Self> {
         let weights = ModelWeights::load_hybrid(
-            gguf, &hp, split_layer, max_ctx, kv_q8, hot_experts, profile_path, enable_profile,
+            gguf, &hp, split_layer, max_ctx, max_batch, kv_q8, hot_experts, profile_path, enable_profile,
         )?;
-        let bridge = crate::hybrid::HybridBridge::new(
+        let mut bridge = crate::hybrid::HybridBridge::new(
             weights.stage0_dev, max_batch, hp.n_embd, hp.n_ff_exp, hp.n_expert_used,
         );
+        if let Some(pp) = profile_path {
+            bridge.live_profile_path = Some(crate::hybrid::live_profile_path_for(pp));
+        }
         // Target engine cannot use CUDA Graphs because each layer synchronizes CUDA <-> HIP;
         // DFlash2 drafter still runs 100% natively on RTX 4080 with its own Draft CUDA Graph!
         Self::new_with_weights(
@@ -1897,6 +1900,15 @@ impl<'a> Qwen4Engine<'a> {
             br.rebalance_experts(&mut self.weights.layers, self.s0.stream, max_swaps_per_layer)
         } else {
             (0, 0.0)
+        }
+    }
+
+    #[cfg(feature = "hybrid")]
+    pub fn save_hybrid_live_profile(&self) -> anyhow::Result<Option<std::path::PathBuf>> {
+        if let Some(ref br) = self.hybrid {
+            br.save_live_profile(&self.weights.layers)
+        } else {
+            Ok(None)
         }
     }
 

@@ -1504,8 +1504,13 @@ pub fn serve(
                     let mut g = tel.inner.lock().unwrap();
                     g.hex_tiers = new_tiers;
                 }
+                let saved_note = match eng.save_hybrid_live_profile() {
+                    Ok(Some(p)) => format!(" | saved {}", p.file_name().and_then(|s| s.to_str()).unwrap_or("live profile")),
+                    Ok(None) => String::new(),
+                    Err(e) => format!(" | save err: {e}"),
+                };
                 let msg = format!(
-                    "Adaptive rebalance: swapped {swaps} experts (4080 <-> 8060S) in {rebal_ms:.1} ms (total={tot_swaps})"
+                    "Adaptive rebalance: swapped {swaps} experts (4080 <-> 8060S) in {rebal_ms:.1} ms (total={tot_swaps}){saved_note}"
                 );
                 tel.push_log("info", "hybrid", msg.clone());
                 println!("[Hybrid] {msg}");

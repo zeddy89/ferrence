@@ -241,6 +241,7 @@ impl ModelWeights {
         hp: &Qwen4HParams,
         split_layer: usize,
         max_ctx: usize,
+        max_batch: usize,
         kv_q8: bool,
         hot_experts_req: usize,
         profile_path: Option<&std::path::Path>,
@@ -336,21 +337,38 @@ impl ModelWeights {
             let n_full = hp.is_recr.iter().filter(|&&r| !r).count();
             let kv_row_b = if kv_q8 { 272 } else { hp.head_dim * 2 };
             let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b;
-            let reserve = 1050 * 1024 * 1024; // DFlash2 (~550MiB) + scratch/GDN/verify (~400MiB) + 600MiB headroom
+            // Scale VRAM reserve cleanly for max_batch > 256 (+1 MiB per extra batch slot across s0/s1 + prefill ws)
+            let extra_mb = max_batch.saturating_sub(256);
+            let reserve = (1050 + extra_mb) * 1024 * 1024;
             let avail = free_b.saturating_sub(kv_total + reserve);
             let bytes_per_slot = (total_routed_bytes / hp.n_expert).max(1);
             (avail / bytes_per_slot).min(hp.n_expert)
         };
 
+        let mut loaded_live_profile = false;
         let profile_orders = if let Some(pp) = profile_path {
-            Some(crate::hybrid::load_expert_profile(pp, hp.n_layer, hp.n_expert)?)
+            let live_p = crate::hybrid::live_profile_path_for(pp);
+            if live_p.exists() {
+                match crate::hybrid::load_expert_profile(&live_p, hp.n_layer, hp.n_expert) {
+                    Ok(orders) => {
+                        loaded_live_profile = true;
+                        Some(orders)
+                    }
+                    Err(e) => {
+                        eprintln!("[Hybrid] Ignoring unreadable live profile {}: {e}", live_p.display());
+                        Some(crate::hybrid::load_expert_profile(pp, hp.n_layer, hp.n_expert)?)
+                    }
+                }
+            } else {
+                Some(crate::hybrid::load_expert_profile(pp, hp.n_layer, hp.n_expert)?)
+            }
         } else {
             None
         };
 
-        // Initialize HIP cold worker before uploading cold experts
+        // Initialize HIP cold worker with actual max_batch before uploading cold experts
         crate::hybrid::hip_check(
-            unsafe { crate::hybrid::fhc_init(256, hp.n_embd as c_int, hp.n_ff_exp as c_int, hp.n_expert_used as c_int) },
+            unsafe { crate::hybrid::fhc_init(max_batch as c_int, hp.n_embd as c_int, hp.n_ff_exp as c_int, hp.n_expert_used as c_int) },
             "fhc_init weights",
         );
 
@@ -396,7 +414,7 @@ impl ModelWeights {
             hot_exp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             cold_exp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             hp.n_expert - n_hot, hp.n_expert,
-            if profile_orders.is_some() { " [PROFILED HOTNESS]" } else { " [CONTIGUOUS 0..N]" },
+            if loaded_live_profile { " [ADAPTIVE LIVE PROFILE]" } else if profile_orders.is_some() { " [PROFILED HOTNESS]" } else { " [CONTIGUOUS 0..N]" },
         );
 
         Ok(Self {

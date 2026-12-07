@@ -6,7 +6,7 @@ use crate::gguf::GgufModel;
 use crate::weights::GpuTensor;
 use anyhow::Result;
 use std::os::raw::{c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 extern "C" {
@@ -228,6 +228,7 @@ pub struct HybridBridge {
     pub ns_hip_cold: AtomicU64,
     pub ns_cuda_enq: AtomicU64,
     pub rebal: RebalanceState,
+    pub live_profile_path: Option<PathBuf>,
 }
 
 pub struct RebalanceState {
@@ -332,6 +333,7 @@ impl HybridBridge {
             ns_hip_cold: AtomicU64::new(0),
             ns_cuda_enq: AtomicU64::new(0),
             rebal: RebalanceState::new(),
+            live_profile_path: None,
         }
     }
 
@@ -523,6 +525,52 @@ impl HybridBridge {
         (total_swaps, t0.elapsed().as_secs_f64() * 1000.0)
     }
 
+    /// Atomically persist the adapted per-layer expert hotness ranking to disk (hot experts first by EMA,
+    /// followed by cold experts by EMA) so restarts boot already warmed to the user's workload.
+    pub fn save_live_profile(&self, layers: &[crate::weights::LayerWeights]) -> Result<Option<PathBuf>> {
+        let Some(ref path) = self.live_profile_path else { return Ok(None); };
+        if !self.rebal.initialized || self.rebal.ema.len() < layers.len() {
+            return Ok(None);
+        }
+        let mut lines = Vec::with_capacity(layers.len() + 1);
+        lines.push(format!(
+            "# Ferrence adaptive live expert hotness profile (total_swaps={}, rebalances={})",
+            self.rebal.total_swaps, self.rebal.total_rebalances
+        ));
+        for (il, lw) in layers.iter().enumerate() {
+            let Some(ref hc) = lw.hybrid_cold else { continue };
+            let ema = &self.rebal.ema[il];
+            let mut hot: Vec<(f32, usize)> = Vec::with_capacity(hc.n_hot);
+            let mut cold: Vec<(f32, usize)> = Vec::with_capacity(hc.n_cold);
+            for e in 0..256 {
+                if hc.expert_map_host[e] >= 0 {
+                    hot.push((ema[e], e));
+                } else {
+                    cold.push((ema[e], e));
+                }
+            }
+            hot.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            cold.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let row = hot.iter().chain(cold.iter())
+                .map(|(_, id)| id.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(row);
+        }
+        let content = lines.join("
+") + "
+";
+        let tmp_path = path.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(Some(path.clone()))
+    }
+
 
     /// Read back live 40x256 expert routing histograms into 640 (40x16) recency-heat cells (0..=255).
     /// Returns true if any new activations occurred since `prev`.
@@ -617,6 +665,15 @@ impl Drop for HybridBridge {
             free(self.rx_host);
         }
     }
+}
+
+
+/// Derive the sibling adaptive live profile path (e.g. `qwen4_hot_experts.txt` -> `qwen4_hot_experts.live.txt`)
+/// so the calibrated baseline profile is never overwritten.
+pub fn live_profile_path_for(base: &Path) -> PathBuf {
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("hot_experts");
+    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("txt");
+    base.with_file_name(format!("{stem}.live.{ext}"))
 }
 
 /// Parse a 40-line expert hotness ranking file (each line: 256 expert IDs hottest-first).

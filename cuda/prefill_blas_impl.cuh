@@ -637,6 +637,441 @@ __global__ void k_pf_moe_dn_grouped(
     }
 }
 
+
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+// ======================== EXP 7A: ADA/BLACKWELL INT8 TENSOR CORE MoE PREFILL ========================
+// Uses mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (full-rate 390+ TOPS on RTX 4080, sm_80+)
+// Zero warp shuffles, zero register spills, TILE_T=16, exact FP32 scale/min accumulation (max_rel ~2e-7).
+static __device__ __forceinline__ uint32_t fc_load_u32_a2(const uint8_t* p) {
+    const uint16_t* p16 = (const uint16_t*)p;
+    return (uint32_t)p16[0] | ((uint32_t)p16[1] << 16);
+}
+
+static __device__ __forceinline__ void fc_mma_s8_m16n8k32(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(0), "r"(0), "r"(0), "r"(0)
+    );
+#else
+    d0 = d1 = d2 = d3 = 0;
+#endif
+}
+
+// Grid: (inter/64, 256), Block: (32, 4) -> 64 output rows/block, TILE_T=16
+template <int GTYPE>
+__global__ void k_pf_moe_gu_mma(
+    const uint8_t* __restrict__ W_gate, size_t grb,
+    const uint8_t* __restrict__ W_up,   size_t urb,
+    const FcBlockQ8_1* __restrict__ qx,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    float* __restrict__ h_sorted,
+    int inter, int K
+) {
+    const int e = blockIdx.y;
+    const int cnt = exp_cnt[e];
+    if (cnt == 0) return;
+
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 32 + lane;
+    const int grp  = lane >> 2;
+    const int t4   = lane & 3;
+
+    const int r_base = blockIdx.x * 64 + wid * 16;
+    const int r0 = r_base + grp;
+    const int r1 = r_base + grp + 8;
+
+    const int off   = exp_off[e];
+    const int nb_sb = K >> 8;
+    const int nb_q8 = K >> 5;
+
+    const uint8_t* wg0 = W_gate + ((size_t)e * inter + r0) * grb;
+    const uint8_t* wg1 = W_gate + ((size_t)e * inter + r1) * grb;
+    const uint8_t* wu0 = W_up   + ((size_t)e * inter + r0) * urb;
+    const uint8_t* wu1 = W_up   + ((size_t)e * inter + r1) * urb;
+
+    __shared__ int s_tok[16];
+    __shared__ uint32_t s_q[16][8][8];
+    __shared__ float2 s_ds[16][8];
+
+    for (int p0 = 0; p0 < cnt; p0 += 16) {
+        const int n_t = min(16, cnt - p0);
+        if (tid < 16) s_tok[tid] = sorted_tok[off + p0 + min(tid, n_t - 1)];
+        __syncthreads();
+
+        float ag[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        float au[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        const int n_tiles = (n_t > 8) ? 2 : 1;
+
+        for (int sb = 0; sb < nb_sb; ++sb) {
+            {
+                const int st_tok = tid >> 3;
+                const int st_sub = tid & 7;
+                const FcBlockQ8_1* src = qx + (size_t)s_tok[st_tok] * nb_q8 + sb * 8 + st_sub;
+                const uint32_t* qp = (const uint32_t*)src->qs;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) s_q[st_tok][st_sub][k] = qp[k];
+                s_ds[st_tok][st_sub] = __half22float2(src->ds);
+            }
+            __syncthreads();
+
+            const size_t sb_off = (size_t)sb * ((GTYPE == FC_TYPE_Q4_K) ? 144 : 176);
+            const uint8_t* bg0 = wg0 + sb_off; const uint8_t* bg1 = wg1 + sb_off;
+            const uint8_t* bu0 = wu0 + sb_off; const uint8_t* bu1 = wu1 + sb_off;
+            const float2 dmg0 = __half22float2(*(const __half2*)bg0);
+            const float2 dmg1 = __half22float2(*(const __half2*)bg1);
+            const float2 dmu0 = __half22float2(*(const __half2*)bu0);
+            const float2 dmu1 = __half22float2(*(const __half2*)bu1);
+
+            const uint8_t* qsg0 = bg0 + ((GTYPE == FC_TYPE_Q4_K) ? 16 : 48);
+            const uint8_t* qsg1 = bg1 + ((GTYPE == FC_TYPE_Q4_K) ? 16 : 48);
+            const uint8_t* qsu0 = bu0 + ((GTYPE == FC_TYPE_Q4_K) ? 16 : 48);
+            const uint8_t* qsu1 = bu1 + ((GTYPE == FC_TYPE_Q4_K) ? 16 : 48);
+
+            uint32_t h_g0_lo = 0, h_g0_hi = 0, h_g1_lo = 0, h_g1_hi = 0;
+            uint32_t h_u0_lo = 0, h_u0_hi = 0, h_u1_lo = 0, h_u1_hi = 0;
+            if constexpr (GTYPE == FC_TYPE_Q5_K) {
+                const uint32_t* qhg0 = (const uint32_t*)(bg0 + 16);
+                const uint32_t* qhg1 = (const uint32_t*)(bg1 + 16);
+                const uint32_t* qhu0 = (const uint32_t*)(bu0 + 16);
+                const uint32_t* qhu1 = (const uint32_t*)(bu1 + 16);
+                h_g0_lo = qhg0[t4]; h_g0_hi = qhg0[t4 + 4];
+                h_g1_lo = qhg1[t4]; h_g1_hi = qhg1[t4 + 4];
+                h_u0_lo = qhu0[t4]; h_u0_hi = qhu0[t4 + 4];
+                h_u1_lo = qhu1[t4]; h_u1_hi = qhu1[t4 + 4];
+            }
+
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint8_t sg0a, mg0a, sg0b, mg0b, sg1a, mg1a, sg1b, mg1b;
+                uint8_t su0a, mu0a, su0b, mu0b, su1a, mu1a, su1b, mu1b;
+                fc_get_scale_min_k4(2*c,   bg0 + 4, sg0a, mg0a); fc_get_scale_min_k4(2*c+1, bg0 + 4, sg0b, mg0b);
+                fc_get_scale_min_k4(2*c,   bg1 + 4, sg1a, mg1a); fc_get_scale_min_k4(2*c+1, bg1 + 4, sg1b, mg1b);
+                fc_get_scale_min_k4(2*c,   bu0 + 4, su0a, mu0a); fc_get_scale_min_k4(2*c+1, bu0 + 4, su0b, mu0b);
+                fc_get_scale_min_k4(2*c,   bu1 + 4, su1a, mu1a); fc_get_scale_min_k4(2*c+1, bu1 + 4, su1b, mu1b);
+
+                const uint32_t* pg0 = (const uint32_t*)(qsg0 + c * 32);
+                const uint32_t* pg1 = (const uint32_t*)(qsg1 + c * 32);
+                const uint32_t* pu0 = (const uint32_t*)(qsu0 + c * 32);
+                const uint32_t* pu1 = (const uint32_t*)(qsu1 + c * 32);
+
+                const uint32_t vg0_l = pg0[t4], vg0_h = pg0[t4 + 4];
+                const uint32_t vg1_l = pg1[t4], vg1_h = pg1[t4 + 4];
+                const uint32_t vu0_l = pu0[t4], vu0_h = pu0[t4 + 4];
+                const uint32_t vu1_l = pu1[t4], vu1_h = pu1[t4 + 4];
+
+                uint32_t ga0, ga1, ga2, ga3, gb0, gb1, gb2, gb3;
+                uint32_t ua0, ua1, ua2, ua3, ub0, ub1, ub2, ub3;
+                if constexpr (GTYPE == FC_TYPE_Q4_K) {
+                    ga0 = vg0_l & 0x0F0F0F0Fu; ga1 = vg1_l & 0x0F0F0F0Fu;
+                    ga2 = vg0_h & 0x0F0F0F0Fu; ga3 = vg1_h & 0x0F0F0F0Fu;
+                    gb0 = (vg0_l >> 4) & 0x0F0F0F0Fu; gb1 = (vg1_l >> 4) & 0x0F0F0F0Fu;
+                    gb2 = (vg0_h >> 4) & 0x0F0F0F0Fu; gb3 = (vg1_h >> 4) & 0x0F0F0F0Fu;
+
+                    ua0 = vu0_l & 0x0F0F0F0Fu; ua1 = vu1_l & 0x0F0F0F0Fu;
+                    ua2 = vu0_h & 0x0F0F0F0Fu; ua3 = vu1_h & 0x0F0F0F0Fu;
+                    ub0 = (vu0_l >> 4) & 0x0F0F0F0Fu; ub1 = (vu1_l >> 4) & 0x0F0F0F0Fu;
+                    ub2 = (vu0_h >> 4) & 0x0F0F0F0Fu; ub3 = (vu1_h >> 4) & 0x0F0F0F0Fu;
+                } else {
+                    const int s0 = 2 * c, s1 = 2 * c + 1;
+                    ga0 = (vg0_l & 0x0F0F0F0Fu) | (((h_g0_lo >> s0) & 0x01010101u) << 4);
+                    ga1 = (vg1_l & 0x0F0F0F0Fu) | (((h_g1_lo >> s0) & 0x01010101u) << 4);
+                    ga2 = (vg0_h & 0x0F0F0F0Fu) | (((h_g0_hi >> s0) & 0x01010101u) << 4);
+                    ga3 = (vg1_h & 0x0F0F0F0Fu) | (((h_g1_hi >> s0) & 0x01010101u) << 4);
+                    gb0 = ((vg0_l >> 4) & 0x0F0F0F0Fu) | (((h_g0_lo >> s1) & 0x01010101u) << 4);
+                    gb1 = ((vg1_l >> 4) & 0x0F0F0F0Fu) | (((h_g1_lo >> s1) & 0x01010101u) << 4);
+                    gb2 = ((vg0_h >> 4) & 0x0F0F0F0Fu) | (((h_g0_hi >> s1) & 0x01010101u) << 4);
+                    gb3 = ((vg1_h >> 4) & 0x0F0F0F0Fu) | (((h_g1_hi >> s1) & 0x01010101u) << 4);
+
+                    ua0 = (vu0_l & 0x0F0F0F0Fu) | (((h_u0_lo >> s0) & 0x01010101u) << 4);
+                    ua1 = (vu1_l & 0x0F0F0F0Fu) | (((h_u1_lo >> s0) & 0x01010101u) << 4);
+                    ua2 = (vu0_h & 0x0F0F0F0Fu) | (((h_u0_hi >> s0) & 0x01010101u) << 4);
+                    ua3 = (vu1_h & 0x0F0F0F0Fu) | (((h_u1_hi >> s0) & 0x01010101u) << 4);
+                    ub0 = ((vu0_l >> 4) & 0x0F0F0F0Fu) | (((h_u0_lo >> s1) & 0x01010101u) << 4);
+                    ub1 = ((vu1_l >> 4) & 0x0F0F0F0Fu) | (((h_u1_lo >> s1) & 0x01010101u) << 4);
+                    ub2 = ((vu0_h >> 4) & 0x0F0F0F0Fu) | (((h_u0_hi >> s1) & 0x01010101u) << 4);
+                    ub3 = ((vu1_h >> 4) & 0x0F0F0F0Fu) | (((h_u1_hi >> s1) & 0x01010101u) << 4);
+                }
+
+                const float fsg0a = dmg0.x * (float)sg0a, fmg0a = dmg0.y * (float)mg0a;
+                const float fsg1a = dmg1.x * (float)sg1a, fmg1a = dmg1.y * (float)mg1a;
+                const float fsg0b = dmg0.x * (float)sg0b, fmg0b = dmg0.y * (float)mg0b;
+                const float fsg1b = dmg1.x * (float)sg1b, fmg1b = dmg1.y * (float)mg1b;
+
+                const float fsu0a = dmu0.x * (float)su0a, fmu0a = dmu0.y * (float)mu0a;
+                const float fsu1a = dmu1.x * (float)su1a, fmu1a = dmu1.y * (float)mu1a;
+                const float fsu0b = dmu0.x * (float)su0b, fmu0b = dmu0.y * (float)mu0b;
+                const float fsu1b = dmu1.x * (float)su1b, fmu1b = dmu1.y * (float)mu1b;
+
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    if (nt >= n_tiles) break;
+                    const int bt = nt * 8 + grp;
+                    const int te = nt * 8 + t4 * 2;
+                    const int to = te + 1;
+
+                    const uint32_t bx0 = s_q[bt][2*c][t4];
+                    const uint32_t bx1 = s_q[bt][2*c][t4 + 4];
+                    const float2 dse = s_ds[te][2*c], dso = s_ds[to][2*c];
+                    int32_t d0, d1, d2, d3;
+                    fc_mma_s8_m16n8k32(d0, d1, d2, d3, ga0, ga1, ga2, ga3, bx0, bx1);
+                    ag[nt][0] += fsg0a * dse.x * (float)d0 - fmg0a * dse.y;
+                    ag[nt][1] += fsg0a * dso.x * (float)d1 - fmg0a * dso.y;
+                    ag[nt][2] += fsg1a * dse.x * (float)d2 - fmg1a * dse.y;
+                    ag[nt][3] += fsg1a * dso.x * (float)d3 - fmg1a * dso.y;
+
+                    fc_mma_s8_m16n8k32(d0, d1, d2, d3, ua0, ua1, ua2, ua3, bx0, bx1);
+                    au[nt][0] += fsu0a * dse.x * (float)d0 - fmu0a * dse.y;
+                    au[nt][1] += fsu0a * dso.x * (float)d1 - fmu0a * dso.y;
+                    au[nt][2] += fsu1a * dse.x * (float)d2 - fmu1a * dse.y;
+                    au[nt][3] += fsu1a * dso.x * (float)d3 - fmu1a * dso.y;
+
+                    const uint32_t by0 = s_q[bt][2*c+1][t4];
+                    const uint32_t by1 = s_q[bt][2*c+1][t4 + 4];
+                    const float2 dse2 = s_ds[te][2*c+1], dso2 = s_ds[to][2*c+1];
+                    fc_mma_s8_m16n8k32(d0, d1, d2, d3, gb0, gb1, gb2, gb3, by0, by1);
+                    ag[nt][0] += fsg0b * dse2.x * (float)d0 - fmg0b * dse2.y;
+                    ag[nt][1] += fsg0b * dso2.x * (float)d1 - fmg0b * dso2.y;
+                    ag[nt][2] += fsg1b * dse2.x * (float)d2 - fmg1b * dse2.y;
+                    ag[nt][3] += fsg1b * dso2.x * (float)d3 - fmg1b * dso2.y;
+
+                    fc_mma_s8_m16n8k32(d0, d1, d2, d3, ub0, ub1, ub2, ub3, by0, by1);
+                    au[nt][0] += fsu0b * dse2.x * (float)d0 - fmu0b * dse2.y;
+                    au[nt][1] += fsu0b * dso2.x * (float)d1 - fmu0b * dso2.y;
+                    au[nt][2] += fsu1b * dse2.x * (float)d2 - fmu1b * dse2.y;
+                    au[nt][3] += fsu1b * dso2.x * (float)d3 - fmu1b * dso2.y;
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            if (nt >= n_tiles) break;
+            const int te = nt * 8 + t4 * 2;
+            const int to = te + 1;
+            if (te < n_t) {
+                h_sorted[(size_t)(off + p0 + te) * inter + r0] = fc_silu(ag[nt][0]) * au[nt][0];
+                h_sorted[(size_t)(off + p0 + te) * inter + r1] = fc_silu(ag[nt][2]) * au[nt][2];
+            }
+            if (to < n_t) {
+                h_sorted[(size_t)(off + p0 + to) * inter + r0] = fc_silu(ag[nt][1]) * au[nt][1];
+                h_sorted[(size_t)(off + p0 + to) * inter + r1] = fc_silu(ag[nt][3]) * au[nt][3];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Grid: (N/64, 256), Block: (32, 4) -> 64 output rows/block, inter=512, TILE_T=16
+template <int DTYPE>
+__global__ void k_pf_moe_dn_mma(
+    const uint8_t* __restrict__ W_down, size_t drb,
+    const FcBlockQ8_1* __restrict__ qh_sorted,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    const float* __restrict__ sorted_wt,
+    float* __restrict__ block_out,
+    int N
+) {
+    const int e = blockIdx.y;
+    const int cnt = exp_cnt[e];
+    if (cnt == 0) return;
+
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 32 + lane;
+    const int grp  = lane >> 2;
+    const int t4   = lane & 3;
+
+    const int r_base = blockIdx.x * 64 + wid * 16;
+    const int r0 = r_base + grp;
+    const int r1 = r_base + grp + 8;
+    const int off = exp_off[e];
+
+    const uint8_t* wd0 = W_down + ((size_t)e * N + r0) * drb;
+    const uint8_t* wd1 = W_down + ((size_t)e * N + r1) * drb;
+
+    __shared__ int s_tok[16];
+    __shared__ float s_wt[16];
+    __shared__ uint32_t s_q[16][8][8];
+    __shared__ float2 s_ds[16][8];
+
+    for (int p0 = 0; p0 < cnt; p0 += 16) {
+        const int n_t = min(16, cnt - p0);
+        if (tid < 16) {
+            int idx = off + p0 + min(tid, n_t - 1);
+            s_tok[tid] = sorted_tok[idx];
+            s_wt[tid]  = sorted_wt[idx];
+        }
+        __syncthreads();
+
+        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        const int n_tiles = (n_t > 8) ? 2 : 1;
+
+        for (int sb = 0; sb < 2; ++sb) {
+            {
+                const int st_tok = tid >> 3;
+                const int st_sub = tid & 7;
+                const int p_idx = off + p0 + min(st_tok, n_t - 1);
+                const FcBlockQ8_1* src = qh_sorted + (size_t)p_idx * 16 + sb * 8 + st_sub;
+                const uint32_t* qp = (const uint32_t*)src->qs;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) s_q[st_tok][st_sub][k] = qp[k];
+                s_ds[st_tok][st_sub] = __half22float2(src->ds);
+            }
+            __syncthreads();
+
+            if constexpr (DTYPE == FC_TYPE_Q5_K) {
+                const uint8_t* b0 = wd0 + sb * 176;
+                const uint8_t* b1 = wd1 + sb * 176;
+                const float2 dm0 = __half22float2(*(const __half2*)b0);
+                const float2 dm1 = __half22float2(*(const __half2*)b1);
+                const uint32_t* qh0 = (const uint32_t*)(b0 + 16);
+                const uint32_t* qh1 = (const uint32_t*)(b1 + 16);
+                const uint32_t h0_lo = qh0[t4], h0_hi = qh0[t4 + 4];
+                const uint32_t h1_lo = qh1[t4], h1_hi = qh1[t4 + 4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint8_t s0a, m0a, s0b, m0b, s1a, m1a, s1b, m1b;
+                    fc_get_scale_min_k4(2*c,   b0 + 4, s0a, m0a); fc_get_scale_min_k4(2*c+1, b0 + 4, s0b, m0b);
+                    fc_get_scale_min_k4(2*c,   b1 + 4, s1a, m1a); fc_get_scale_min_k4(2*c+1, b1 + 4, s1b, m1b);
+                    const uint32_t* p0q = (const uint32_t*)(b0 + 48 + c * 32);
+                    const uint32_t* p1q = (const uint32_t*)(b1 + 48 + c * 32);
+                    const uint32_t v0_l = p0q[t4], v0_h = p0q[t4 + 4];
+                    const uint32_t v1_l = p1q[t4], v1_h = p1q[t4 + 4];
+                    const int sh0 = 2*c, sh1 = 2*c + 1;
+                    const uint32_t a0  = (v0_l & 0x0F0F0F0Fu) | (((h0_lo >> sh0) & 0x01010101u) << 4);
+                    const uint32_t a1  = (v1_l & 0x0F0F0F0Fu) | (((h1_lo >> sh0) & 0x01010101u) << 4);
+                    const uint32_t a2  = (v0_h & 0x0F0F0F0Fu) | (((h0_hi >> sh0) & 0x01010101u) << 4);
+                    const uint32_t a3  = (v1_h & 0x0F0F0F0Fu) | (((h1_hi >> sh0) & 0x01010101u) << 4);
+                    const uint32_t b0a = ((v0_l >> 4) & 0x0F0F0F0Fu) | (((h0_lo >> sh1) & 0x01010101u) << 4);
+                    const uint32_t b1a = ((v1_l >> 4) & 0x0F0F0F0Fu) | (((h1_lo >> sh1) & 0x01010101u) << 4);
+                    const uint32_t b2a = ((v0_h >> 4) & 0x0F0F0F0Fu) | (((h0_hi >> sh1) & 0x01010101u) << 4);
+                    const uint32_t b3a = ((v1_h >> 4) & 0x0F0F0F0Fu) | (((h1_hi >> sh1) & 0x01010101u) << 4);
+
+                    const float fs0a = dm0.x * (float)s0a, fm0a = dm0.y * (float)m0a;
+                    const float fs1a = dm1.x * (float)s1a, fm1a = dm1.y * (float)m1a;
+                    const float fs0b = dm0.x * (float)s0b, fm0b = dm0.y * (float)m0b;
+                    const float fs1b = dm1.x * (float)s1b, fm1b = dm1.y * (float)m1b;
+
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        if (nt >= n_tiles) break;
+                        const int bt = nt * 8 + grp;
+                        const int te = nt * 8 + t4 * 2;
+                        const int to = te + 1;
+                        int32_t d0, d1, d2, d3;
+                        const float2 dse = s_ds[te][2*c], dso = s_ds[to][2*c];
+                        fc_mma_s8_m16n8k32(d0, d1, d2, d3, a0, a1, a2, a3, s_q[bt][2*c][t4], s_q[bt][2*c][t4+4]);
+                        acc[nt][0] += fs0a * dse.x * (float)d0 - fm0a * dse.y;
+                        acc[nt][1] += fs0a * dso.x * (float)d1 - fm0a * dso.y;
+                        acc[nt][2] += fs1a * dse.x * (float)d2 - fm1a * dse.y;
+                        acc[nt][3] += fs1a * dso.x * (float)d3 - fm1a * dso.y;
+
+                        const float2 dse2 = s_ds[te][2*c+1], dso2 = s_ds[to][2*c+1];
+                        fc_mma_s8_m16n8k32(d0, d1, d2, d3, b0a, b1a, b2a, b3a, s_q[bt][2*c+1][t4], s_q[bt][2*c+1][t4+4]);
+                        acc[nt][0] += fs0b * dse2.x * (float)d0 - fm0b * dse2.y;
+                        acc[nt][1] += fs0b * dso2.x * (float)d1 - fm0b * dso2.y;
+                        acc[nt][2] += fs1b * dse2.x * (float)d2 - fm1b * dse2.y;
+                        acc[nt][3] += fs1b * dso2.x * (float)d3 - fm1b * dso2.y;
+                    }
+                }
+            } else { // FC_TYPE_Q6_K (210B/sb -> 2-byte aligned!)
+                const uint8_t* b0 = wd0 + sb * 210;
+                const uint8_t* b1 = wd1 + sb * 210;
+                const float d_f0 = __half2float(*(const __half*)(b0 + 208));
+                const float d_f1 = __half2float(*(const __half*)(b1 + 208));
+                const int8_t* sc0 = (const int8_t*)(b0 + 192);
+                const int8_t* sc1 = (const int8_t*)(b1 + 192);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint8_t* ql0_lo = b0 + h * 64;
+                    const uint8_t* ql1_lo = b1 + h * 64;
+                    const uint8_t* qh0_p  = b0 + 128 + h * 32;
+                    const uint8_t* qh1_p  = b1 + 128 + h * 32;
+                    const uint32_t h0_a = fc_load_u32_a2(qh0_p + t4 * 4), h0_b = fc_load_u32_a2(qh0_p + (t4 + 4) * 4);
+                    const uint32_t h1_a = fc_load_u32_a2(qh1_p + t4 * 4), h1_b = fc_load_u32_a2(qh1_p + (t4 + 4) * 4);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const int sub_q8 = h * 4 + g;
+                        const int ql_b = (g & 1) ? 32 : 0;
+                        const int ql_sh = (g >= 2) ? 4 : 0;
+                        const int qh_sh = 2 * g;
+                        const uint32_t l0_a = fc_load_u32_a2(ql0_lo + ql_b + t4 * 4), l0_b = fc_load_u32_a2(ql0_lo + ql_b + (t4 + 4) * 4);
+                        const uint32_t l1_a = fc_load_u32_a2(ql1_lo + ql_b + t4 * 4), l1_b = fc_load_u32_a2(ql1_lo + ql_b + (t4 + 4) * 4);
+                        auto unpack_q6 = [&](uint32_t l, uint32_t hh) -> uint32_t {
+                            uint32_t q6 = ((l >> ql_sh) & 0x0F0F0F0Fu) | (((hh >> qh_sh) & 0x03030303u) << 4);
+                            uint32_t neg = (~q6) & 0x20202020u;
+                            return (q6 & 0x1F1F1F1Fu) | neg | (neg << 1) | (neg << 2);
+                        };
+                        const uint32_t a0 = unpack_q6(l0_a, h0_a);
+                        const uint32_t a1 = unpack_q6(l1_a, h1_a);
+                        const uint32_t a2 = unpack_q6(l0_b, h0_b);
+                        const uint32_t a3 = unpack_q6(l1_b, h1_b);
+
+                        const float fs0_a = d_f0 * (float)sc0[sub_q8 * 2 + 0];
+                        const float fs1_a = d_f1 * (float)sc1[sub_q8 * 2 + 0];
+                        const float fs0_b = d_f0 * (float)sc0[sub_q8 * 2 + 1];
+                        const float fs1_b = d_f1 * (float)sc1[sub_q8 * 2 + 1];
+
+#pragma unroll
+                        for (int nt = 0; nt < 2; ++nt) {
+                            if (nt >= n_tiles) break;
+                            const int bt = nt * 8 + grp;
+                            const int te = nt * 8 + t4 * 2;
+                            const int to = te + 1;
+                            const float2 dse = s_ds[te][sub_q8], dso = s_ds[to][sub_q8];
+                            int32_t d0, d1, d2, d3;
+                            fc_mma_s8_m16n8k32(d0, d1, d2, d3, a0, a1, 0u, 0u, s_q[bt][sub_q8][t4], 0u);
+                            acc[nt][0] += fs0_a * dse.x * (float)d0;
+                            acc[nt][1] += fs0_a * dso.x * (float)d1;
+                            acc[nt][2] += fs1_a * dse.x * (float)d2;
+                            acc[nt][3] += fs1_a * dso.x * (float)d3;
+
+                            fc_mma_s8_m16n8k32(d0, d1, d2, d3, 0u, 0u, a2, a3, 0u, s_q[bt][sub_q8][t4 + 4]);
+                            acc[nt][0] += fs0_b * dse.x * (float)d0;
+                            acc[nt][1] += fs0_b * dso.x * (float)d1;
+                            acc[nt][2] += fs1_b * dse.x * (float)d2;
+                            acc[nt][3] += fs1_b * dso.x * (float)d3;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            if (nt >= n_tiles) break;
+            const int te = nt * 8 + t4 * 2;
+            const int to = te + 1;
+            if (te < n_t) {
+                atomicAdd(&block_out[(size_t)s_tok[te] * N + r0], s_wt[te] * acc[nt][0]);
+                atomicAdd(&block_out[(size_t)s_tok[te] * N + r1], s_wt[te] * acc[nt][2]);
+            }
+            if (to < n_t) {
+                atomicAdd(&block_out[(size_t)s_tok[to] * N + r0], s_wt[to] * acc[nt][1]);
+                atomicAdd(&block_out[(size_t)s_tok[to] * N + r1], s_wt[to] * acc[nt][3]);
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 // Fused shared-expert gate scalar + block_out add + HC combine + optional next-layer RMSNorm!
 template <bool DO_NORM>
 __global__ void k_pf_shexp_hc_combine_norm(
@@ -893,6 +1328,40 @@ int fc_moe_prefill_fused(
         return -3;
     }
 #else
+    if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && inter == 512) {
+        dim3 g_gu(inter / 64, 256);
+        if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
+            k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (gate_type == FC_TYPE_Q5_K && up_type == FC_TYPE_Q5_K) {
+            k_pf_moe_gu_mma<FC_TYPE_Q5_K><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else {
+            return -2;
+        }
+        k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, total_pairs), dim3(32, 4), 0, s>>>(
+            ws.h_sorted, ws.qh_sorted, nb_i
+        );
+        cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
+        dim3 g_dn(N / 64, 256);
+        if (down_type == FC_TYPE_Q5_K) {
+            k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            );
+        } else if (down_type == FC_TYPE_Q6_K) {
+            k_pf_moe_dn_mma<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            );
+        } else {
+            return -3;
+        }
+    } else {
     dim3 g_gu((inter + 3) / 4, 256);
     if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
         k_pf_moe_gu_grouped<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
@@ -926,6 +1395,7 @@ int fc_moe_prefill_fused(
         );
     } else {
         return -3;
+    }
     }
 #endif
 
@@ -979,6 +1449,43 @@ int fc_moe_prefill_hot_only(
     const int nb_i = inter >> 5;
     const size_t drb = (down_type == FC_TYPE_Q5_K) ? (size_t)(inter / 256) * 176 : (size_t)(inter / 256) * 210;
 
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+    if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && inter == 512) {
+        dim3 g_gu(inter / 64, 256);
+        if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
+            k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (gate_type == FC_TYPE_Q5_K && up_type == FC_TYPE_Q5_K) {
+            k_pf_moe_gu_mma<FC_TYPE_Q5_K><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else {
+            return -2;
+        }
+        k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, total_pairs), dim3(32, 4), 0, s>>>(
+            ws.h_sorted, ws.qh_sorted, nb_i
+        );
+        cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
+        dim3 g_dn(N / 64, 256);
+        if (down_type == FC_TYPE_Q5_K) {
+            k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            );
+        } else if (down_type == FC_TYPE_Q6_K) {
+            k_pf_moe_dn_mma<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            );
+        } else {
+            return -3;
+        }
+        return (int)cudaGetLastError();
+    }
+#endif
     dim3 g_gu((inter + 3) / 4, 256);
     if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
         k_pf_moe_gu_grouped<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(

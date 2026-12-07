@@ -784,6 +784,7 @@ __global__ void k_pf_quantize_q8_1(
 
 struct State {
     bool ready = false;
+    int max_batch = 0;
     hipStream_t stream = nullptr;
     MoeGroupMeta* grp = nullptr;
     float* moe_h = nullptr;        // [max_batch * top_k, inter]
@@ -806,12 +807,28 @@ static State g_st;
 extern "C" {
 
 int fhc_init(int max_batch, int embd, int inter, int top_k) {
-    if (fhc::g_st.ready) return 0;
+    if (fhc::g_st.ready && fhc::g_st.max_batch >= max_batch) return 0;
     (void)hipSetDeviceFlags(hipDeviceScheduleSpin);
     hipError_t e = hipSetDevice(0);
     if (e != hipSuccess) return (int)e;
-    e = hipStreamCreateWithFlags(&fhc::g_st.stream, hipStreamNonBlocking);
-    if (e != hipSuccess) return (int)e;
+    if (fhc::g_st.ready) {
+        hipStreamSynchronize(fhc::g_st.stream);
+        if (fhc::g_st.grp) hipFree(fhc::g_st.grp);
+        if (fhc::g_st.moe_h) hipFree(fhc::g_st.moe_h);
+        if (fhc::g_st.qh) hipFree(fhc::g_st.qh);
+        if (fhc::g_st.xsum16) hipFree(fhc::g_st.xsum16);
+        if (fhc::g_st.tmp_out) hipFree(fhc::g_st.tmp_out);
+        if (fhc::g_st.exp_cnt) hipFree(fhc::g_st.exp_cnt);
+        if (fhc::g_st.exp_off) hipFree(fhc::g_st.exp_off);
+        if (fhc::g_st.sorted_tok) hipFree(fhc::g_st.sorted_tok);
+        if (fhc::g_st.sorted_wt) hipFree(fhc::g_st.sorted_wt);
+        if (fhc::g_st.qx_c) hipFree(fhc::g_st.qx_c);
+        if (fhc::g_st.cids_c) hipFree(fhc::g_st.cids_c);
+        if (fhc::g_st.cwts_c) hipFree(fhc::g_st.cwts_c);
+    } else {
+        e = hipStreamCreateWithFlags(&fhc::g_st.stream, hipStreamNonBlocking);
+        if (e != hipSuccess) return (int)e;
+    }
 
     const size_t max_pairs = (size_t)(max_batch + 2) * top_k + 16;
     if ((e = hipMalloc(&fhc::g_st.grp, sizeof(fhc::MoeGroupMeta))) != hipSuccess) return (int)e;
@@ -827,6 +844,7 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
     if ((e = hipMalloc(&fhc::g_st.cids_c, max_pairs * sizeof(int32_t))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.cwts_c, max_pairs * sizeof(float))) != hipSuccess) return (int)e;
 
+    fhc::g_st.max_batch = max_batch;
     fhc::g_st.ready = true;
     return 0;
 }
