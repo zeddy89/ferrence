@@ -816,11 +816,11 @@ pub fn serve(
                 .as_deref()
                 .map(extract_tool_schemas)
                 .unwrap_or_default();
-            let max_tokens = cr.max_completion_tokens.or(cr.max_tokens).unwrap_or(2048);
+            let max_tokens = cr.max_completion_tokens.or(cr.max_tokens).unwrap_or(8192);
             ParsedRequest {
                 prompt,
                 max_tokens,
-                temp: cr.temperature.unwrap_or(0.0),
+                temp: cr.temperature.unwrap_or(0.7),
                 top_p: cr.top_p.unwrap_or(0.95),
                 top_k: cr.top_k.unwrap_or(20),
                 is_stream: cr.stream.unwrap_or(false),
