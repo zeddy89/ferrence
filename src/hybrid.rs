@@ -343,10 +343,10 @@ impl HybridBridge {
         hip_check(unsafe { fhc_register_shared(tx_host, tx_bytes, &mut tx_hip_dev) }, "hipHostRegister tx");
         hip_check(unsafe { fhc_register_shared(rx_host, rx_bytes, &mut rx_hip_dev) }, "hipHostRegister rx");
 
-        let hot_ids_dev = DevBuf::alloc(cuda_dev, total_slots * 4);
+        let hot_ids_dev = DevBuf::alloc_zero(cuda_dev, total_slots * 4);
         let tx_seq_dev = DevBuf::alloc_zero(cuda_dev, 8);
-        let tx_dev = DevBuf::alloc(cuda_dev, tx_bytes);
-        let cold_out_dev = DevBuf::alloc(cuda_dev, max_batch * embd * 4);
+        let tx_dev = DevBuf::alloc_zero(cuda_dev, tx_bytes);
+        let cold_out_dev = DevBuf::alloc_zero(cuda_dev, max_batch * embd * 4);
         let mut ev_tx: *mut c_void = std::ptr::null_mut();
         cuda_check(unsafe { fc_event_create(&mut ev_tx) }, "hybrid ev_tx");
 
@@ -1552,5 +1552,66 @@ mod tests {
             n_cold,
         };
         cold.validate_expert_map();
+    }
+
+    #[test]
+    fn test_dma_prefill_clears_tx_seq_high_word_for_zc_verify() {
+        // Regression test for dirty recycled VRAM in tx_dev[4..8] after model unload/reload:
+        // fc_moe_split_pack_tx (M > 8) must clear all 8 header bytes so subsequent M <= 8
+        // zero-copy spin-waits never observe a stale high sequence word.
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cuda_dev: c_int = 0;
+        let embd = 2560usize;
+        let inter = 640usize;
+        let top_k = 10usize;
+        let nb_k = embd / 32;
+
+        let bridge = HybridBridge::new(cuda_dev, 32, embd, inter, top_k);
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_set_device(cuda_dev) }, "tx_hdr set_dev");
+        cuda_check(unsafe { fc_stream_create(&mut stream) }, "tx_hdr stream_create");
+
+        // Deliberately poison tx_dev with 0xFF (simulating recycled dirty VRAM after unload/reload)
+        cuda_check(unsafe { crate::ffi::fc_memset(bridge.tx_dev.ptr, 0xFF, bridge.tx_dev.bytes) }, "tx_hdr poison");
+
+        let mut map = vec![0i32; 512];
+        for i in 0..35 { map[i] = i as i32; }
+        for i in 35..512 { map[i] = -((i - 35) as i32 + 1); }
+        let map_dev = DevBuf::upload(cuda_dev, unsafe { std::slice::from_raw_parts(map.as_ptr() as *const u8, map.len() * 4) });
+        let qx_dev = DevBuf::alloc_zero(cuda_dev, 16 * nb_k * 36);
+        let eids9 = vec![40i32; 9 * top_k];
+        let ewts9 = vec![0.1f32; 9 * top_k];
+        let eids9_dev = DevBuf::upload(cuda_dev, unsafe { std::slice::from_raw_parts(eids9.as_ptr() as *const u8, eids9.len() * 4) });
+        let ewts9_dev = DevBuf::upload(cuda_dev, unsafe { std::slice::from_raw_parts(ewts9.as_ptr() as *const u8, ewts9.len() * 4) });
+
+        // Run M=9 DMA path
+        cuda_check(unsafe {
+            fc_moe_split_pack_tx(
+                eids9_dev.as_i32(), ewts9_dev.as_f32(), map_dev.as_i32(), qx_dev.ptr,
+                bridge.hot_ids_dev.as_i32_mut(), bridge.tx_dev.ptr, bridge.tx_host,
+                std::ptr::null_mut(), 9, top_k as c_int, nb_k as c_int, bridge.ev_tx, stream,
+            )
+        }, "tx_hdr pack_tx");
+        cuda_check(unsafe { fc_event_sync(bridge.ev_tx) }, "tx_hdr ev_sync");
+        let hdr_after_dma = unsafe { std::ptr::read_volatile(bridge.tx_host as *const u64) };
+        assert_eq!(hdr_after_dma >> 32, 0, "DMA pack leaked non-zero high seq word: {hdr_after_dma:#x}");
+        assert_eq!(hdr_after_dma & 0xFFFF_FFFF, 90);
+
+        // Now run M=8 ZC path and verify exact sequence == 1
+        let seq = bridge.tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        cuda_check(unsafe {
+            fc_moe_split_pack_tx_zc(
+                eids9_dev.as_i32(), ewts9_dev.as_f32(), map_dev.as_i32(), qx_dev.ptr,
+                bridge.hot_ids_dev.as_i32_mut(), bridge.tx_cuda_dev,
+                std::ptr::null_mut(), 8, top_k as c_int, nb_k as c_int,
+                bridge.tx_seq_dev.ptr as *mut u64, stream,
+            )
+        }, "tx_hdr pack_zc");
+        cuda_check(unsafe { fc_stream_sync(stream) }, "tx_hdr zc_sync");
+        let hdr_after_zc = unsafe { std::ptr::read_volatile(bridge.tx_host as *const u64) };
+        assert_eq!(hdr_after_zc >> 32, seq);
+        assert_eq!(hdr_after_zc & 0xFFFF_FFFF, 80);
+
+        cuda_check(unsafe { fc_stream_destroy(stream) }, "tx_hdr stream_destroy");
     }
 }

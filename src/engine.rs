@@ -1059,7 +1059,7 @@ impl Qwen4Engine {
                     cuda_check(crate::hybrid::fc_stream_query(s.stream), "hyb_stream_kick");
                     let packed = loop {
                         let v = std::ptr::read_volatile(br.tx_host as *const u64);
-                        if (v >> 32) >= tx_seq_val { break v; }
+                        if (v >> 32) == tx_seq_val { break v; }
                         std::hint::spin_loop();
                     };
                     (packed & 0xFFFF_FFFF) as usize

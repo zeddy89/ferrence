@@ -2778,7 +2778,7 @@ int fc_moe_split_pack_tx(
     const size_t qx_bytes = (size_t)M * nb_k * sizeof(FcBlockQ8_1);
     const size_t total_tx = off_qx + qx_bytes;
 
-    cudaMemsetAsync(tx_dev, 0, 4, s);
+    cudaMemsetAsync(tx_dev, 0, 8, s);
     int n_blk = (M <= 8) ? 16 : 64;
     k_moe_split_pack_tx<<<n_blk, 256, 0, s>>>(
         expert_ids, expert_wts, expert_map, (const uint8_t*)qx_cur,

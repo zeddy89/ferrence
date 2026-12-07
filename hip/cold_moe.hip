@@ -1103,6 +1103,10 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
     if ((e = hipMalloc(&fhc::g_st.qx_c, (size_t)(max_batch + 2) * (embd >> 5) * sizeof(FcBlockQ8_1))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.cids_c, max_pairs * sizeof(int32_t))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.cwts_c, max_pairs * sizeof(float))) != hipSuccess) return (int)e;
+    (void)hipMemset(fhc::g_st.grp, 0, sizeof(fhc::MoeGroupMeta));
+    (void)hipMemset(fhc::g_st.qh, 0, max_pairs * (inter >> 5) * sizeof(FcBlockQ8_1));
+    (void)hipMemset(fhc::g_st.xsum16, 0, 128 * (inter >> 4) * sizeof(int16_t));
+    (void)hipMemset(fhc::g_st.tmp_out, 0, 128 * embd * sizeof(float));
 
     fhc::g_st.max_batch = max_batch;
     fhc::g_st.embd = embd;
