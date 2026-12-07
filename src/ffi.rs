@@ -424,6 +424,8 @@ pub struct DevBuf {
     pub dev: c_int,
     pub ptr: *mut c_void,
     pub bytes: usize,
+    #[cfg(feature = "hybrid")]
+    pub host_mapped: Option<*mut c_void>,
 }
 
 impl DevBuf {
@@ -432,7 +434,42 @@ impl DevBuf {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let alloc_bytes = bytes.max(16);
         cuda_check(unsafe { fc_malloc(&mut ptr, alloc_bytes) }, "fc_malloc");
-        Self { dev, ptr, bytes }
+        Self {
+            dev,
+            ptr,
+            bytes,
+            #[cfg(feature = "hybrid")]
+            host_mapped: None,
+        }
+    }
+
+    /// Allocate page-aligned host RAM, copy `data`, and register it as zero-copy mapped
+    /// CUDA device memory (`cudaHostRegisterMapped`). Frees RTX 4080 VRAM for hot experts
+    /// on cold-lookup tensors like `token_embd.weight` (read 1-8 rows/step over TB5).
+    #[cfg(feature = "hybrid")]
+    pub fn upload_host_mapped(dev: c_int, data: &[u8]) -> Self {
+        extern "C" {
+            fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
+        }
+        let aligned = (data.len().max(16) + 4095) & !4095;
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(posix_memalign(&mut host_ptr, 4096, aligned), 0, "posix_memalign host_mapped");
+            std::ptr::copy_nonoverlapping(data.as_ptr(), host_ptr as *mut u8, data.len());
+            if aligned > data.len() {
+                std::ptr::write_bytes((host_ptr as *mut u8).add(data.len()), 0, aligned - data.len());
+            }
+        }
+        cuda_check(unsafe { fc_set_device(dev) }, "host_mapped set_dev");
+        cuda_check(unsafe { crate::hybrid::fc_host_register_mapped(host_ptr, aligned) }, "host_mapped register");
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { crate::hybrid::fc_host_get_device_pointer(&mut dev_ptr, host_ptr) }, "host_mapped get_dev_ptr");
+        Self {
+            dev,
+            ptr: dev_ptr,
+            bytes: data.len(),
+            host_mapped: Some(host_ptr),
+        }
     }
 
     pub fn alloc_zero(dev: c_int, bytes: usize) -> Self {
@@ -458,6 +495,16 @@ impl DevBuf {
 
 impl Drop for DevBuf {
     fn drop(&mut self) {
+        #[cfg(feature = "hybrid")]
+        if let Some(hp) = self.host_mapped.take() {
+            extern "C" { fn free(ptr: *mut c_void); }
+            unsafe {
+                let _ = fc_set_device(self.dev);
+                let _ = crate::hybrid::fc_host_unregister(hp);
+                free(hp);
+            }
+            return;
+        }
         if !self.ptr.is_null() {
             unsafe {
                 let _ = fc_set_device(self.dev);

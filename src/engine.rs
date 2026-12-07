@@ -190,6 +190,28 @@ impl EnginePrefixState {
     }
 }
 
+struct C2SlotState {
+    gdn_pool_s0: DevBuf,
+    gdn_pool_s1: DevBuf,
+    conv_states: Vec<Option<DevBuf>>,
+    ssm_ptrs: Vec<Option<*mut f32>>,
+    ple_conv_state: Option<DevBuf>,
+    ple_snap: Option<DevBuf>,
+    pos: usize,
+    history_tokens: Vec<i32>,
+}
+
+#[derive(Clone, Copy)]
+struct C2Split {
+    m0: c_int,
+    m1: c_int,
+    pos1: c_int,
+    kv_half_bytes: usize,
+    s1_conv_state: *mut f32,
+    s1_ssm_ptr: *mut f32,
+    s1_ple_conv_state: *mut f32,
+}
+
 pub const TOPK_BLOCKS: usize = 32;
 pub const TOPK_PER_BLK: usize = 16;
 pub const TOPK_CANDIDATES: usize = TOPK_BLOCKS * TOPK_PER_BLK; // 512
@@ -222,6 +244,7 @@ pub struct Qwen4Engine {
     pub max_ctx: usize,
     pub kv_q8: bool,
     pub verify: Option<VerifyRollbackBufs>,
+    c2_slot: Option<C2SlotState>,
     #[cfg(feature = "hybrid")]
     pub hybrid: Option<crate::hybrid::HybridBridge>,
 }
@@ -440,6 +463,7 @@ impl Qwen4Engine {
             max_ctx,
             kv_q8,
             verify: None,
+            c2_slot: None,
             #[cfg(feature = "hybrid")]
             hybrid,
         };
@@ -747,6 +771,29 @@ impl Qwen4Engine {
         #[cfg(feature = "hybrid")]
         hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
+        Self::run_layer_inner_c2(
+            s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, None,
+            #[cfg(feature = "hybrid")]
+            hybrid,
+        );
+    }
+
+    fn run_layer_inner_c2(
+        s: &StageScratch,
+        hp: &Qwen4HParams,
+        lw: &LayerWeights,
+        st: &LayerState,
+        ple_conv_state: Option<&DevBuf>,
+        m: c_int,
+        pos_start: c_int,
+        use_dpos: bool,
+        gdn_rec: Option<GdnVerifyRec>,
+        skip_attn_norm: bool,
+        next_hc_norm: Option<*const f32>,
+        c2_split: Option<C2Split>,
+        #[cfg(feature = "hybrid")]
+        hybrid: Option<&crate::hybrid::HybridBridge>,
+    ) {
         let embd = hp.n_embd as c_int;
         let hc = hp.hc as c_int;
         let hc_dim = embd * hc;
@@ -767,11 +814,29 @@ impl Qwen4Engine {
                     s.ple_gated.as_f32_mut(), s.ple_normed.as_f32_mut(),
                     m, embd, hc, hp.rms_eps, s.stream,
                 ), "ple_gate_norm");
-                cuda_check(fc_ple_dilated_conv_add(
-                    s.res_hc.as_f32_mut(), s.ple_gated.as_f32(), s.ple_normed.as_f32(),
-                    pw.ple_conv1d.ptr(), pw.ple_conv1d.dt(), pst.as_f32_mut(),
-                    m, hc_dim, hp.ple_conv_kernel as c_int, hp.ple_ngram_size as c_int, s.stream,
-                ), "ple_conv_add");
+                if let Some(sp) = c2_split {
+                    if sp.m0 > 0 {
+                        cuda_check(fc_ple_dilated_conv_add(
+                            s.res_hc.as_f32_mut(), s.ple_gated.as_f32(), s.ple_normed.as_f32(),
+                            pw.ple_conv1d.ptr(), pw.ple_conv1d.dt(), pst.as_f32_mut(),
+                            sp.m0, hc_dim, hp.ple_conv_kernel as c_int, hp.ple_ngram_size as c_int, s.stream,
+                        ), "c2_ple_conv_add0");
+                    }
+                    if sp.m1 > 0 {
+                        let off = (sp.m0 as usize) * (hc_dim as usize);
+                        cuda_check(fc_ple_dilated_conv_add(
+                            s.res_hc.as_f32_mut().add(off), s.ple_gated.as_f32().add(off), s.ple_normed.as_f32().add(off),
+                            pw.ple_conv1d.ptr(), pw.ple_conv1d.dt(), sp.s1_ple_conv_state,
+                            sp.m1, hc_dim, hp.ple_conv_kernel as c_int, hp.ple_ngram_size as c_int, s.stream,
+                        ), "c2_ple_conv_add1");
+                    }
+                } else {
+                    cuda_check(fc_ple_dilated_conv_add(
+                        s.res_hc.as_f32_mut(), s.ple_gated.as_f32(), s.ple_normed.as_f32(),
+                        pw.ple_conv1d.ptr(), pw.ple_conv1d.dt(), pst.as_f32_mut(),
+                        m, hc_dim, hp.ple_conv_kernel as c_int, hp.ple_ngram_size as c_int, s.stream,
+                    ), "ple_conv_add");
+                }
             }
         }
 
@@ -802,16 +867,40 @@ impl Qwen4Engine {
                             s.qx_cur.ptr, s.cur.as_f32(), m, embd, s.stream,
                         ), "gdn_qkvz_ba");
                     }
-                    if let Some(vr) = gdn_rec {
-                        cuda_check(fc_gdn_conv_silu_l2_split(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32(), vr.spec_conv_out, qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv_split");
-                    } else {
-                        cuda_check(fc_gdn_conv_silu_l2(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv");
-                    }
                     cuda_check(fc_gdn_beta_alpha(s.ba.as_f32(), gw.ssm_dt.f32_ptr(), gw.ssm_a.f32_ptr(), beta_p, gate_p, m, n_v, s.stream), "gdn_beta_alpha");
-                    if let Some(vr) = gdn_rec {
-                        cuda_check(fc_gdn_recurrence_split(qkv_c_p, gate_p, beta_p, *ssm_ptr, vr.spec_ssm_out, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr_split");
+                    if let Some(sp) = c2_split {
+                        if sp.m0 > 0 {
+                            if let Some(vr) = gdn_rec {
+                                cuda_check(fc_gdn_conv_silu_l2_split(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32(), vr.spec_conv_out, qkv_c_p, sp.m0, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "c2_gdn_conv0_split");
+                                cuda_check(fc_gdn_recurrence_split(qkv_c_p, gate_p, beta_p, *ssm_ptr, vr.spec_ssm_out, s.gdn_out.as_f32_mut(), sp.m0, n_k, n_v, hd, s.stream), "c2_gdn_recr0_split");
+                            } else {
+                                cuda_check(fc_gdn_conv_silu_l2(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), qkv_c_p, sp.m0, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "c2_gdn_conv0");
+                                cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(), sp.m0, n_k, n_v, hd, s.stream), "c2_gdn_recr0");
+                            }
+                        }
+                        if sp.m1 > 0 {
+                            let off0 = sp.m0 as usize;
+                            let qkv_z1 = qkv_z_p.add(off0 * total_qkvz as usize);
+                            let qkv_c1 = qkv_c_p.add(off0 * qkv_dim as usize);
+                            let gate1 = gate_p.add(off0 * n_v as usize);
+                            let beta1 = beta_p.add(off0 * n_v as usize);
+                            let gout1 = s.gdn_out.as_f32_mut().add(off0 * d_inner as usize);
+                            if let Some(vr) = gdn_rec {
+                                cuda_check(fc_gdn_conv_silu_l2_split(qkv_z1, gw.ssm_conv1d.f32_ptr(), sp.s1_conv_state as *const f32, vr.spec_conv_out, qkv_c1, sp.m1, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "c2_gdn_conv1_split");
+                                cuda_check(fc_gdn_recurrence_split(qkv_c1, gate1, beta1, sp.s1_ssm_ptr, vr.spec_ssm_out, gout1, sp.m1, n_k, n_v, hd, s.stream), "c2_gdn_recr1_split");
+                            } else {
+                                cuda_check(fc_gdn_conv_silu_l2(qkv_z1, gw.ssm_conv1d.f32_ptr(), sp.s1_conv_state, qkv_c1, sp.m1, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "c2_gdn_conv1");
+                                cuda_check(fc_gdn_recurrence(qkv_c1, gate1, beta1, sp.s1_ssm_ptr, gout1, sp.m1, n_k, n_v, hd, s.stream), "c2_gdn_recr1");
+                            }
+                        }
                     } else {
-                        cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
+                        if let Some(vr) = gdn_rec {
+                            cuda_check(fc_gdn_conv_silu_l2_split(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32(), vr.spec_conv_out, qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv_split");
+                            cuda_check(fc_gdn_recurrence_split(qkv_c_p, gate_p, beta_p, *ssm_ptr, vr.spec_ssm_out, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr_split");
+                        } else {
+                            cuda_check(fc_gdn_conv_silu_l2(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv");
+                            cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
+                        }
                     }
                     if m >= 16 {
                         cuda_check(fc_gdn_norm_sigmoid_gate(s.gdn_out.as_f32(), qkv_z_p, gw.ssm_norm.f32_ptr(), s.gdn_normed.as_f32_mut(), m, n_v, hd, qkv_dim, total_qkvz, hp.rms_eps, s.stream), "gdn_norm_gate");
@@ -890,6 +979,69 @@ impl Qwen4Engine {
                                     s.attn_gated.as_f32_mut(),
                                     s.d_pos.as_i32(), m, nh, nkv, hd, s.stream,
                                 ), "attn_gqa_dpos_m");
+                            }
+                        }
+                    } else if let Some(sp) = c2_split {
+                        let out_q8 = aw.attn_output.dt() == 8 && m < 16;
+                        let out_tok_bytes = if out_q8 {
+                            ((nh * hd) as usize / 32) * 36
+                        } else {
+                            (nh * hd) as usize * 4
+                        };
+                        let runs: [(usize, c_int, c_int, *mut c_void, *mut c_void); 2] = [
+                            (0usize, sp.m0, pos_start, k_cache.ptr, v_cache.ptr),
+                            (
+                                sp.m0 as usize,
+                                sp.m1,
+                                sp.pos1,
+                                (k_cache.ptr as *mut u8).add(sp.kv_half_bytes) as *mut c_void,
+                                (v_cache.ptr as *mut u8).add(sp.kv_half_bytes) as *mut c_void,
+                            ),
+                        ];
+                        for (off, sub_m, sub_pos, kc, vc) in runs {
+                            if sub_m <= 0 { continue; }
+                            let qf_p = s.q_full.as_f32().add(off * (nh * 2 * hd) as usize);
+                            let kt_p = s.k_tmp.as_f32().add(off * (nkv * hd) as usize);
+                            let vt_p = s.v_tmp.as_f32().add(off * (nkv * hd) as usize);
+                            let qr_p = s.q_rot.as_f32_mut().add(off * (nh * hd) as usize);
+                            let ag_p = s.attn_gate.as_f32_mut().add(off * (nh * hd) as usize);
+                            let ao_p = (s.attn_gated.ptr as *mut u8).add(off * out_tok_bytes) as *mut c_void;
+                            if use_kv_q8 {
+                                cuda_check(fc_attn_prep_qk_store_kv_q8(
+                                    qf_p, kt_p, vt_p,
+                                    aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                    qr_p, ag_p, kc, vc,
+                                    sub_m, sub_pos, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                                ), "c2_attn_prep_q8");
+                                if out_q8 {
+                                    cuda_check(fc_attn_gqa_causal_gated_q8_1_kvq8(
+                                        qr_p, ag_p, kc, vc, ao_p,
+                                        sub_m, sub_pos, nh, nkv, hd, s.stream,
+                                    ), "c2_attn_gqa_q8_kvq8");
+                                } else {
+                                    cuda_check(fc_attn_gqa_causal_gated_kvq8(
+                                        qr_p, ag_p, kc, vc, ao_p as *mut f32,
+                                        sub_m, sub_pos, nh, nkv, hd, s.stream,
+                                    ), "c2_attn_gqa_kvq8");
+                                }
+                            } else {
+                                cuda_check(fc_attn_prep_qk_store_kv(
+                                    qf_p, kt_p, vt_p,
+                                    aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
+                                    qr_p, ag_p, kc, vc,
+                                    sub_m, sub_pos, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
+                                ), "c2_attn_prep");
+                                if out_q8 {
+                                    cuda_check(fc_attn_gqa_causal_gated_q8_1(
+                                        qr_p, ag_p, kc, vc, ao_p,
+                                        sub_m, sub_pos, nh, nkv, hd, s.stream,
+                                    ), "c2_attn_gqa_q8");
+                                } else {
+                                    cuda_check(fc_attn_gqa_causal_gated(
+                                        qr_p, ag_p, kc, vc, ao_p as *mut f32,
+                                        sub_m, sub_pos, nh, nkv, hd, s.stream,
+                                    ), "c2_attn_gqa");
+                                }
                             }
                         }
                     } else {
@@ -1001,6 +1153,7 @@ impl Qwen4Engine {
                         br.hot_ids_dev.as_i32_mut(), br.tx_cuda_dev,
                         hist_ptr, m, top_k, embd / 32, br.tx_seq_dev.ptr as *mut u64, s.stream,
                     ), "hyb_split_pack_tx_zc");
+                    cuda_check(crate::hybrid::fc_stream_query(s.stream), "hyb_stream_kick_early");
                     sv
                 } else {
                     cuda_check(crate::hybrid::fc_moe_split_pack_tx(
@@ -1935,6 +2088,482 @@ impl Qwen4Engine {
             }
             // V7E: Zero-sync async rollback! Stage0 runs in parallel with Stage1 rb + inject_context + draft_block!
             // Both s0.stream and s1.stream are strict FIFO streams, so subsequent launches wait automatically on GPU.
+        }
+    }
+
+    pub fn target_features_ptr_at(&self, tok_offset: usize) -> *const f32 {
+        let vb = self.verify.as_ref().expect("call enable_dflash_verify first");
+        unsafe { vb.target_features.as_f32().add(tok_offset * vb.tap_layers.len() * self.hp.n_embd) }
+    }
+
+    pub fn c2_max_ctx(&self) -> usize {
+        self.max_ctx / 2
+    }
+
+    pub fn slot1_pos(&self) -> usize {
+        self.c2_slot.as_ref().map_or(0, |c| c.pos)
+    }
+
+    /// Lazily allocate Slot-1 GDN/conv state (0 extra Attention KV VRAM: shares [max_ctx/2..max_ctx)!).
+    pub fn ensure_c2_slot(&mut self) -> bool {
+        if self.c2_slot.is_some() {
+            return true;
+        }
+        if self.max_ctx < 64 {
+            return false;
+        }
+        let gdn_bytes_per_layer = self.hp.ssm_dt_rank * self.hp.ssm_d_state * self.hp.ssm_d_state * 4;
+        let qkv_dim = (2 * self.hp.ssm_n_group + self.hp.ssm_dt_rank) * self.hp.ssm_d_state;
+        let conv_bytes = qkv_dim * self.hp.ssm_d_conv.saturating_sub(1) * 4;
+        let n_gdn_s0 = (0..self.weights.split_layer).filter(|&il| self.hp.is_recr[il]).count();
+        let n_gdn_s1 = (self.weights.split_layer..self.hp.n_layer).filter(|&il| self.hp.is_recr[il]).count();
+        let needed_s0 = n_gdn_s0 * (gdn_bytes_per_layer + conv_bytes);
+        let needed_s1 = n_gdn_s1 * (gdn_bytes_per_layer + conv_bytes);
+
+        #[cfg(feature = "hybrid")]
+        {
+            let mut free_b: usize = 0;
+            let mut total_b: usize = 0;
+            if unsafe { crate::hybrid::fc_mem_info(self.weights.stage0_dev, &mut free_b, &mut total_b) } == 0 {
+                // Keep >= 160 MiB safety margin (including 10.3 MiB DFlash2 slot1 KV)
+                let total_need = needed_s0 + needed_s1 + 16 * 1024 * 1024;
+                if free_b < total_need + 160 * 1024 * 1024 {
+                    eprintln!(
+                        "[C2] Skipping lazy Slot-1 alloc: free VRAM {:.1} MiB < need {:.1} + 160 MiB margin",
+                        free_b as f64 / 1048576.0, total_need as f64 / 1048576.0
+                    );
+                    return false;
+                }
+            }
+        }
+
+        let gdn_pool_s0 = DevBuf::alloc_zero(self.weights.stage0_dev, (n_gdn_s0 * gdn_bytes_per_layer).max(16));
+        let gdn_pool_s1 = DevBuf::alloc_zero(self.weights.stage1_dev, (n_gdn_s1 * gdn_bytes_per_layer).max(16));
+        let mut conv_states = Vec::with_capacity(self.hp.n_layer);
+        let mut ssm_ptrs = Vec::with_capacity(self.hp.n_layer);
+        let mut idx_s0 = 0usize;
+        let mut idx_s1 = 0usize;
+        for il in 0..self.hp.n_layer {
+            if self.hp.is_recr[il] {
+                let dev = self.weights.layers[il].dev;
+                conv_states.push(Some(DevBuf::alloc_zero(dev, conv_bytes)));
+                let p = if il < self.weights.split_layer {
+                    let ptr = unsafe { (gdn_pool_s0.ptr as *mut u8).add(idx_s0 * gdn_bytes_per_layer) as *mut f32 };
+                    idx_s0 += 1;
+                    ptr
+                } else {
+                    let ptr = unsafe { (gdn_pool_s1.ptr as *mut u8).add(idx_s1 * gdn_bytes_per_layer) as *mut f32 };
+                    idx_s1 += 1;
+                    ptr
+                };
+                ssm_ptrs.push(Some(p));
+            } else {
+                conv_states.push(None);
+                ssm_ptrs.push(None);
+            }
+        }
+        println!(
+            "[C2] Allocated Slot-1 GDN/conv state ({:.1} MiB total, 0 extra KV VRAM — split 128K+128K)",
+            (needed_s0 + needed_s1) as f64 / 1048576.0
+        );
+        let (ple_conv_state, ple_snap) = if let Some(pl) = self.hp.ple_layer {
+            let pdev = self.weights.layers[pl].dev;
+            let hist = (self.hp.ple_conv_kernel - 1) * self.hp.ple_ngram_size;
+            let pbytes = self.hp.hc * self.hp.n_embd * hist * 4;
+            (Some(DevBuf::alloc_zero(pdev, pbytes)), Some(DevBuf::alloc_zero(pdev, pbytes)))
+        } else {
+            (None, None)
+        };
+        self.c2_slot = Some(C2SlotState {
+            gdn_pool_s0,
+            gdn_pool_s1,
+            conv_states,
+            ssm_ptrs,
+            ple_conv_state,
+            ple_snap,
+            pos: 0,
+            history_tokens: Vec::new(),
+        });
+        true
+    }
+
+    pub fn reset_slot1(&mut self) {
+        let Some(ref mut c2) = self.c2_slot else { return; };
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "c2 rst s0");
+            cuda_check(fc_stream_sync(self.s0.stream), "c2 rst sync s0");
+            cuda_check(fc_memset(c2.gdn_pool_s0.ptr, 0, c2.gdn_pool_s0.bytes), "c2 rst gdn0");
+            if let Some(ref pcs) = c2.ple_conv_state {
+                cuda_check(fc_memset(pcs.ptr, 0, pcs.bytes), "c2 rst ple");
+            }
+            for il in 0..self.weights.split_layer {
+                if let Some(ref cs) = c2.conv_states[il] {
+                    cuda_check(fc_memset(cs.ptr, 0, cs.bytes), "c2 rst conv0");
+                }
+            }
+            cuda_check(fc_set_device(self.weights.stage1_dev), "c2 rst s1");
+            cuda_check(fc_stream_sync(self.s1.stream), "c2 rst sync s1");
+            cuda_check(fc_memset(c2.gdn_pool_s1.ptr, 0, c2.gdn_pool_s1.bytes), "c2 rst gdn1");
+            for il in self.weights.split_layer..self.hp.n_layer {
+                if let Some(ref cs) = c2.conv_states[il] {
+                    cuda_check(fc_memset(cs.ptr, 0, cs.bytes), "c2 rst conv1");
+                }
+            }
+        }
+        c2.pos = 0;
+        c2.history_tokens.clear();
+    }
+
+    fn kv_half_bytes(&self) -> usize {
+        let kv_row_bytes = if self.kv_q8 { 272 } else { self.hp.head_dim * 2 };
+        (self.max_ctx / 2) * self.hp.n_head_kv * kv_row_bytes
+    }
+
+    pub fn forward_slot1_dflash_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
+        let _ = self.forward_dflash_c2_inner(&[], tokens, false, false, false)?;
+        Ok(())
+    }
+
+    pub fn forward_slot1_dflash_step(
+        &mut self,
+        tokens: &[i32],
+        snapshot_and_record: bool,
+        all_logits_argmax: bool,
+    ) -> Result<Vec<i32>> {
+        self.forward_dflash_c2_inner(&[], tokens, snapshot_and_record, all_logits_argmax, true)
+    }
+
+    pub fn forward_c2_dflash_step(
+        &mut self,
+        toks0: &[i32],
+        toks1: &[i32],
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        let m0 = toks0.len();
+        let all = self.forward_dflash_c2_inner(toks0, toks1, true, true, true)?;
+        let out0 = all[..m0].to_vec();
+        let out1 = all[m0..].to_vec();
+        Ok((out0, out1))
+    }
+
+    fn forward_dflash_c2_inner(
+        &mut self,
+        toks0: &[i32],
+        toks1: &[i32],
+        snapshot_and_record: bool,
+        all_logits_argmax: bool,
+        compute_logit: bool,
+    ) -> Result<Vec<i32>> {
+        let m0 = toks0.len();
+        let m1 = toks1.len();
+        let m = m0 + m1;
+        let half_ctx = self.max_ctx / 2;
+        assert!(m >= 1 && m <= self.s0.max_batch);
+        assert!(m1 >= 1, "forward_dflash_c2_inner requires m1 >= 1");
+        let kv_half_bytes = self.kv_half_bytes();
+        let pos0 = self.pos;
+        let batch_start0 = self.history_tokens.len();
+        if m0 > 0 {
+            self.history_tokens.extend_from_slice(toks0);
+        }
+        let (pos1, batch_start1) = {
+            let c2 = self.c2_slot.as_mut().expect("call ensure_c2_slot first");
+            assert!(pos0 + m0 <= half_ctx, "slot0 exceeded half_ctx");
+            assert!(c2.pos + m1 <= half_ctx, "slot1 exceeded half_ctx");
+            let p1 = c2.pos;
+            let bs1 = c2.history_tokens.len();
+            c2.history_tokens.extend_from_slice(toks1);
+            (p1, bs1)
+        };
+        if self.hp.ple_layer.is_some() {
+            let ple_slice = unsafe {
+                std::slice::from_raw_parts_mut(self.ple_host_buf.ptr as *mut f32, m * self.hp.n_embd)
+            };
+            if m0 > 0 {
+                ple::gather_ple_embeddings(
+                    &self.gguf, &self.hp, &self.history_tokens, batch_start0,
+                    &mut ple_slice[..m0 * self.hp.n_embd],
+                )?;
+            }
+            let c2_ref = self.c2_slot.as_ref().unwrap();
+            ple::gather_ple_embeddings(
+                &self.gguf, &self.hp, &c2_ref.history_tokens, batch_start1,
+                &mut ple_slice[m0 * self.hp.n_embd..m * self.hp.n_embd],
+            )?;
+        }
+
+        let m_i = m as c_int;
+        let pos0_i = pos0 as c_int;
+        let pos1_i = pos1 as c_int;
+        unsafe {
+            let dst = self.tok_host_buf.ptr as *mut i32;
+            if m0 > 0 {
+                std::ptr::copy_nonoverlapping(toks0.as_ptr(), dst, m0);
+            }
+            std::ptr::copy_nonoverlapping(toks1.as_ptr(), dst.add(m0), m1);
+        }
+
+        let vb = self.verify.as_ref().expect("call enable_dflash_verify first");
+        let c2 = self.c2_slot.as_ref().expect("call ensure_c2_slot first");
+
+        cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "c2 set s0");
+        unsafe {
+            if !self.hop_ev.is_null() {
+                cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "c2 ev rec s1->s0");
+                cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "c2 ev wait s1->s0");
+            }
+            if snapshot_and_record {
+                if m0 > 0 {
+                    if let (Some(ref ps), Some(ref pcs)) = (&vb.ple_snap, &self.ple_conv_state) {
+                        cuda_check(fc_memcpy_d2d_async(ps.ptr, pcs.ptr, pcs.bytes, self.s0.stream), "c2 snap ple0");
+                    }
+                }
+                if m1 > 0 {
+                    if let (Some(ref ps), Some(ref pcs)) = (&c2.ple_snap, &c2.ple_conv_state) {
+                        cuda_check(fc_memcpy_d2d_async(ps.ptr, pcs.ptr, pcs.bytes, self.s0.stream), "c2 snap ple1");
+                    }
+                }
+            }
+            cuda_check(fc_memcpy_h2d_async(self.s0.tok_ids.ptr, self.tok_host_buf.ptr, m * 4, self.s0.stream), "c2 h2d tok");
+            if self.hp.ple_layer.is_some() {
+                cuda_check(fc_memcpy_h2d_async(self.s0.ple_emb.ptr, self.ple_host_buf.ptr, m * self.hp.n_embd * 4, self.s0.stream), "c2 h2d ple");
+            }
+            cuda_check(fc_embed_lookup_hc(
+                self.weights.tok_embd.ptr(), self.weights.tok_embd.dt(),
+                self.s0.tok_ids.as_i32(), self.s0.res_hc.as_f32_mut(),
+                m_i, self.hp.n_embd as c_int, self.hp.hc as c_int, self.s0.stream,
+            ), "c2 emb");
+        }
+        for il in 0..self.weights.split_layer {
+            let rec = if snapshot_and_record && self.hp.is_recr[il] {
+                Some(GdnVerifyRec {
+                    qkv_z: vb.saved_qkv_raw[il].as_ref().unwrap().as_f32_mut(),
+                    qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
+                    gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
+                    beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
+                    spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                    spec_conv_out: vb.conv_snaps[il].as_ref().unwrap().as_f32_mut(),
+                })
+            } else { None };
+            let skip_in = il > 0 && self.hp.ple_layer != Some(il);
+            let next_w = if il + 1 < self.weights.split_layer && self.hp.ple_layer != Some(il + 1) {
+                Some(self.weights.layers[il + 1].hc_attn_norm.f32_ptr())
+            } else { None };
+            let sp = C2Split {
+                m0: m0 as c_int,
+                m1: m1 as c_int,
+                pos1: pos1_i,
+                kv_half_bytes,
+                s1_conv_state: c2.conv_states[il].as_ref().map_or(std::ptr::null_mut(), |b| b.as_f32_mut()),
+                s1_ssm_ptr: c2.ssm_ptrs[il].unwrap_or(std::ptr::null_mut()),
+                s1_ple_conv_state: c2.ple_conv_state.as_ref().map_or(std::ptr::null_mut(), |b| b.as_f32_mut()),
+            };
+            Self::run_layer_inner_c2(
+                &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
+                self.ple_conv_state.as_ref(), m_i, pos0_i, false, rec, skip_in, next_w, Some(sp),
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+            );
+            if snapshot_and_record && self.hp.ple_layer == Some(il) {
+                if let Some(ref psv) = vb.ple_saved_normed {
+                    unsafe {
+                        cuda_check(fc_memcpy_d2d_async(psv.ptr, self.s0.ple_normed.ptr, m * self.hp.hc * self.hp.n_embd * 4, self.s0.stream), "c2 sv ple_n");
+                    }
+                }
+            }
+        }
+
+        let hop_bytes = m * self.hp.hc * self.hp.n_embd * 4;
+        unsafe {
+            if !self.hop_ev.is_null() {
+                cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "c2 ev rec");
+                cuda_check(fc_stream_wait_event(self.s1.stream, self.hop_ev), "c2 ev wait");
+                cuda_check(fc_memcpy_d2d_async(self.s1.res_hc.ptr, self.s0.res_hc.ptr, hop_bytes, self.s1.stream), "c2 hop d2d");
+            } else {
+                cuda_check(fc_memcpy_d2h_async(self.hop_buf.ptr, self.s0.res_hc.ptr, hop_bytes, self.s0.stream), "c2 hop d2h");
+                cuda_check(fc_stream_sync(self.s0.stream), "c2 sync s0");
+                cuda_check(fc_set_device(self.weights.stage1_dev), "c2 set s1");
+                cuda_check(fc_memcpy_h2d_async(self.s1.res_hc.ptr, self.hop_buf.ptr, hop_bytes, self.s1.stream), "c2 hop h2d");
+            }
+        }
+
+        let n_taps = vb.tap_layers.len() as c_int;
+        for il in self.weights.split_layer..self.hp.n_layer {
+            if let Some(tap_idx) = vb.tap_layers.iter().position(|&x| x == il) {
+                unsafe {
+                    cuda_check(fc_hc_stream_mean_tap(
+                        self.s1.res_hc.as_f32(), vb.target_features.as_f32_mut(),
+                        m_i, self.hp.n_embd as c_int, self.hp.hc as c_int, n_taps, tap_idx as c_int, self.s1.stream,
+                    ), "c2 tap");
+                }
+            }
+            let rec = if snapshot_and_record && self.hp.is_recr[il] {
+                Some(GdnVerifyRec {
+                    qkv_z: vb.saved_qkv_raw[il].as_ref().unwrap().as_f32_mut(),
+                    qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
+                    gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
+                    beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
+                    spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                    spec_conv_out: vb.conv_snaps[il].as_ref().unwrap().as_f32_mut(),
+                })
+            } else { None };
+            let skip_in = il > self.weights.split_layer;
+            let next_w = if il + 1 < self.hp.n_layer {
+                Some(self.weights.layers[il + 1].hc_attn_norm.f32_ptr())
+            } else if all_logits_argmax || m == 1 {
+                Some(self.weights.output_hc_norm.f32_ptr())
+            } else { None };
+            let sp = C2Split {
+                m0: m0 as c_int,
+                m1: m1 as c_int,
+                pos1: pos1_i,
+                kv_half_bytes,
+                s1_conv_state: c2.conv_states[il].as_ref().map_or(std::ptr::null_mut(), |b| b.as_f32_mut()),
+                s1_ssm_ptr: c2.ssm_ptrs[il].unwrap_or(std::ptr::null_mut()),
+                s1_ple_conv_state: c2.ple_conv_state.as_ref().map_or(std::ptr::null_mut(), |b| b.as_f32_mut()),
+            };
+            Self::run_layer_inner_c2(
+                &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
+                None, m_i, pos0_i, false, rec, skip_in, next_w, Some(sp),
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+            );
+        }
+
+        let mut out_ids = if all_logits_argmax { vec![0i32; m] } else { vec![0i32; 1] };
+        if all_logits_argmax {
+            Self::run_hc_mix(
+                &self.s1, &self.hp,
+                &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
+                false, self.s1.res_hc.as_f32(), m_i, true,
+            );
+            unsafe {
+                cuda_check(fc_gemv(
+                    self.weights.output.ptr(), self.weights.output.dt(),
+                    self.s1.cur.as_f32(), vb.verify_logits.as_f32_mut(),
+                    m_i, self.hp.n_vocab as c_int, self.hp.n_embd as c_int, self.s1.stream,
+                ), "c2 lm_head");
+                cuda_check(fc_argmax_batch_f32(vb.verify_logits.as_f32(), vb.verify_argmax.as_i32_mut(), m_i, self.hp.n_vocab as c_int, self.s1.stream), "c2 argmax");
+                cuda_check(fc_memcpy_d2h_async(vb.verify_argmax_host.ptr, vb.verify_argmax.ptr, m * 4, self.s1.stream), "c2 d2h");
+                cuda_check(fc_stream_sync(self.s1.stream), "c2 sync");
+                std::ptr::copy_nonoverlapping(vb.verify_argmax_host.ptr as *const i32, out_ids.as_mut_ptr(), m);
+            }
+        } else if !compute_logit {
+            unsafe {
+                cuda_check(fc_stream_sync(self.s1.stream), "c2 prefill sync");
+            }
+        } else {
+            let last_res_ptr = unsafe { self.s1.res_hc.as_f32().add((m - 1) * self.hp.hc * self.hp.n_embd) };
+            Self::run_hc_mix(
+                &self.s1, &self.hp,
+                &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
+                false, last_res_ptr, 1, m == 1,
+            );
+            let logits_buf = self.s1.logits.as_ref().unwrap();
+            let argmax_buf = self.s1.argmax_out.as_ref().unwrap();
+            unsafe {
+                cuda_check(fc_gemv(
+                    self.weights.output.ptr(), self.weights.output.dt(),
+                    self.s1.cur.as_f32(), logits_buf.as_f32_mut(),
+                    1, self.hp.n_vocab as c_int, self.hp.n_embd as c_int, self.s1.stream,
+                ), "c2 pf lm_head");
+                cuda_check(fc_argmax_f32(logits_buf.as_f32(), argmax_buf.as_i32_mut(), self.hp.n_vocab as c_int, self.s1.stream), "c2 pf argmax");
+                cuda_check(fc_memcpy_d2h_async(self.next_tok_host_buf.ptr, argmax_buf.ptr, 4, self.s1.stream), "c2 pf d2h");
+                cuda_check(fc_stream_sync(self.s1.stream), "c2 pf sync");
+                out_ids[0] = *(self.next_tok_host_buf.ptr as *const i32);
+            }
+        }
+
+        if m0 > 0 {
+            self.pos += m0;
+        }
+        self.c2_slot.as_mut().unwrap().pos += m1;
+        Ok(out_ids)
+    }
+
+    /// Commit exact accepted prefix `n_commit0` (in 1..=m0) for Slot 0 and `n_commit1` (in 1..=m1) for Slot 1!
+    pub fn rollback_verify_c2(&mut self, m0: usize, n_commit0: usize, m1: usize, n_commit1: usize) {
+        let vb = self.verify.as_ref().unwrap();
+        let c2 = self.c2_slot.as_mut().unwrap();
+        if m0 > 0 {
+            let drop0 = m0 - n_commit0;
+            self.pos -= drop0;
+            self.history_tokens.truncate(self.history_tokens.len() - drop0);
+        }
+        if m1 > 0 {
+            let drop1 = m1 - n_commit1;
+            c2.pos -= drop1;
+            c2.history_tokens.truncate(c2.history_tokens.len() - drop1);
+        }
+
+        let nc0 = n_commit0 as c_int;
+        let nc1 = n_commit1 as c_int;
+        let n_k = self.hp.ssm_n_group as c_int;
+        let n_v = self.hp.ssm_dt_rank as c_int;
+        let hd = self.hp.ssm_d_state as c_int;
+        let qkv_dim = ((2 * self.hp.ssm_n_group + self.hp.ssm_dt_rank) * self.hp.ssm_d_state) as c_int;
+        let conv_hist = (self.hp.ssm_d_conv.saturating_sub(1)) as c_int;
+        let total_qkvz = qkv_dim + (self.hp.ssm_d_inner as c_int);
+
+        let hc_dim = (self.hp.hc * self.hp.n_embd) as c_int;
+        let ple_hist = ((self.hp.ple_conv_kernel.saturating_sub(1)) * self.hp.ple_ngram_size) as c_int;
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "c2 rb s0");
+            if let Some(ref psv) = vb.ple_saved_normed {
+                if m0 > 0 && nc0 > 0 {
+                    if let (Some(ref ps), Some(ref pcs)) = (&vb.ple_snap, &self.ple_conv_state) {
+                        cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, self.s0.stream), "c2 rb ple0");
+                        cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc0, hc_dim, ple_hist, hc_dim, self.s0.stream), "c2 rb ple0 adv");
+                    }
+                }
+                if m1 > 0 && nc1 > 0 {
+                    if let (Some(ref ps), Some(ref pcs)) = (&c2.ple_snap, &c2.ple_conv_state) {
+                        cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, self.s0.stream), "c2 rb ple1");
+                        cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32().add(m0 * hc_dim as usize), nc1, hc_dim, ple_hist, hc_dim, self.s0.stream), "c2 rb ple1 adv");
+                    }
+                }
+            }
+            for il in 0..self.weights.split_layer {
+                if let LayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[il] {
+                    let raw = vb.saved_qkv_raw[il].as_ref().unwrap().as_f32();
+                    let conv = vb.saved_qkv_conv[il].as_ref().unwrap().as_f32();
+                    let gate = vb.saved_gate[il].as_ref().unwrap().as_f32();
+                    let beta = vb.saved_beta[il].as_ref().unwrap().as_f32();
+                    if m0 > 0 && nc0 > 0 {
+                        cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), raw, nc0, qkv_dim, conv_hist, total_qkvz, self.s0.stream), "c2 rb0 cadv0");
+                        cuda_check(fc_gdn_recurrence(conv, gate, beta, *ssm_ptr, self.s0.gdn_out.as_f32_mut(), nc0, n_k, n_v, hd, self.s0.stream), "c2 rb0 gdn0");
+                    }
+                    if m1 > 0 && nc1 > 0 {
+                        let cs1 = c2.conv_states[il].as_ref().unwrap().as_f32_mut();
+                        let ssm1 = c2.ssm_ptrs[il].unwrap();
+                        cuda_check(fc_conv_state_advance(cs1, raw.add(m0 * total_qkvz as usize), nc1, qkv_dim, conv_hist, total_qkvz, self.s0.stream), "c2 rb1 cadv0");
+                        cuda_check(fc_gdn_recurrence(
+                            conv.add(m0 * qkv_dim as usize), gate.add(m0 * n_v as usize), beta.add(m0 * n_v as usize),
+                            ssm1, self.s0.gdn_out.as_f32_mut(), nc1, n_k, n_v, hd, self.s0.stream,
+                        ), "c2 rb1 gdn0");
+                    }
+                }
+            }
+
+            cuda_check(fc_set_device(self.weights.stage1_dev), "c2 rb s1");
+            for il in self.weights.split_layer..self.hp.n_layer {
+                if let LayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[il] {
+                    let raw = vb.saved_qkv_raw[il].as_ref().unwrap().as_f32();
+                    let conv = vb.saved_qkv_conv[il].as_ref().unwrap().as_f32();
+                    let gate = vb.saved_gate[il].as_ref().unwrap().as_f32();
+                    let beta = vb.saved_beta[il].as_ref().unwrap().as_f32();
+                    if m0 > 0 && nc0 > 0 {
+                        cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), raw, nc0, qkv_dim, conv_hist, total_qkvz, self.s1.stream), "c2 rb0 cadv1");
+                        cuda_check(fc_gdn_recurrence(conv, gate, beta, *ssm_ptr, self.s1.gdn_out.as_f32_mut(), nc0, n_k, n_v, hd, self.s1.stream), "c2 rb0 gdn1");
+                    }
+                    if m1 > 0 && nc1 > 0 {
+                        let cs1 = c2.conv_states[il].as_ref().unwrap().as_f32_mut();
+                        let ssm1 = c2.ssm_ptrs[il].unwrap();
+                        cuda_check(fc_conv_state_advance(cs1, raw.add(m0 * total_qkvz as usize), nc1, qkv_dim, conv_hist, total_qkvz, self.s1.stream), "c2 rb1 cadv1");
+                        cuda_check(fc_gdn_recurrence(
+                            conv.add(m0 * qkv_dim as usize), gate.add(m0 * n_v as usize), beta.add(m0 * n_v as usize),
+                            ssm1, self.s1.gdn_out.as_f32_mut(), nc1, n_k, n_v, hd, self.s1.stream,
+                        ), "c2 rb1 gdn1");
+                    }
+                }
+            }
         }
     }
 

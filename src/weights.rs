@@ -316,8 +316,21 @@ impl ModelWeights {
         let dev: c_int = 0; // RTX 4080 (CUDA GPU 0)
         let mut cuda_dense_bytes = 0usize;
 
-        let tok_embd = GpuTensor::load(gguf, "token_embd.weight", dev)?;
-        cuda_dense_bytes += tok_embd.buf.bytes;
+        let tok_embd_in_vram = std::env::var("FERRENCE_HYB_TOKE_VRAM").map_or(false, |v| v == "1");
+        let tok_embd = if tok_embd_in_vram {
+            let t = GpuTensor::load(gguf, "token_embd.weight", dev)?;
+            cuda_dense_bytes += t.buf.bytes;
+            t
+        } else {
+            let (info, slice) = gguf.tensor_bytes("token_embd.weight")?;
+            let buf = DevBuf::upload_host_mapped(dev, slice);
+            gguf.evict_tensor("token_embd.weight");
+            println!(
+                "[Hybrid] Mapped token_embd.weight ({:.1} MiB) in zero-copy host RAM -> reclaimed for hot experts!",
+                buf.bytes as f64 / 1048576.0
+            );
+            GpuTensor { buf, dtype: info.dtype }
+        };
 
         // First load all dense spine + shared experts + output onto RTX 4080
         let mut partial_layers = Vec::with_capacity(hp.n_layer);
@@ -435,7 +448,7 @@ impl ModelWeights {
             let kv_row_b = if kv_q8 { 272 } else { hp.head_dim * 2 };
             let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b;
             // Scale VRAM reserve cleanly for larger embd/DFlash2 and max_batch > 256
-            let base_res = if hp.n_embd > 2048 { 2150 } else { 1300 };
+            let base_res = if hp.n_embd > 2048 { 1980 } else { 1420 };
             let extra_mb = if hp.n_embd > 2048 {
                 max_batch.saturating_sub(256) * 2
             } else {

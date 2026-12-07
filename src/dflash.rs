@@ -119,6 +119,9 @@ pub struct DFlash2Drafter {
     meta_host: PinnedHostBuf,
     graph_draft: *mut c_void,
     pub ctx_len: usize,
+    slot1_kv: Option<Vec<(DevBuf, DevBuf)>>,
+    pub slot1_ctx_len: usize,
+    graph_draft_slot1: *mut c_void,
 }
 
 impl DFlash2Drafter {
@@ -250,11 +253,47 @@ impl DFlash2Drafter {
             meta_host: PinnedHostBuf::alloc(3 * 4),
             graph_draft: std::ptr::null_mut(),
             ctx_len: 0,
+            slot1_kv: None,
+            slot1_ctx_len: 0,
+            graph_draft_slot1: std::ptr::null_mut(),
         })
     }
 
     pub fn reset(&mut self) {
         self.ctx_len = 0;
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot == 0 {
+            self.ctx_len = 0;
+        } else {
+            self.slot1_ctx_len = 0;
+        }
+    }
+
+    /// Lazily allocate a second DFlash2 KV cache (~10.3 MiB) and Draft CUDA Graph for C2 concurrent decode.
+    pub fn ensure_c2_slot1(
+        &mut self,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) {
+        if self.slot1_kv.is_some() {
+            return;
+        }
+        let kv_bytes = self.kv_cap * self.n_kv * self.head_dim * 2;
+        let mut s1 = Vec::with_capacity(self.n_layer);
+        for _ in 0..self.n_layer {
+            s1.push((
+                DevBuf::alloc_zero(self.dev, kv_bytes),
+                DevBuf::alloc_zero(self.dev, kv_bytes),
+            ));
+        }
+        self.slot1_kv = Some(s1);
+        self.slot1_ctx_len = 0;
+        if !self.graph_draft.is_null() {
+            self.capture_draft_graph_for_slot(1, target_lm_head_ptr, target_lm_head_dt, stream);
+        }
     }
 
     pub fn snapshot_kv(&self, stream: *mut c_void) -> DfKvSnapshot {
@@ -299,6 +338,10 @@ impl DFlash2Drafter {
 
     /// Inject `m` target feature rows `[m, 10240]` (already resident on Stage 1 GPU!) into DFlash2's 5-layer KV cache!
     pub fn inject_context(&mut self, features_dev: *const f32, m: usize, pos_start: usize, stream: *mut c_void) {
+        self.inject_context_slot(0, features_dev, m, pos_start, stream);
+    }
+
+    pub fn inject_context_slot(&mut self, slot: usize, features_dev: *const f32, m: usize, pos_start: usize, stream: *mut c_void) {
         if m == 0 { return; }
         let m_i = m as c_int;
         let embd = self.embd as c_int;
@@ -316,7 +359,13 @@ impl DFlash2Drafter {
                 cuda_check(fc_rms_norm_q8_1_f32(self.inp_g.as_f32(), self.enc_norm.f32_ptr(), self.inp_g_norm.as_f32_mut(), self.qx_tmp.ptr, m_i, embd, self.rms_eps, stream), "df enc_norm_q8");
             }
 
-            for lw in &self.layers {
+            for (il, lw) in self.layers.iter().enumerate() {
+                let (k_ptr, v_ptr) = if slot == 0 {
+                    (lw.k_cache.ptr, lw.v_cache.ptr)
+                } else {
+                    let s1 = &self.slot1_kv.as_ref().expect("call ensure_c2_slot1 first")[il];
+                    (s1.0.ptr, s1.1.ptr)
+                };
                 if m >= 16 {
                     cuda_check(fc_blas_gemm(lw.wk.ptr(), lw.wk.dt(), self.inp_g_norm.as_f32(), self.inj_k.as_f32_mut(), m_i, kv_dim, embd, stream), "df blas inj_k");
                     cuda_check(fc_blas_gemm(lw.wv.ptr(), lw.wv.dt(), self.inp_g_norm.as_f32(), self.inj_v.as_f32_mut(), m_i, kv_dim, embd, stream), "df blas inj_v");
@@ -326,17 +375,31 @@ impl DFlash2Drafter {
                 }
                 cuda_check(fc_dflash_inject_kv(
                     self.inj_k.as_f32(), self.inj_v.as_f32(), lw.k_norm.f32_ptr(),
-                    lw.k_cache.ptr, lw.v_cache.ptr,
+                    k_ptr, v_ptr,
                     m_i, pos_start as c_int, self.kv_cap as c_int, self.n_kv as c_int, self.head_dim as c_int,
                     self.rope_base, self.rms_eps, stream,
                 ), "df store_kv");
             }
         }
-        self.ctx_len = pos_start + m;
+        if slot == 0 {
+            self.ctx_len = pos_start + m;
+        } else {
+            self.slot1_ctx_len = pos_start + m;
+        }
     }
 
     pub fn capture_draft_graph(
         &mut self,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) {
+        self.capture_draft_graph_for_slot(0, target_lm_head_ptr, target_lm_head_dt, stream);
+    }
+
+    fn capture_draft_graph_for_slot(
+        &mut self,
+        slot: usize,
         target_lm_head_ptr: *const c_void,
         target_lm_head_dt: c_int,
         stream: *mut c_void,
@@ -364,7 +427,13 @@ impl DFlash2Drafter {
                 self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
             ), "df cap embd");
 
-            for lw in &self.layers {
+            for (il, lw) in self.layers.iter().enumerate() {
+                let (k_cache_ptr, v_cache_ptr) = if slot == 0 {
+                    (lw.k_cache.ptr, lw.v_cache.ptr)
+                } else {
+                    let s1 = &self.slot1_kv.as_ref().unwrap()[il];
+                    (s1.0.ptr, s1.1.ptr)
+                };
                 cuda_check(fc_rms_norm_q8_1_f32(self.inp_l.as_f32(), lw.attn_norm.f32_ptr(), self.h_norm.as_f32_mut(), self.qx_tmp.ptr, b, embd, self.rms_eps, stream), "df cap anorm_q8");
                 cuda_check(fc_gemv_q8_1(lw.attn_conv_proj.ptr(), lw.attn_conv_proj.dt(), self.qx_tmp.ptr, self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df cap aconv_p");
                 cuda_check(fc_dflash2_dyn_conv_q8_1(
@@ -382,7 +451,7 @@ impl DFlash2Drafter {
                     self.rope_base, self.rms_eps, stream,
                 ), "df cap qk_rope");
                 cuda_check(fc_dflash_gqa_attn_dmeta_q8_1(
-                    self.q_buf.as_f32(), lw.k_cache.ptr, lw.v_cache.ptr,
+                    self.q_buf.as_f32(), k_cache_ptr, v_cache_ptr,
                     self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.ptr,
                     b, self.d_meta.as_i32(), self.kv_cap as c_int, self.swa_window as c_int,
                     self.n_head as c_int, self.n_kv as c_int, if self.causal { 1 } else { 0 }, stream,
@@ -437,8 +506,13 @@ impl DFlash2Drafter {
             cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 8, stream), "df cap d2h");
             cuda_check(fc_stream_end_capture(stream, &mut g), "df cap end");
         }
-        self.graph_draft = g;
-        println!("Captured static DFlash2 Draft CUDA Graph (draft_vocab={}) in {:.2} ms", self.draft_vocab, t0.elapsed().as_secs_f64() * 1000.0);
+        if slot == 0 {
+            self.graph_draft = g;
+            println!("Captured static DFlash2 Draft CUDA Graph (draft_vocab={}) in {:.2} ms", self.draft_vocab, t0.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            self.graph_draft_slot1 = g;
+            println!("Captured static DFlash2 Slot-1 Draft CUDA Graph in {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     /// Run 5-layer DFlash2 denoising on `[anchor, MASK x 7]` + shared `output.weight` + GPU selector walk -> returns 7 draft tokens!
@@ -462,17 +536,31 @@ impl DFlash2Drafter {
         target_lm_head_dt: c_int,
         stream: *mut c_void,
     ) -> ([i32; 7], [f32; 7]) {
-        if !self.graph_draft.is_null() {
+        self.draft_block_with_conf_slot(0, anchor_tok, pos_start, target_lm_head_ptr, target_lm_head_dt, stream)
+    }
+
+    pub fn draft_block_with_conf_slot(
+        &mut self,
+        slot: usize,
+        anchor_tok: i32,
+        pos_start: usize,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) -> ([i32; 7], [f32; 7]) {
+        let cur_ctx_len = if slot == 0 { self.ctx_len } else { self.slot1_ctx_len };
+        let g = if slot == 0 { self.graph_draft } else { self.graph_draft_slot1 };
+        if !g.is_null() {
             unsafe {
                 let hp = self.blk_toks_host.ptr as *mut i32;
                 *hp = anchor_tok;
                 for i in 1..self.block_size { *hp.add(i) = self.mask_token_id; }
                 let mp = self.meta_host.ptr as *mut i32;
                 *mp.add(0) = pos_start as i32;
-                *mp.add(1) = self.ctx_len as i32;
+                *mp.add(1) = cur_ctx_len as i32;
                 *mp.add(2) = anchor_tok;
                 cuda_check(fc_set_device(self.dev), "df gl set_dev");
-                cuda_check(fc_graph_launch(self.graph_draft, stream), "df gl launch");
+                cuda_check(fc_graph_launch(g, stream), "df gl launch");
                 cuda_check(fc_stream_sync(stream), "df gl sync");
                 let mut res = [0i32; 7];
                 let mut conf = [0.0f32; 7];
@@ -502,7 +590,13 @@ impl DFlash2Drafter {
                 self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
             ), "df embd");
 
-            for lw in &self.layers {
+            for (il, lw) in self.layers.iter().enumerate() {
+                let (k_cache_ptr, v_cache_ptr) = if slot == 0 {
+                    (lw.k_cache.ptr, lw.v_cache.ptr)
+                } else {
+                    let s1 = &self.slot1_kv.as_ref().unwrap()[il];
+                    (s1.0.ptr, s1.1.ptr)
+                };
                 // Attention sublayer
                 cuda_check(fc_rms_norm_f32(self.inp_l.as_f32(), lw.attn_norm.f32_ptr(), self.h_norm.as_f32_mut(), b, embd, self.rms_eps, stream), "df anorm");
                 cuda_check(fc_gemv(lw.attn_conv_proj.ptr(), lw.attn_conv_proj.dt(), self.h_norm.as_f32(), self.dyn_buf.as_f32_mut(), b, dyn_dim, embd, stream), "df aconv_p");
@@ -522,9 +616,9 @@ impl DFlash2Drafter {
                     self.rope_base, self.rms_eps, stream,
                 ), "df qk_rope");
                 cuda_check(fc_dflash_gqa_attn(
-                    self.q_buf.as_f32(), lw.k_cache.ptr, lw.v_cache.ptr,
+                    self.q_buf.as_f32(), k_cache_ptr, v_cache_ptr,
                     self.k_buf.as_f32(), self.v_buf.as_f32(), self.attn_ctx.as_f32_mut(),
-                    b, self.ctx_len as c_int, self.kv_cap as c_int, self.swa_window as c_int,
+                    b, cur_ctx_len as c_int, self.kv_cap as c_int, self.swa_window as c_int,
                     self.n_head as c_int, self.n_kv as c_int, if self.causal { 1 } else { 0 }, stream,
                 ), "df attn");
                 cuda_check(fc_gemv(lw.wo.ptr(), lw.wo.dt(), self.attn_ctx.as_f32(), self.attn_out.as_f32_mut(), b, embd, q_dim, stream), "df wo");
@@ -586,9 +680,10 @@ impl DFlash2Drafter {
 impl Drop for DFlash2Drafter {
     fn drop(&mut self) {
         unsafe {
-            if !self.graph_draft.is_null() {
+            if !self.graph_draft.is_null() || !self.graph_draft_slot1.is_null() {
                 let _ = fc_set_device(self.dev);
-                let _ = fc_graph_exec_destroy(self.graph_draft);
+                if !self.graph_draft.is_null() { let _ = fc_graph_exec_destroy(self.graph_draft); }
+                if !self.graph_draft_slot1.is_null() { let _ = fc_graph_exec_destroy(self.graph_draft_slot1); }
             }
         }
     }
@@ -596,7 +691,24 @@ impl Drop for DFlash2Drafter {
 
 /// Confidence-gated adaptive verify block size M in {2..=8} maximizing E[accepted_tokens(M)] / T(M).
 /// T(M) = measured Strix Halo (gfx1151) draft + verify_M round latency (ms) at draft_vocab=65536.
-pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> usize {
+pub fn default_verify_t_ms() -> [f64; 9] {
+    #[cfg(feature = "hybrid")]
+    {
+        [0.0, 0.0, 12.0, 12.7, 13.6, 14.4, 15.2, 16.0, 16.8]
+    }
+    #[cfg(not(feature = "hybrid"))]
+    {
+        [0.0, 0.0, 24.1, 26.1, 28.1, 29.7, 31.4, 33.1, 34.7]
+    }
+}
+
+pub fn choose_verify_m_with_table(
+    mode: &str,
+    gamma: f32,
+    confs: &[f32; 7],
+    rem: usize,
+    t_ms_table: &[f64; 9],
+) -> usize {
     if mode != "auto" {
         return mode.parse::<usize>().unwrap_or(8).clamp(2, 8);
     }
@@ -607,37 +719,17 @@ pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> 
         let pk = (confs[k - 1].clamp(0.0, 1.0) as f64).powf(g);
         surv[k] = surv[k - 1] * pk;
     }
-    // Measured per-round (draft + verify + rb) latency in ms for M=2..8
-    #[cfg(feature = "hybrid")]
-    const T_MS: [(usize, f64); 7] = [
-        (2, 12.0),
-        (3, 12.7),
-        (4, 13.6),
-        (5, 14.4),
-        (6, 15.2),
-        (7, 16.0),
-        (8, 16.8),
-    ];
-    #[cfg(not(feature = "hybrid"))]
-    const T_MS: [(usize, f64); 7] = [
-        (2, 24.1),
-        (3, 26.1),
-        (4, 28.1),
-        (5, 29.7),
-        (6, 31.4),
-        (7, 33.1),
-        (8, 34.7),
-    ];
     let mut best_m = 2usize;
     let mut best_rate = -1.0f64;
     let mut e_acc = surv[0];
     let mut prev_k = 1usize;
-    for &(mc, t_ms) in &T_MS {
+    for mc in 2..=8usize {
         let cap = mc.min(rem.max(1));
         while prev_k < cap {
             e_acc += surv[prev_k];
             prev_k += 1;
         }
+        let t_ms = t_ms_table[mc].max(0.5);
         let rate = e_acc / t_ms;
         if rate > best_rate {
             best_rate = rate;
@@ -645,4 +737,8 @@ pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> 
         }
     }
     best_m
+}
+
+pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> usize {
+    choose_verify_m_with_table(mode, gamma, confs, rem, &default_verify_t_ms())
 }
