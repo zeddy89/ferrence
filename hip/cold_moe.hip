@@ -1085,7 +1085,7 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
         if (fhc::g_st.qx_c) hipFree(fhc::g_st.qx_c);
         if (fhc::g_st.cids_c) hipFree(fhc::g_st.cids_c);
         if (fhc::g_st.cwts_c) hipFree(fhc::g_st.cwts_c);
-    } else {
+    } else if (!fhc::g_st.stream) {
         e = hipStreamCreateWithFlags(&fhc::g_st.stream, hipStreamNonBlocking);
         if (e != hipSuccess) return (int)e;
     }
@@ -1450,6 +1450,37 @@ int fhc_memcpy_d2h(void* host_dst, const void* hip_src, size_t bytes) {
 
 int fhc_memcpy_h2d(void* hip_dst, const void* host_src, size_t bytes) {
     return (int)fhc_staged_h2d(hip_dst, host_src, bytes);
+}
+
+int fhc_release_scratch() {
+    if (fhc::g_st.ready) {
+        if (fhc::g_st.stream) (void)hipStreamSynchronize(fhc::g_st.stream);
+        if (fhc::g_st.grp) { hipFree(fhc::g_st.grp); fhc::g_st.grp = nullptr; }
+        if (fhc::g_st.moe_h) { hipFree(fhc::g_st.moe_h); fhc::g_st.moe_h = nullptr; }
+        if (fhc::g_st.qh) { hipFree(fhc::g_st.qh); fhc::g_st.qh = nullptr; }
+        if (fhc::g_st.xsum16) { hipFree(fhc::g_st.xsum16); fhc::g_st.xsum16 = nullptr; }
+        if (fhc::g_st.tmp_out) { hipFree(fhc::g_st.tmp_out); fhc::g_st.tmp_out = nullptr; }
+        if (fhc::g_st.exp_cnt) { hipFree(fhc::g_st.exp_cnt); fhc::g_st.exp_cnt = nullptr; }
+        if (fhc::g_st.exp_off) { hipFree(fhc::g_st.exp_off); fhc::g_st.exp_off = nullptr; }
+        if (fhc::g_st.sorted_tok) { hipFree(fhc::g_st.sorted_tok); fhc::g_st.sorted_tok = nullptr; }
+        if (fhc::g_st.sorted_wt) { hipFree(fhc::g_st.sorted_wt); fhc::g_st.sorted_wt = nullptr; }
+        if (fhc::g_st.qx_c) { hipFree(fhc::g_st.qx_c); fhc::g_st.qx_c = nullptr; }
+        if (fhc::g_st.cids_c) { hipFree(fhc::g_st.cids_c); fhc::g_st.cids_c = nullptr; }
+        if (fhc::g_st.cwts_c) { hipFree(fhc::g_st.cwts_c); fhc::g_st.cwts_c = nullptr; }
+        fhc::g_st.max_batch = 0;
+        fhc::g_st.embd = 0;
+        fhc::g_st.inter = 0;
+        fhc::g_st.top_k = 0;
+        fhc::g_st.ready = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_fhc_stage_mu);
+        if (g_fhc_h2d_stage) {
+            hipHostFree(g_fhc_h2d_stage);
+            g_fhc_h2d_stage = nullptr;
+        }
+    }
+    return 0;
 }
 
 } // extern "C"

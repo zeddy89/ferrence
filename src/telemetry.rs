@@ -103,8 +103,18 @@ pub struct PrefixCacheSnapshot {
 }
 
 #[derive(Clone, Serialize)]
+pub struct ModelCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub max_ctx: usize,
+    pub status: String, // "loaded" | "loading" | "unloaded"
+    pub has_dflash: bool,
+}
+
+#[derive(Clone, Serialize)]
 pub struct HybridTimingSnapshot {
     pub is_hybrid: bool,
+    pub experts_per_layer: usize,
     pub hot_per_layer: usize,
     pub cold_per_layer: usize,
     pub hot_experts_total: usize,
@@ -125,6 +135,10 @@ pub struct TelemetrySnapshot {
     pub host: String,
     pub mode: String, // "HYBRID CUDA+HIP" | "HIP" | "CUDA"
     pub model_name: String,
+    pub active_model_id: Option<String>,
+    pub loading_model_id: Option<String>,
+    pub models: Vec<ModelCatalogEntry>,
+    pub last_error: Option<String>,
     pub served_models: Vec<String>,
     pub kv_quant: String,
     pub max_ctx: usize,
@@ -165,6 +179,10 @@ pub struct TelemetryInner {
     pub host: String,
     pub mode: String,
     pub model_name: String,
+    pub active_model_id: Option<String>,
+    pub loading_model_id: Option<String>,
+    pub models: Vec<ModelCatalogEntry>,
+    pub last_error: Option<String>,
     pub served_models: Vec<String>,
     pub kv_quant: String,
     pub max_ctx: usize,
@@ -234,6 +252,9 @@ impl TelemetryHandle {
         host: String,
         mode: String,
         model_name: String,
+        active_model_id: Option<String>,
+        loading_model_id: Option<String>,
+        models: Vec<ModelCatalogEntry>,
         served_models: Vec<String>,
         kv_quant: String,
         max_ctx: usize,
@@ -243,6 +264,7 @@ impl TelemetryHandle {
         verify_mode: String,
         hybrid: HybridTimingSnapshot,
         hex_tiers: [u8; HEX_COUNT],
+        initial_state: &str,
     ) -> Self {
         let mut decode_series = VecDeque::with_capacity(64);
         let mut prefill_series = VecDeque::with_capacity(64);
@@ -272,11 +294,15 @@ impl TelemetryHandle {
             host,
             mode: mode.clone(),
             model_name,
+            active_model_id,
+            loading_model_id,
+            models,
+            last_error: None,
             served_models,
             kv_quant,
             max_ctx,
             max_batch,
-            state: "Idle".into(),
+            state: initial_state.into(),
             queue_depth: 0,
             live_decode_tps: 0.0,
             live_prefill_tps: 0.0,
@@ -382,6 +408,102 @@ impl TelemetryHandle {
         Self { inner }
     }
 
+    pub fn set_loading(&self, id: &str, display_name: &str, catalog: Vec<ModelCatalogEntry>) {
+        let mut g = self.inner.lock().unwrap();
+        g.state = "Loading".into();
+        g.loading_model_id = Some(id.to_string());
+        g.model_name = format!("Loading {display_name}...");
+        g.models = catalog;
+        g.last_error = None;
+        g.live_decode_tps = 0.0;
+        g.live_prefill_tps = 0.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_loaded(
+        &self,
+        active_id: String,
+        display_name: String,
+        kv_quant: String,
+        max_ctx: usize,
+        max_batch: usize,
+        prefix_cache_mb: usize,
+        dflash_enabled: bool,
+        verify_mode: String,
+        hybrid: HybridTimingSnapshot,
+        hex_tiers: [u8; HEX_COUNT],
+        catalog: Vec<ModelCatalogEntry>,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        g.active_model_id = Some(active_id);
+        g.loading_model_id = None;
+        g.model_name = display_name;
+        g.kv_quant = kv_quant;
+        g.max_ctx = max_ctx;
+        g.max_batch = max_batch;
+        g.state = "Idle".into();
+        g.last_error = None;
+        g.models = catalog;
+        g.prefix_cache = PrefixCacheSnapshot {
+            enabled: prefix_cache_mb > 0,
+            max_mb: prefix_cache_mb,
+            entries: 0,
+            used_mb: 0.0,
+            hits_live: 0,
+            hits_ckpt_fast: 0,
+            hits_ckpt_full: 0,
+            misses: 0,
+            evictions: 0,
+        };
+        g.dflash = DFlashSnapshot {
+            enabled: dflash_enabled,
+            verify_mode,
+            total_rounds: 0,
+            total_commits: 0,
+            avg_accept: 0.0,
+            last_draft_ms: 0.0,
+            last_verify_ms: 0.0,
+            m_hist: [0; 9],
+        };
+        g.hybrid = hybrid;
+        g.hex_tiers = hex_tiers;
+        g.hex_heat = [0; HEX_COUNT];
+    }
+
+    pub fn set_unloaded(&self, catalog: Vec<ModelCatalogEntry>) {
+        let mut g = self.inner.lock().unwrap();
+        g.active_model_id = None;
+        g.loading_model_id = None;
+        g.model_name = "No model loaded".into();
+        g.state = "Unloaded".into();
+        g.models = catalog;
+        g.live_decode_tps = 0.0;
+        g.live_prefill_tps = 0.0;
+        g.active = None;
+        g.dflash.enabled = false;
+        g.prefix_cache.entries = 0;
+        g.prefix_cache.used_mb = 0.0;
+        g.hybrid.hot_per_layer = 0;
+        g.hybrid.cold_per_layer = 0;
+        g.hybrid.hot_experts_total = 0;
+        g.hybrid.cold_experts_total = 0;
+        g.hybrid.total_experts = 0;
+        g.hybrid.hot_hit_pct = 0.0;
+        g.hybrid.cold_hit_pct = 0.0;
+        g.hex_heat = [0; HEX_COUNT];
+    }
+
+    pub fn set_load_error(&self, err: String, catalog: Vec<ModelCatalogEntry>) {
+        let mut g = self.inner.lock().unwrap();
+        g.loading_model_id = None;
+        g.last_error = Some(err);
+        g.models = catalog;
+        g.state = if g.active_model_id.is_some() { "Idle".into() } else { "Unloaded".into() };
+        if g.active_model_id.is_none() {
+            g.model_name = "No model loaded".into();
+        }
+    }
+
     pub fn push_log(&self, level: &str, source: &str, msg: String) {
         let mut g = self.inner.lock().unwrap();
         let ts = format_hms();
@@ -415,6 +537,10 @@ impl TelemetryHandle {
             host: g.host.clone(),
             mode: g.mode.clone(),
             model_name: g.model_name.clone(),
+            active_model_id: g.active_model_id.clone(),
+            loading_model_id: g.loading_model_id.clone(),
+            models: g.models.clone(),
+            last_error: g.last_error.clone(),
             served_models: g.served_models.clone(),
             kv_quant: g.kv_quant.clone(),
             max_ctx: g.max_ctx,

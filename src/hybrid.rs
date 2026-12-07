@@ -151,6 +151,7 @@ extern "C" {
     pub fn fhc_sync() -> c_int;
     pub fn fhc_memcpy_d2h(host_dst: *mut c_void, hip_src: *const c_void, bytes: usize) -> c_int;
     pub fn fhc_memcpy_h2d(hip_dst: *mut c_void, host_src: *const c_void, bytes: usize) -> c_int;
+    pub fn fhc_release_scratch() -> c_int;
 }
 
 #[inline]

@@ -1,0 +1,55 @@
+{
+  "default_model": "qwen3.8-flash-next",
+  "models": [
+    {
+      "id": "qwen3.8-flash-next",
+      "aliases": ["qwen3.8-flash-next-uncensored"],
+      "name": "Qwen3.8-Flash-Next (177B UD-Q4_K_XL)",
+      "model": "/opt/gufo/models/qwen38-flash-next-abliterated-ud/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+      "dflash": "/opt/gufo/models/dflash2/dflash2-Qwen3.8-Flash-Next-Q8_0.gguf",
+      "draft_vocab": 65536,
+      "expert_profile": "/opt/ferrence/qwen38_flash_next_hot_experts.txt",
+      "adapt_gamma": 1.30
+    },
+    {
+      "id": "qwen4-35b-a3b-uncensored-q8",
+      "aliases": ["qwen4-35b-a3b-uncensored"],
+      "name": "Qwen4-35B-A3B Uncensored (Q8_0)",
+      "model": "/opt/gufo/models/qwen4-35b-a3b-uncensored-q8/Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+      "dflash": "/opt/gufo/models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+      "draft_vocab": 98304,
+      "expert_profile": "/opt/ferrence/qwen4_q8_hot_experts.txt",
+      "adapt_gamma": 1.30
+    },
+    {
+      "id": "qwen4-35b-a3b-abliterated",
+      "aliases": [],
+      "name": "Qwen4-35B-A3B Abliterated (UD-Q4_K_XL)",
+      "model": "/opt/gufo/models/qwen4-35b-a3b-abliterated-ud/UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+      "dflash": "/opt/gufo/models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+      "draft_vocab": 98304,
+      "expert_profile": "/opt/ferrence/qwen4_hot_experts.txt",
+      "adapt_gamma": 1.30
+    },
+    {
+      "id": "qwen4-35b-a3b-uncensored-q4",
+      "aliases": [],
+      "name": "Qwen4-35B-A3B Uncensored (Q4_K_M)",
+      "model": "/opt/gufo/models/qwen4-35b-a3b-uncensored/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+      "dflash": "/opt/gufo/models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+      "draft_vocab": 98304,
+      "expert_profile": "/opt/ferrence/qwen4_hot_experts.txt",
+      "adapt_gamma": 1.30
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "aliases": [],
+      "name": "Qwen4-35B-A3B (UD-Q4_K_XL)",
+      "model": "/opt/gufo/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "dflash": "/opt/gufo/models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+      "draft_vocab": 98304,
+      "expert_profile": "/opt/ferrence/qwen4_hot_experts.txt",
+      "adapt_gamma": 1.30
+    }
+  ]
+}

@@ -255,8 +255,13 @@
     }
     $('m-hist-bars').innerHTML = mHtml;
 
-    $('hyb-hot-l').textContent = h.is_hybrid ? `${h.hot_per_layer} / 256 (${(100 * h.hot_per_layer / 256).toFixed(1)}%)` : 'N/A (Single GPU)';
-    $('hyb-cold-l').textContent = h.is_hybrid ? `${h.cold_per_layer} / 256 (${(100 * h.cold_per_layer / 256).toFixed(1)}%)` : '256 / 256';
+    const epl = h.experts_per_layer || (h.hot_per_layer + h.cold_per_layer) || 0;
+    $('hyb-hot-l').textContent = h.is_hybrid
+      ? (epl > 0 ? `${h.hot_per_layer} / ${epl} (${(100 * h.hot_per_layer / epl).toFixed(1)}%)` : '-')
+      : 'N/A (Single GPU)';
+    $('hyb-cold-l').textContent = h.is_hybrid
+      ? (epl > 0 ? `${h.cold_per_layer} / ${epl} (${(100 * h.cold_per_layer / epl).toFixed(1)}%)` : '-')
+      : (epl > 0 ? `${epl} / ${epl}` : '-');
     $('hyb-hit').textContent = h.is_hybrid ? `${h.hot_hit_pct.toFixed(1)}%` : '100.0%';
     $('hyb-zc').textContent = h.is_hybrid ? `${h.zero_cold_pct.toFixed(1)}%` : '-';
     $('hyb-evtx').textContent = h.is_hybrid && h.ev_tx_ms > 0 ? `${h.ev_tx_ms.toFixed(2)} ms` : '-';
@@ -264,14 +269,106 @@
     $('hyb-enq').textContent = h.is_hybrid && h.cuda_enq_ms > 0 ? `${h.cuda_enq_ms.toFixed(2)} ms` : '-';
   }
 
+  let lastModelsSig = '';
+  let modelBusy = false;
+
+  const modelSel = $('model-select');
+  const unloadBtn = $('btn-unload');
+
+  if (modelSel) {
+    modelSel.addEventListener('change', async () => {
+      const target = modelSel.value;
+      if (!target) return;
+      modelBusy = true;
+      modelSel.disabled = true;
+      if (unloadBtn) unloadBtn.disabled = true;
+      try {
+        await fetch('/api/models/load', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: target }),
+        });
+      } catch (_) {}
+      modelBusy = false;
+      poll();
+    });
+  }
+
+  if (unloadBtn) {
+    unloadBtn.addEventListener('click', async () => {
+      modelBusy = true;
+      unloadBtn.disabled = true;
+      if (modelSel) modelSel.disabled = true;
+      try {
+        await fetch('/api/models/unload', { method: 'POST' });
+      } catch (_) {}
+      modelBusy = false;
+      poll();
+    });
+  }
+
+  function renderModelPicker(d) {
+    if (!modelSel) return;
+    const models = d.models || [];
+    const activeId = d.active_model_id || '';
+    const loadingId = d.loading_model_id || '';
+    const isBusy = modelBusy || !!loadingId || d.active !== null;
+
+    const sig = JSON.stringify({
+      models: models.map((m) => [m.id, m.name, m.status]),
+      activeId,
+      loadingId,
+      fallback: d.model_name,
+    });
+    if (sig !== lastModelsSig) {
+      lastModelsSig = sig;
+      modelSel.innerHTML = '';
+      if (!activeId && !loadingId) {
+        const ph = document.createElement('option');
+        ph.value = '';
+        ph.textContent = 'No model loaded — select...';
+        ph.selected = true;
+        modelSel.appendChild(ph);
+      }
+      if (models.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = d.model_name || 'No model';
+        modelSel.appendChild(opt);
+      } else {
+        for (const m of models) {
+          const opt = document.createElement('option');
+          opt.value = m.id;
+          const tag = m.status === 'loading' ? ' (loading...)' : m.status === 'loaded' ? ' ●' : '';
+          opt.textContent = `${m.name || m.id}${tag}`;
+          if ((loadingId && m.id === loadingId) || (!loadingId && m.id === activeId)) {
+            opt.selected = true;
+          }
+          modelSel.appendChild(opt);
+        }
+      }
+    }
+    modelSel.disabled = isBusy || models.length === 0;
+    if (unloadBtn) {
+      unloadBtn.hidden = !activeId && !loadingId;
+      unloadBtn.disabled = isBusy || !activeId;
+    }
+  }
+
   function render(d) {
     // Header
-    $('hdr-model').textContent = d.model_name;
+    renderModelPicker(d);
     $('hdr-mode').textContent = d.mode;
     $('hdr-host').textContent = d.host;
     const stEl = $('hdr-state');
     stEl.textContent = d.state;
-    stEl.className = 'state-label ' + (d.state === 'Idle' ? 'idle' : d.state === 'Prefilling' ? 'prefill' : 'active');
+    const stCls =
+      d.state === 'Idle' ? 'idle'
+      : d.state === 'Loading' ? 'loading'
+      : d.state === 'Unloaded' ? 'unloaded'
+      : d.state === 'Prefilling' ? 'prefill'
+      : 'active';
+    stEl.className = 'state-label ' + stCls;
 
     // Hero DECODE
     const isGen = d.active !== null && (d.state === 'Generating' || d.state === 'Thinking');
@@ -317,7 +414,10 @@
       $('pct-tier0').textContent = `${h.hot_hit_pct.toFixed(1)}%`;
       $('pct-tier1').textContent = `${h.cold_hit_pct.toFixed(1)}%`;
       $('exp-profile-tag').textContent = h.profiled ? 'profiled hotness' : 'contiguous split';
-      $('hex-count').textContent = `640 of ${fmtInt(h.total_experts)} shown · ${h.hot_per_layer}/256 hot`;
+      const eplHero = h.experts_per_layer || (h.hot_per_layer + h.cold_per_layer) || 0;
+      $('hex-count').textContent = eplHero > 0
+        ? `640 of ${fmtInt(h.total_experts)} shown · ${h.hot_per_layer}/${eplHero} hot`
+        : 'No model loaded';
     } else {
       $('lbl-tier0').textContent = 'VRAM';
       $('lbl-tier1').textContent = 'Peer card';

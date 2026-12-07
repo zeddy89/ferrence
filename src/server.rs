@@ -1,10 +1,9 @@
 use crate::cache::PrefixCache;
-use crate::dflash::DFlash2Drafter;
 use crate::engine::{Qwen4Engine, TOPK_BLOCKS, TOPK_CANDIDATES, TOPK_PER_BLK};
+use crate::models::{unload_active_model, LoadedModel, ModelRegistry};
 use crate::telemetry::{
     format_hms, ActiveRequestInfo, HybridTimingSnapshot, RecentRequest, TelemetryHandle, HEX_COUNT,
 };
-use crate::tokenizer::BpeTokenizer;
 
 const WEB_HTML: &str = include_str!("../web/index.html");
 const WEB_CSS: &str = include_str!("../web/app.css");
@@ -484,9 +483,32 @@ struct ParsedRequest {
     include_usage: bool,
     is_chat: bool,
     thinking_open: bool,
-    model_name: String,
+    requested_model: Option<String>,
     tool_schemas: crate::tools::ToolSchemas,
     stops: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LoadModelRequest {
+    model: String,
+    #[serde(default)]
+    wait: bool,
+}
+
+enum WorkerCmd {
+    Inference {
+        stream: TcpStream,
+        method: String,
+        path: String,
+        body: String,
+    },
+    LoadModel {
+        model_id: String,
+        reply: Option<std::sync::mpsc::Sender<std::result::Result<(String, f64), String>>>,
+    },
+    UnloadModel {
+        reply: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
+    },
 }
 
 /// Helper to check whether `raw_gen` hits any stop sequence; if so returns the prefix of `piece`
@@ -591,73 +613,9 @@ fn sync_hybrid_telemetry(
     100.0
 }
 
-pub fn serve(
-    addr: &str,
-    eng: &mut Qwen4Engine,
-    tok: &BpeTokenizer,
-    mut dflash: Option<&mut DFlash2Drafter>,
-    verify_m: &str,
-    adapt_gamma: f32,
-    prefix_cache_mb: usize,
-    served_models: &[String],
-    model_display: &str,
-) -> Result<()> {
+pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
-    let mut prefix_cache = PrefixCache::new(prefix_cache_mb);
     let display_host = detect_display_host(addr);
-
-    let n_layers = eng.hp.n_layer;
-    let n_exp = eng.hp.n_expert;
-    let total_experts = n_layers * n_exp;
-    #[allow(unused_mut)]
-    let mut hex_tiers = [0u8; HEX_COUNT];
-    #[allow(unused_mut)]
-    let mut hybrid_meta = HybridTimingSnapshot {
-        is_hybrid: false,
-        hot_per_layer: n_exp,
-        cold_per_layer: 0,
-        hot_experts_total: total_experts,
-        cold_experts_total: 0,
-        total_experts,
-        hot_hit_pct: 100.0,
-        cold_hit_pct: 0.0,
-        zero_cold_pct: 100.0,
-        ev_tx_ms: 0.0,
-        hip_cold_ms: 0.0,
-        cuda_enq_ms: 0.0,
-        profiled: false,
-    };
-    #[cfg(feature = "hybrid")]
-    if let Some(ref hc0) = eng.weights.layers.first().and_then(|l| l.hybrid_cold.as_ref()) {
-        let nh = hc0.n_hot;
-        let nc = hc0.n_cold;
-        let is_prof = (0..nh).any(|e| hc0.expert_map_host.get(e).copied().unwrap_or(-1) < 0);
-        hybrid_meta = HybridTimingSnapshot {
-            is_hybrid: true,
-            hot_per_layer: nh,
-            cold_per_layer: nc,
-            hot_experts_total: nh * n_layers,
-            cold_experts_total: nc * n_layers,
-            total_experts,
-            hot_hit_pct: 100.0 * (nh as f64) / (n_exp as f64),
-            cold_hit_pct: 100.0 * (nc as f64) / (n_exp as f64),
-            zero_cold_pct: 0.0,
-            ev_tx_ms: 0.0,
-            hip_cold_ms: 0.0,
-            cuda_enq_ms: 0.0,
-            profiled: is_prof,
-        };
-        let hex_stride = (n_exp / 16).max(1);
-        for il in 0..n_layers.min(40) {
-            if let Some(ref hc) = eng.weights.layers[il].hybrid_cold {
-                for b in 0..16 {
-                    let eid = b * hex_stride + ((il * 5 + b * 3) % hex_stride);
-                    let is_hot = hc.expert_map_host.get(eid).copied().unwrap_or(-1) >= 0;
-                    hex_tiers[il * 16 + b] = if is_hot { 0 } else { 1 };
-                }
-            }
-        }
-    }
 
     let mode_str = if cfg!(feature = "hybrid") {
         "HYBRID CUDA+HIP".to_string()
@@ -666,40 +624,75 @@ pub fn serve(
     } else {
         "CUDA".to_string()
     };
-    let model_display = model_display.to_string();
+
+    let init_loading = if autoload {
+        registry.default_spec().map(|s| s.id.clone())
+    } else {
+        None
+    };
+    let init_name = if let Some(ref lid) = init_loading {
+        let disp = registry.resolve(lid).map(|s| s.display_name()).unwrap_or_else(|| lid.clone());
+        format!("Loading {disp}...")
+    } else {
+        "No model loaded".to_string()
+    };
+    let init_state = if init_loading.is_some() { "Loading" } else { "Unloaded" };
+    let init_catalog = registry.catalog_entries(None, init_loading.as_deref());
+    let init_hybrid = HybridTimingSnapshot {
+        is_hybrid: cfg!(feature = "hybrid"),
+        experts_per_layer: 0,
+        hot_per_layer: 0,
+        cold_per_layer: 0,
+        hot_experts_total: 0,
+        cold_experts_total: 0,
+        total_experts: 0,
+        hot_hit_pct: 0.0,
+        cold_hit_pct: 0.0,
+        zero_cold_pct: 0.0,
+        ev_tx_ms: 0.0,
+        hip_cold_ms: 0.0,
+        cuda_enq_ms: 0.0,
+        profiled: false,
+    };
 
     let tel = TelemetryHandle::new(
         display_host.clone(),
         mode_str.clone(),
-        model_display,
-        served_models.to_vec(),
-        if eng.kv_q8 { "q8".into() } else { "f16".into() },
-        eng.max_ctx,
-        eng.max_batch(),
-        prefix_cache_mb,
-        dflash.is_some(),
-        verify_m.to_string(),
-        hybrid_meta,
-        hex_tiers,
+        init_name,
+        None,
+        init_loading.clone(),
+        init_catalog,
+        registry.ids(),
+        registry.defaults.kv_quant.clone(),
+        registry.defaults.max_ctx,
+        registry.defaults.max_batch,
+        registry.defaults.prefix_cache_mb,
+        false,
+        registry.defaults.verify_m.clone(),
+        init_hybrid,
+        [0u8; HEX_COUNT],
+        init_state,
     );
 
     println!(
-        "Ferrence OpenAI server + Dashboard listening on http://{display_host} ({mode_str}) | DFlash2={} | KV={} | PrefixCache={} MiB | MaxBatch={} | MaxCtx={} | Models={:?}",
-        if dflash.is_some() { "ON" } else { "OFF" },
-        if eng.kv_q8 { "Q8_0" } else { "F16" },
-        prefix_cache_mb,
-        eng.max_batch(),
-        eng.max_ctx,
-        served_models,
+        "Ferrence OpenAI server + Dashboard listening on http://{display_host} ({mode_str}) | Catalog={:?} | Default={:?}",
+        registry.ids(),
+        registry.default_model,
     );
 
-    let (tx, rx) = std::sync::mpsc::channel::<(TcpStream, String, String, String)>();
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerCmd>();
+    if let Some(lid) = init_loading {
+        let _ = tx.send(WorkerCmd::LoadModel { model_id: lid, reply: None });
+    }
+
     let tel_http = tel.clone();
+    let reg_http = std::sync::Arc::new(registry.clone());
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
             let Ok(mut stream) = incoming else { continue };
             let tx_c = tx.clone();
             let tel_c = tel_http.clone();
+            let reg_c = std::sync::Arc::clone(&reg_http);
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let Some((method, raw_path, body)) = read_http_request(&mut stream) else { return };
@@ -730,9 +723,18 @@ pub fn serve(
                 }
                 if method == "GET" && (path == "/health" || path == "/v1/health") {
                     let snap = tel_c.snapshot();
+                    let status_str = if snap.loading_model_id.is_some() {
+                        "loading"
+                    } else if snap.active_model_id.is_some() {
+                        "ok"
+                    } else {
+                        "unloaded"
+                    };
                     let resp = json!({
-                        "status": "ok",
+                        "status": status_str,
                         "mode": snap.mode,
+                        "active_model": snap.active_model_id,
+                        "loading_model": snap.loading_model_id,
                         "dflash2": snap.dflash.enabled,
                         "kv_quant": snap.kv_quant,
                         "max_ctx": snap.max_ctx,
@@ -750,16 +752,59 @@ pub fn serve(
                     write_json(&mut stream, "200 OK", &resp.to_string());
                     return;
                 }
-                if method == "GET" && path == "/v1/models" {
+                if method == "GET" && (path == "/v1/models" || path == "/models") {
                     let snap = tel_c.snapshot();
-                    let data: Vec<_> = snap.served_models.iter().map(|id| json!({
-                        "id": id,
+                    let data: Vec<_> = snap.models.iter().map(|m| json!({
+                        "id": m.id,
                         "object": "model",
                         "owned_by": "ferrence",
-                        "max_model_len": snap.max_ctx
+                        "display_name": m.name,
+                        "max_model_len": m.max_ctx,
+                        "status": { "value": m.status }
                     })).collect();
                     let resp = json!({ "object": "list", "data": data });
                     write_json(&mut stream, "200 OK", &resp.to_string());
+                    return;
+                }
+                if method == "POST" && path == "/api/models/load" {
+                    let req: LoadModelRequest = match serde_json::from_str(&body) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            write_json(&mut stream, "400 Bad Request", &json!({"error": {"message": format!("Invalid JSON: {e}"), "type": "invalid_request_error"}}).to_string());
+                            return;
+                        }
+                    };
+                    let Some(spec) = reg_c.resolve(&req.model) else {
+                        write_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({"error": {"message": format!("Unknown model '{}'. Available: {:?}", req.model, reg_c.ids()), "type": "invalid_request_error"}}).to_string(),
+                        );
+                        return;
+                    };
+                    let canonical = spec.id.clone();
+                    if req.wait {
+                        let (rtx, rrx) = std::sync::mpsc::channel();
+                        let _ = tx_c.send(WorkerCmd::LoadModel { model_id: canonical.clone(), reply: Some(rtx) });
+                        match rrx.recv() {
+                            Ok(Ok((id, secs))) => write_json(&mut stream, "200 OK", &json!({"status": "loaded", "model": id, "load_s": (secs * 100.0).round() / 100.0}).to_string()),
+                            Ok(Err(e)) => write_json(&mut stream, "500 Internal Server Error", &json!({"error": {"message": e, "type": "server_error"}}).to_string()),
+                            Err(_) => write_json(&mut stream, "500 Internal Server Error", &json!({"error": {"message": "worker channel closed", "type": "server_error"}}).to_string()),
+                        }
+                    } else {
+                        let _ = tx_c.send(WorkerCmd::LoadModel { model_id: canonical.clone(), reply: None });
+                        write_json(&mut stream, "202 Accepted", &json!({"status": "loading", "model": canonical}).to_string());
+                    }
+                    return;
+                }
+                if method == "POST" && (path == "/api/models/unload" || path == "/unload") {
+                    let (rtx, rrx) = std::sync::mpsc::channel();
+                    let _ = tx_c.send(WorkerCmd::UnloadModel { reply: Some(rtx) });
+                    match rrx.recv() {
+                        Ok(Ok(())) => write_json(&mut stream, "200 OK", &json!({"status": "unloaded"}).to_string()),
+                        Ok(Err(e)) => write_json(&mut stream, "500 Internal Server Error", &json!({"error": {"message": e, "type": "server_error"}}).to_string()),
+                        Err(_) => write_json(&mut stream, "500 Internal Server Error", &json!({"error": {"message": "worker channel closed", "type": "server_error"}}).to_string()),
+                    }
                     return;
                 }
                 if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
@@ -767,7 +812,7 @@ pub fn serve(
                         let mut g = tel_c.inner.lock().unwrap();
                         g.queue_depth += 1;
                     }
-                    let _ = tx_c.send((stream, method, path, body));
+                    let _ = tx_c.send(WorkerCmd::Inference { stream, method, path, body });
                     return;
                 }
                 write_json(
@@ -779,13 +824,121 @@ pub fn serve(
         }
     });
 
+    let mut active: Option<LoadedModel> = None;
     let mut rng_state: u64 = 0x9E3779B97F4A7C15;
     let mut req_counter: u64 = 0;
     let mut hist_prev: Vec<u32> = Vec::new();
     #[cfg(feature = "hybrid")]
     let mut tokens_since_rebal: usize = 0;
 
-    for (mut stream, method, path, body) in rx {
+    let ensure_loaded = |target_id: &str,
+                         active: &mut Option<LoadedModel>,
+                         hist_prev: &mut Vec<u32>,
+                         #[cfg(feature = "hybrid")] tokens_since_rebal: &mut usize|
+     -> std::result::Result<(String, f64), String> {
+        let Some(spec) = registry.resolve(target_id) else {
+            return Err(format!("Unknown model '{target_id}'. Available: {:?}", registry.ids()));
+        };
+        if let Some(ref cur) = active {
+            if cur.spec.id == spec.id {
+                return Ok((cur.spec.id.clone(), 0.0));
+            }
+        }
+        let disp = spec.display_name();
+        tel.set_loading(
+            &spec.id,
+            &disp,
+            registry.catalog_entries(active.as_ref().map(|m| m.spec.id.as_str()), Some(&spec.id)),
+        );
+        tel.push_log("info", "engine", format!("Switching model -> {} ({})", spec.id, disp));
+
+        unload_active_model(active);
+        hist_prev.clear();
+        #[cfg(feature = "hybrid")]
+        {
+            *tokens_since_rebal = 0;
+        }
+
+        match LoadedModel::load(spec, &registry.defaults) {
+            Ok(loaded) => {
+                let (hyb_meta, hex_tiers) = loaded.build_hybrid_telemetry();
+                let secs = loaded.load_secs;
+                let id = loaded.spec.id.clone();
+                let name = loaded.spec.display_name();
+                let cat = registry.catalog_entries(Some(&id), None);
+                tel.set_loaded(
+                    id.clone(),
+                    name.clone(),
+                    loaded.kv_quant.clone(),
+                    loaded.eng.max_ctx,
+                    loaded.eng.max_batch(),
+                    loaded.prefix_cache_mb,
+                    loaded.dflash.is_some(),
+                    loaded.verify_m.clone(),
+                    hyb_meta,
+                    hex_tiers,
+                    cat,
+                );
+                tel.push_log(
+                    "info",
+                    "engine",
+                    format!(
+                        "Loaded {} ({}) in {:.2}s | {} experts | DFlash2={} | KV={}",
+                        id,
+                        name,
+                        secs,
+                        loaded.eng.hp.n_expert,
+                        if loaded.dflash.is_some() { "ON" } else { "OFF" },
+                        loaded.kv_quant,
+                    ),
+                );
+                *active = Some(loaded);
+                Ok((id, secs))
+            }
+            Err(e) => {
+                let msg = format!("Failed to load '{}': {e:#}", spec.id);
+                eprintln!("[ModelLoader] {msg}");
+                tel.push_log("warn", "engine", msg.clone());
+                tel.set_load_error(msg.clone(), registry.catalog_entries(None, None));
+                Err(msg)
+            }
+        }
+    };
+
+    for cmd in rx {
+        let (mut stream, method, path, body) = match cmd {
+            WorkerCmd::LoadModel { model_id, reply } => {
+                let res = ensure_loaded(
+                    &model_id,
+                    &mut active,
+                    &mut hist_prev,
+                    #[cfg(feature = "hybrid")]
+                    &mut tokens_since_rebal,
+                );
+                if let Some(rtx) = reply {
+                    let _ = rtx.send(res);
+                }
+                continue;
+            }
+            WorkerCmd::UnloadModel { reply } => {
+                let prev_id = active.as_ref().map(|m| m.spec.id.clone());
+                unload_active_model(&mut active);
+                hist_prev.clear();
+                #[cfg(feature = "hybrid")]
+                {
+                    tokens_since_rebal = 0;
+                }
+                tel.set_unloaded(registry.catalog_entries(None, None));
+                if let Some(pid) = prev_id {
+                    tel.push_log("info", "engine", format!("Unloaded {pid} (GPU VRAM/RAM released)"));
+                }
+                if let Some(rtx) = reply {
+                    let _ = rtx.send(Ok(()));
+                }
+                continue;
+            }
+            WorkerCmd::Inference { stream, method, path, body } => (stream, method, path, body),
+        };
         {
             let mut g = tel.inner.lock().unwrap();
             g.queue_depth = g.queue_depth.saturating_sub(1);
@@ -831,7 +984,7 @@ pub fn serve(
                 include_usage: cr.stream_options.as_ref().map_or(false, |o| o.include_usage),
                 is_chat: true,
                 thinking_open,
-                model_name: cr.model.unwrap_or_else(|| "qwen4-35b-a3b".into()),
+                requested_model: cr.model,
                 tool_schemas,
                 stops: parse_stop_sequences(cr.stop.as_ref()),
             }
@@ -857,7 +1010,7 @@ pub fn serve(
                 include_usage: cr.stream_options.as_ref().map_or(false, |o| o.include_usage),
                 is_chat: false,
                 thinking_open: false,
-                model_name: cr.model.unwrap_or_else(|| "qwen4-35b-a3b".into()),
+                requested_model: cr.model,
                 tool_schemas: Default::default(),
                 stops: parse_stop_sequences(cr.stop.as_ref()),
             }
@@ -869,6 +1022,56 @@ pub fn serve(
             );
             continue;
         };
+
+        // Resolve target model (auto-loading / hot-swapping if different from active!)
+        let target_spec = if let Some(ref m) = req.requested_model {
+            match registry.resolve(m) {
+                Some(spec) => spec.clone(),
+                None => {
+                    write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({"error": {"message": format!("Unknown model '{}'. Available: {:?}", m, registry.ids()), "type": "invalid_request_error"}}).to_string(),
+                    );
+                    continue;
+                }
+            }
+        } else if let Some(ref cur) = active {
+            cur.spec.clone()
+        } else if let Some(def) = registry.default_spec() {
+            def.clone()
+        } else {
+            write_json(
+                &mut stream,
+                "503 Service Unavailable",
+                &json!({"error": {"message": "No model configured or loaded", "type": "server_error"}}).to_string(),
+            );
+            continue;
+        };
+
+        if let Err(err_msg) = ensure_loaded(
+            &target_spec.id,
+            &mut active,
+            &mut hist_prev,
+            #[cfg(feature = "hybrid")]
+            &mut tokens_since_rebal,
+        ) {
+            write_json(
+                &mut stream,
+                "500 Internal Server Error",
+                &json!({"error": {"message": err_msg, "type": "server_error"}}).to_string(),
+            );
+            continue;
+        }
+
+        let loaded = active.as_mut().unwrap();
+        let eng = &mut loaded.eng;
+        let tok = &loaded.tok;
+        let mut dflash = loaded.dflash.as_mut();
+        let prefix_cache = &mut loaded.cache;
+        let verify_m = loaded.verify_m.as_str();
+        let adapt_gamma = loaded.adapt_gamma;
+        let req_model_name = req.requested_model.clone().unwrap_or_else(|| loaded.spec.id.clone());
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -908,7 +1111,7 @@ pub fn serve(
             g.active = Some(ActiveRequestInfo {
                 id: short_id.clone(),
                 endpoint: endpoint_tag.into(),
-                model: req.model_name.clone(),
+                model: req_model_name.clone(),
                 prompt_tokens: prompt_ids.len(),
                 cached_tokens: 0,
                 output_tokens: 0,
@@ -1108,7 +1311,7 @@ pub fn serve(
                 if !piece.is_empty() {
                     let evs = parser.push(&piece);
                     if req.is_stream && !evs.is_empty() {
-                        if !emit_stream_events(evs, st, &req_id, now, &req.model_name, sent_role) {
+                        if !emit_stream_events(evs, st, &req_id, now, &req_model_name, sent_role) {
                             *disc = true;
                             return false;
                         }
@@ -1117,7 +1320,7 @@ pub fn serve(
             } else if !piece.is_empty() {
                 if req.is_stream {
                     let chunk = json!({
-                        "id": req_id, "object": "text_completion", "created": now, "model": req.model_name,
+                        "id": req_id, "object": "text_completion", "created": now, "model": req_model_name,
                         "choices": [{"index": 0, "text": piece, "finish_reason": Value::Null}]
                     });
                     if !write_sse_chunk(st, &chunk) {
@@ -1317,7 +1520,7 @@ pub fn serve(
                     &mut stream,
                     &req_id,
                     now,
-                    &req.model_name,
+                    &req_model_name,
                     &mut sent_role,
                 );
             }
@@ -1421,13 +1624,13 @@ pub fn serve(
             if !client_disconnected {
                 let done_chunk = if req.is_chat {
                     json!({
-                        "id": req_id, "object": "chat.completion.chunk", "created": now, "model": req.model_name,
+                        "id": req_id, "object": "chat.completion.chunk", "created": now, "model": req_model_name,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                         "timings": {"prompt_ms": pre_ms, "cache_restore_ms": restore_ms, "cached_tokens": cached_len, "predicted_per_second": tps}
                     })
                 } else {
                     json!({
-                        "id": req_id, "object": "text_completion", "created": now, "model": req.model_name,
+                        "id": req_id, "object": "text_completion", "created": now, "model": req_model_name,
                         "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
                         "timings": {"prompt_ms": pre_ms, "cache_restore_ms": restore_ms, "cached_tokens": cached_len, "predicted_per_second": tps}
                     })
@@ -1438,7 +1641,7 @@ pub fn serve(
                         "id": req_id,
                         "object": if req.is_chat { "chat.completion.chunk" } else { "text_completion" },
                         "created": now,
-                        "model": req.model_name,
+                        "model": req_model_name,
                         "choices": [],
                         "usage": usage
                     });
@@ -1464,14 +1667,14 @@ pub fn serve(
                     msg.insert("tool_calls".into(), serde_json::to_value(tcs).unwrap());
                 }
                 json!({
-                    "id": req_id, "object": "chat.completion", "created": now, "model": req.model_name,
+                    "id": req_id, "object": "chat.completion", "created": now, "model": req_model_name,
                     "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
                     "usage": usage,
                     "timings": {"prompt_ms": pre_ms, "cache_restore_ms": restore_ms, "cached_tokens": cached_len, "predicted_per_second": tps}
                 })
             } else {
                 json!({
-                    "id": req_id, "object": "text_completion", "created": now, "model": req.model_name,
+                    "id": req_id, "object": "text_completion", "created": now, "model": req_model_name,
                     "choices": [{"index": 0, "text": raw_comp_text, "finish_reason": finish_reason}],
                     "usage": usage,
                     "timings": {"prompt_ms": pre_ms, "cache_restore_ms": restore_ms, "cached_tokens": cached_len, "predicted_per_second": tps}

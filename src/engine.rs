@@ -4,6 +4,7 @@ use crate::ple;
 use crate::weights::{LayerWeights, MixerWeights, ModelWeights};
 use anyhow::Result;
 use std::os::raw::{c_int, c_void};
+use std::sync::Arc;
 
 
 struct StageScratch {
@@ -193,8 +194,8 @@ pub const TOPK_BLOCKS: usize = 32;
 pub const TOPK_PER_BLK: usize = 16;
 pub const TOPK_CANDIDATES: usize = TOPK_BLOCKS * TOPK_PER_BLK; // 512
 
-pub struct Qwen4Engine<'a> {
-    pub gguf: &'a GgufModel,
+pub struct Qwen4Engine {
+    pub gguf: Arc<GgufModel>,
     pub hp: Qwen4HParams,
     pub weights: ModelWeights,
     s0: StageScratch,
@@ -225,9 +226,19 @@ pub struct Qwen4Engine<'a> {
     pub hybrid: Option<crate::hybrid::HybridBridge>,
 }
 
-impl<'a> Drop for Qwen4Engine<'a> {
+impl Drop for Qwen4Engine {
     fn drop(&mut self) {
         unsafe {
+            let _ = fc_set_device(self.s0.dev);
+            let _ = fc_stream_sync(self.s0.stream);
+            let _ = fc_set_l2_persist(self.s0.dev, self.s0.stream, std::ptr::null_mut(), 0);
+            let _ = fc_set_device(self.s1.dev);
+            let _ = fc_stream_sync(self.s1.stream);
+            let _ = fc_set_l2_persist(self.s1.dev, self.s1.stream, std::ptr::null_mut(), 0);
+            #[cfg(feature = "hybrid")]
+            {
+                let _ = crate::hybrid::fhc_sync();
+            }
             if !self.graph_s0.is_null() { let _ = fc_graph_exec_destroy(self.graph_s0); }
             if !self.graph_s1.is_null() { let _ = fc_graph_exec_destroy(self.graph_s1); }
             if !self.hop_ev.is_null() { let _ = fc_event_destroy(self.hop_ev); }
@@ -245,9 +256,9 @@ struct GdnVerifyRec {
     spec_conv_out: *mut f32,
 }
 
-impl<'a> Qwen4Engine<'a> {
+impl Qwen4Engine {
     pub fn new(
-        gguf: &'a GgufModel,
+        gguf: Arc<GgufModel>,
         hp: Qwen4HParams,
         split_layer: usize,
         max_ctx: usize,
@@ -257,7 +268,7 @@ impl<'a> Qwen4Engine<'a> {
         reverse_stages: bool,
         kv_q8: bool,
     ) -> Result<Self> {
-        let weights = ModelWeights::load(gguf, &hp, split_layer, reverse_stages)?;
+        let weights = ModelWeights::load(&gguf, &hp, split_layer, reverse_stages)?;
         Self::new_with_weights(
             gguf, hp, weights, split_layer, max_ctx, max_batch, use_graphs, use_l2_persist, kv_q8,
             #[cfg(feature = "hybrid")]
@@ -267,7 +278,7 @@ impl<'a> Qwen4Engine<'a> {
 
     #[cfg(feature = "hybrid")]
     pub fn new_hybrid(
-        gguf: &'a GgufModel,
+        gguf: Arc<GgufModel>,
         hp: Qwen4HParams,
         split_layer: usize,
         max_ctx: usize,
@@ -279,7 +290,7 @@ impl<'a> Qwen4Engine<'a> {
         enable_profile: bool,
     ) -> Result<Self> {
         let weights = ModelWeights::load_hybrid(
-            gguf, &hp, split_layer, max_ctx, max_batch, kv_q8, hot_experts, profile_path, enable_profile,
+            &gguf, &hp, split_layer, max_ctx, max_batch, kv_q8, hot_experts, profile_path, enable_profile,
         )?;
         let mut bridge = crate::hybrid::HybridBridge::new(
             weights.stage0_dev, max_batch, hp.n_embd, hp.n_ff_exp, hp.n_expert_used,
@@ -295,7 +306,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn new_with_weights(
-        gguf: &'a GgufModel,
+        gguf: Arc<GgufModel>,
         hp: Qwen4HParams,
         weights: ModelWeights,
         split_layer: usize,
@@ -1181,7 +1192,7 @@ impl<'a> Qwen4Engine<'a> {
             let ple_slice = unsafe {
                 std::slice::from_raw_parts_mut(self.ple_host_buf.ptr as *mut f32, m * self.hp.n_embd)
             };
-            ple::gather_ple_embeddings(self.gguf, &self.hp, &self.history_tokens, batch_start, ple_slice)?;
+            ple::gather_ple_embeddings(&self.gguf, &self.hp, &self.history_tokens, batch_start, ple_slice)?;
         }
 
         // Fast path: M == 1 static CUDA Graph replay (2 launches total!)
@@ -1580,7 +1591,7 @@ impl<'a> Qwen4Engine<'a> {
             let ple_slice = unsafe {
                 std::slice::from_raw_parts_mut(self.ple_host_buf.ptr as *mut f32, m * self.hp.n_embd)
             };
-            ple::gather_ple_embeddings(self.gguf, &self.hp, &self.history_tokens, batch_start, ple_slice)?;
+            ple::gather_ple_embeddings(&self.gguf, &self.hp, &self.history_tokens, batch_start, ple_slice)?;
         }
         unsafe {
             std::ptr::copy_nonoverlapping(tokens.as_ptr(), self.tok_host_buf.ptr as *mut i32, m);

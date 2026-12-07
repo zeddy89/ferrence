@@ -5,6 +5,7 @@ mod ffi;
 mod gguf;
 #[cfg(feature = "hybrid")]
 mod hybrid;
+mod models;
 mod ple;
 mod server;
 mod telemetry;
@@ -16,6 +17,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
@@ -75,6 +77,12 @@ struct Args {
     /// Start OpenAI-compatible HTTP/SSE server (e.g. 0.0.0.0:8088)
     #[arg(long)]
     serve: Option<String>,
+    /// Multi-model JSON catalog config for dynamic switching in --serve mode (Basalt-style)
+    #[arg(long)]
+    models_config: Option<PathBuf>,
+    /// Start --serve without auto-loading the default model until first request or /api/models/load
+    #[arg(long)]
+    no_autoload: bool,
     /// Benchmark batched M=8 verify forward pass latency
     #[arg(long)]
     bench_m8: bool,
@@ -132,9 +140,40 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(ref addr) = args.serve {
+        let defaults = models::ServerDefaults {
+            max_ctx: args.max_ctx,
+            max_batch: args.max_batch,
+            kv_quant: args.kv_quant.clone(),
+            verify_m: args.verify_m.clone(),
+            adapt_gamma: args.adapt_gamma,
+            prefix_cache_mb: args.prefix_cache_mb,
+            draft_vocab: args.draft_vocab,
+            hot_experts: args.hot_experts,
+            split_layer: args.split_layer,
+            reverse_stages: args.reverse_stages,
+            use_graphs: !args.no_graphs,
+            use_l2_persist: !args.no_l2_persist,
+        };
+        let registry = if let Some(ref cfg_path) = args.models_config {
+            models::ModelRegistry::from_file(cfg_path, defaults)?
+        } else {
+            let mp = args.model.clone().expect("--model or --models-config is required for --serve");
+            models::ModelRegistry::from_single_cli(
+                mp,
+                args.ple.clone(),
+                args.dflash.clone(),
+                args.expert_profile.clone(),
+                &args.served_model_names,
+                defaults,
+            )
+        };
+        return server::serve_registry(addr, registry, !args.no_autoload);
+    }
+
     let model_path = args.model.as_ref().expect("--model is required");
     let t0 = Instant::now();
-    let gguf = gguf::GgufModel::open(model_path, args.ple.as_deref())?;
+    let gguf = Arc::new(gguf::GgufModel::open(model_path, args.ple.as_deref())?);
     let hp = gguf::Qwen4HParams::from_gguf(&gguf)?;
     let tok = tokenizer::BpeTokenizer::from_gguf(&gguf)?;
     println!(
@@ -178,29 +217,12 @@ fn main() -> Result<()> {
     };
     #[cfg(feature = "hybrid")]
     let mut eng = engine::Qwen4Engine::new_hybrid(
-        &gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch,
+        Arc::clone(&gguf), hp.clone(), split_layer, args.max_ctx, args.max_batch,
         !args.no_l2_persist, kv_q8, args.hot_experts,
         args.expert_profile.as_deref(), true,
     )?;
     #[cfg(not(feature = "hybrid"))]
-    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, _reverse_stages, kv_q8)?;
-    if let Some(ref addr) = args.serve {
-        if let Some(ref df_path) = args.dflash {
-            let shared_emb = if eng.weights.stage0_dev == eng.weights.stage1_dev { Some((eng.weights.tok_embd.ptr(), eng.weights.tok_embd.dtype)) } else { None };
-            let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab, shared_emb)?;
-            eng.enable_dflash_verify(df.target_layers.clone());
-            if !args.no_graphs {
-                let (lm_ptr, lm_dt) = eng.lm_head_info();
-                df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
-            }
-            let served = if args.served_model_names.is_empty() { vec!["qwen4-35b-a3b".to_string()] } else { args.served_model_names.clone() };
-            let m_disp = args.model.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("Qwen4-35B-A3B").split("-00001-of-").next().unwrap_or("Qwen4-35B-A3B").to_string();
-            return server::serve(addr, &mut eng, &tok, Some(&mut df), &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served, &m_disp);
-        }
-        let served = if args.served_model_names.is_empty() { vec!["qwen4-35b-a3b".to_string()] } else { args.served_model_names.clone() };
-        let m_disp = args.model.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("Qwen4-35B-A3B").split("-00001-of-").next().unwrap_or("Qwen4-35B-A3B").to_string();
-        return server::serve(addr, &mut eng, &tok, None, &args.verify_m, args.adapt_gamma, args.prefix_cache_mb, &served, &m_disp);
-    }
+    let mut eng = engine::Qwen4Engine::new(Arc::clone(&gguf), hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, _reverse_stages, kv_q8)?;
     if args.bench_m8 {
         let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];
         let _ = eng.forward(&block8, false)?;

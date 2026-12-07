@@ -87,7 +87,19 @@ int fc_set_l2_persist(int dev, void* stream, void* base_ptr, size_t num_bytes) {
     if (err != cudaSuccess) return (int)err;
     size_t cap = (size_t)prop.persistingL2CacheMaxSize;
     size_t pin_bytes = num_bytes < cap ? num_bytes : cap;
-    if (pin_bytes == 0) return 0;
+    if (pin_bytes == 0) {
+        if (stream != nullptr) {
+            cudaStreamAttrValue attr = {};
+            attr.accessPolicyWindow.base_ptr = nullptr;
+            attr.accessPolicyWindow.num_bytes = 0;
+            attr.accessPolicyWindow.hitRatio = 0.0f;
+            attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+            attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+            (void)cudaStreamSetAttribute((cudaStream_t)stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+        }
+        (void)cudaCtxResetPersistingL2Cache();
+        return 0;
+    }
     err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin_bytes);
     if (err != cudaSuccess) return (int)err;
 

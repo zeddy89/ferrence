@@ -1752,3 +1752,32 @@ int fc_pf_add_cold_shexp_hc_combine_norm(
 #endif
 
 } // extern "C"
+
+extern "C" int fc_release_prefill_scratch(int dev) {
+    if (dev < 0 || dev >= 8) return 0;
+    FcPrefillWs& ws = g_pf_ws[dev];
+    cudaError_t e = cudaSetDevice(dev);
+    if (e != cudaSuccess) return (int)e;
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    (void)hipDeviceSynchronize();
+#else
+    (void)cudaDeviceSynchronize();
+#endif
+    if (ws.w_f16) { cudaFree(ws.w_f16); ws.w_f16 = nullptr; ws.w_f16_cap = 0; }
+    if (ws.x_f16) { cudaFree(ws.x_f16); ws.x_f16 = nullptr; ws.x_f16_cap = 0; }
+    if (ws.tmp_f32) { cudaFree(ws.tmp_f32); ws.tmp_f32 = nullptr; ws.tmp_f32_cap = 0; }
+    if (ws.qx_dense) { cudaFree(ws.qx_dense); ws.qx_dense = nullptr; ws.qx_dense_cap = 0; }
+    if (ws.exp_cnt) { cudaFree(ws.exp_cnt); ws.exp_cnt = nullptr; }
+    if (ws.exp_off) { cudaFree(ws.exp_off); ws.exp_off = nullptr; }
+    if (ws.sorted_tok) { cudaFree(ws.sorted_tok); ws.sorted_tok = nullptr; }
+    if (ws.sorted_wt) { cudaFree(ws.sorted_wt); ws.sorted_wt = nullptr; }
+    if (ws.qx_pf) { cudaFree(ws.qx_pf); ws.qx_pf = nullptr; }
+    if (ws.h_sorted) { cudaFree(ws.h_sorted); ws.h_sorted = nullptr; }
+    if (ws.qh_sorted) { cudaFree(ws.qh_sorted); ws.qh_sorted = nullptr; }
+    if (ws.xsum16_sorted) { cudaFree(ws.xsum16_sorted); ws.xsum16_sorted = nullptr; }
+    ws.moe_max_m = 0;
+    ws.moe_max_tk = 0;
+    ws.moe_max_inter = 0;
+    ws.moe_max_k = 0;
+    return 0;
+}
