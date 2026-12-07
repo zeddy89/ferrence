@@ -1508,6 +1508,18 @@ int fc_argmax_f32(const float* logits, int32_t* out_idx, int n_vocab, void* stre
     return fc_argmax_batch_f32(logits, out_idx, 1, n_vocab, stream);
 }
 
+int fc_host_register_mapped(void* ptr, size_t bytes) {
+    return (int)cudaHostRegister(ptr, bytes, cudaHostRegisterMapped);
+}
+int fc_host_unregister(void* ptr) {
+    return (int)cudaHostUnregister(ptr);
+}
+int fc_mem_info(int dev, size_t* free_b, size_t* total_b) {
+    cudaError_t e = cudaSetDevice(dev);
+    if (e != cudaSuccess) return (int)e;
+    return (int)cudaMemGetInfo(free_b, total_b);
+}
+
 int fc_topk_candidates_batch_f32(const float* logits, float* out_vals, int32_t* out_ids, int M, int n_vocab, void* stream) {
     dim3 grid(FC_TOPK_BLOCKS, M);
     k_topk16_strided_f32<<<grid, 256, 0, (cudaStream_t)stream>>>(logits, out_vals, out_ids, n_vocab);

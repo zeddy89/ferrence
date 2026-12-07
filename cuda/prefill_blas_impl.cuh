@@ -944,4 +944,105 @@ int fc_moe_prefill_fused(
     return (int)cudaGetLastError();
 }
 
+
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+__global__ void k_pf_add_cold_vec(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+int fc_moe_prefill_hot_only(
+    const void* W_gate, int gate_type,
+    const void* W_up, int up_type,
+    const void* W_down, int down_type,
+    const float* cur_x, const void* qx_in,
+    const int32_t* hot_ids, const float* expert_wts,
+    float* block_out_tmp,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+) {
+    int dev = 0; cudaGetDevice(&dev);
+    cudaStream_t s = (cudaStream_t)stream;
+    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2);
+
+    const FcBlockQ8_1* qx_use = (const FcBlockQ8_1*)qx_in;
+    if (qx_use == nullptr) {
+        const int nb_k = K >> 5;
+        k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(cur_x, ws.qx_pf, nb_k);
+        qx_use = ws.qx_pf;
+    }
+    k_pf_moe_build_csr<<<1, 256, 0, s>>>(hot_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
+
+    const size_t grb = (gate_type == FC_TYPE_Q4_K) ? (size_t)(K / 256) * 144 : (size_t)(K / 256) * 176;
+    const size_t urb = (up_type   == FC_TYPE_Q4_K) ? (size_t)(K / 256) * 144 : (size_t)(K / 256) * 176;
+    const int total_pairs = M * top_k;
+    const int nb_i = inter >> 5;
+    const size_t drb = (down_type == FC_TYPE_Q5_K) ? (size_t)(inter / 256) * 176 : (size_t)(inter / 256) * 210;
+
+    dim3 g_gu((inter + 3) / 4, 256);
+    if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
+        k_pf_moe_gu_grouped<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+        );
+    } else if (gate_type == FC_TYPE_Q5_K && up_type == FC_TYPE_Q5_K) {
+        k_pf_moe_gu_grouped<FC_TYPE_Q5_K><<<g_gu, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+        );
+    } else {
+        return -2;
+    }
+
+    k_pf_quantize_q8_1_xsum16<<<dim3((nb_i + 3) / 4, total_pairs), dim3(32, 4), 0, s>>>(
+        ws.h_sorted, ws.qh_sorted, ws.xsum16_sorted, nb_i
+    );
+
+    cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
+    dim3 g_dn((N + 3) / 4, 256);
+    if (down_type == FC_TYPE_Q5_K) {
+        k_pf_moe_dn_grouped<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_down, drb, ws.qh_sorted, ws.xsum16_sorted,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+        );
+    } else if (down_type == FC_TYPE_Q6_K) {
+        k_pf_moe_dn_grouped<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_down, drb, ws.qh_sorted, ws.xsum16_sorted,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+        );
+    } else {
+        return -3;
+    }
+    return (int)cudaGetLastError();
+}
+
+int fc_pf_add_cold_shexp_hc_combine_norm(
+    float* block_out_tmp, const float* cold_out,
+    const float* shexp_out, const float* shexp_gate_w, const float* cur_x,
+    float* res_hc, const float* inject,
+    const float* next_w_norm, float* next_xn,
+    int M, int N, int hc, float eps,
+    void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    if (cold_out != nullptr) {
+        int n = M * N;
+        k_pf_add_cold_vec<<<(n + 255) / 256, 256, 0, s>>>(block_out_tmp, cold_out, n);
+    }
+    dim3 g_hc(hc, M);
+    if (next_w_norm != nullptr) {
+        k_pf_shexp_hc_combine_norm<true><<<g_hc, 256, 0, s>>>(
+            block_out_tmp, shexp_out, shexp_gate_w, cur_x, res_hc, inject,
+            next_w_norm, next_xn, N, hc, eps
+        );
+    } else {
+        k_pf_shexp_hc_combine_norm<false><<<g_hc, 256, 0, s>>>(
+            block_out_tmp, shexp_out, shexp_gate_w, cur_x, res_hc, inject,
+            nullptr, nullptr, N, hc, eps
+        );
+    }
+    return (int)cudaGetLastError();
+}
+#endif
+
 } // extern "C"

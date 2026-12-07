@@ -261,6 +261,7 @@ __global__ void k_moe_gate_up_swiglu_dp4a(
 
     const int lane = threadIdx.x;
     const int exp_id = expert_ids[(size_t)tok * top_k + k_slot];
+    if (exp_id < 0) return;
     const size_t exp_row_idx = (size_t)exp_id * inter + j;
     const FcBlockQ8_1* qx_tok = qx + (size_t)tok * (K >> 5);
 
@@ -293,6 +294,7 @@ __global__ void k_moe_gate_up_swiglu_fb(
     if (j >= inter) return;
     const int lane = threadIdx.x;
     const int exp_id = expert_ids[(size_t)tok * top_k + k_slot];
+    if (exp_id < 0) return;
     const size_t exp_row_idx = (size_t)exp_id * inter + j;
     const float* x_tok = x + (size_t)tok * K;
     const float g = fc_warp_dot_row(W_gate + exp_row_idx * gate_row_bytes, gate_type, x_tok, K, lane);
@@ -342,6 +344,7 @@ __global__ void k_moe_down_combine_dp4a(
     float contrib = 0.0f;
     if (k_slot < top_k) {
         const int exp_id = expert_ids[(size_t)tok * top_k + k_slot];
+        if (exp_id >= 0) {
         const float w_exp = expert_weights[(size_t)tok * top_k + k_slot];
         const size_t row_idx = (size_t)exp_id * N + j;
         const FcBlockQ8_1* qh_vec = qh_in + ((size_t)tok * top_k + k_slot) * (inter >> 5);
@@ -351,6 +354,7 @@ __global__ void k_moe_down_combine_dp4a(
         else if constexpr (DTYPE == FC_TYPE_Q8_0) dval = fc_dp4a_q8_0_range(W_down + row_idx * down_row_bytes, qh_vec, inter, lane, 0, 1);
         else if constexpr (DTYPE == FC_TYPE_Q6_K) dval = fc_dp4a_q6_k_range(W_down + row_idx * down_row_bytes, qh_vec, inter, lane, 0, 1);
         contrib = w_exp * dval;
+        }
     }
 
     __shared__ float s_contrib[8];
@@ -383,10 +387,12 @@ __global__ void k_moe_down_combine_fb(
     float contrib = 0.0f;
     if (k_slot < top_k) {
         const int exp_id = expert_ids[(size_t)tok * top_k + k_slot];
+        if (exp_id >= 0) {
         const float w_exp = expert_weights[(size_t)tok * top_k + k_slot];
         const size_t row_idx = (size_t)exp_id * N + j;
         const float* h_vec = h_in + ((size_t)tok * top_k + k_slot) * inter;
         contrib = w_exp * fc_warp_dot_row(W_down + row_idx * down_row_bytes, down_type, h_vec, inter, lane);
+        }
     }
     __shared__ float s_contrib[8];
     if (lane == 0) s_contrib[k_slot] = contrib;
@@ -521,6 +527,7 @@ __global__ void k_moe_gate_up_q4k_pair(
     if (j >= inter) return;
     const int lane = threadIdx.x;
     const int exp_id = expert_ids[(size_t)tok * top_k + k_slot];
+    if (exp_id < 0) return;
     const size_t exp_row_idx = (size_t)exp_id * inter + j;
     const FcBlockQ8_1* qx_tok = qx + (size_t)tok * (K >> 5);
     float g, u;
@@ -2232,6 +2239,169 @@ int fc_gemv_q8_1_triple(
     rc = fc_gemv_q8_1(W1, dt1, qx_ptr, x_fb, y1, M, N1, K, stream);
     if (rc != 0) return rc;
     return fc_gemv_q8_1(W2, dt2, qx_ptr, x_fb, y2, M, N2, K, stream);
+}
+
+
+// ======================== HYBRID HOT/COLD MoE KERNELS ========================
+static inline size_t fc_align64(size_t x) { return (x + 63ull) & ~63ull; }
+
+__global__ void k_moe_split_pack_tx(
+    const int32_t* __restrict__ expert_ids,
+    const float*   __restrict__ expert_wts,
+    const int32_t* __restrict__ expert_map,
+    const uint8_t* __restrict__ qx_cur,
+    int32_t* __restrict__ hot_ids,
+    uint8_t* __restrict__ tx_dev,
+    uint32_t* __restrict__ expert_hist,
+    int total_slots,
+    size_t off_cids, size_t off_cwts, size_t off_qx, size_t qx_bytes
+) {
+    int32_t* n_cold_ptr = (int32_t*)tx_dev;
+    int32_t* cold_ids   = (int32_t*)(tx_dev + off_cids);
+    float*   cold_wts   = (float*)(tx_dev + off_cwts);
+    uint8_t* qx_dst     = tx_dev + off_qx;
+
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    for (int i = tid; i < total_slots; i += stride) {
+        const int e = expert_ids[i];
+        if (expert_hist != nullptr && e >= 0 && e < 256) {
+            atomicAdd(&expert_hist[e], 1u);
+        }
+        const int m = (e >= 0 && e < 256) ? expert_map[e] : -1;
+        if (m >= 0) {
+            hot_ids[i] = m;
+            cold_ids[i] = -1;
+            cold_wts[i] = 0.0f;
+        } else {
+            hot_ids[i] = -1;
+            cold_ids[i] = -m - 1;
+            cold_wts[i] = expert_wts[i];
+            atomicAdd(n_cold_ptr, 1);
+        }
+    }
+
+    const size_t n_u32 = qx_bytes >> 2;
+    const uint32_t* src32 = (const uint32_t*)qx_cur;
+    uint32_t* dst32 = (uint32_t*)qx_dst;
+    for (size_t i = (size_t)tid; i < n_u32; i += (size_t)stride) {
+        dst32[i] = src32[i];
+    }
+}
+
+__global__ void k_moe_down_reduce_combine_masked(
+    const float* __restrict__ tmp_out,
+    const int32_t* __restrict__ active_ids,
+    const float* __restrict__ shexp_out,
+    const float* __restrict__ shexp_gate_scalar,
+    float* __restrict__ y_out,
+    int top_k, int N
+) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (j >= N) return;
+    float sum = 0.0f;
+    const size_t base = (size_t)tok * top_k * N + j;
+    const int32_t* aids = active_ids + (size_t)tok * top_k;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < top_k && aids[k] >= 0) sum += tmp_out[base + (size_t)k * N];
+    }
+    y_out[(size_t)tok * N + j] = sum + shexp_out[(size_t)tok * N + j] * shexp_gate_scalar[tok];
+}
+
+__global__ void k_add_vec_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+int fc_moe_split_pack_tx(
+    const int32_t* expert_ids, const float* expert_wts,
+    const int32_t* expert_map, const void* qx_cur,
+    int32_t* hot_ids, void* tx_dev, void* tx_host,
+    uint32_t* expert_hist,
+    int M, int top_k, int nb_k,
+    void* ev_tx, void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    const int total_slots = M * top_k;
+    const size_t off_cids = 64;
+    const size_t off_cwts = off_cids + fc_align64((size_t)total_slots * 4);
+    const size_t off_qx   = off_cwts + fc_align64((size_t)total_slots * 4);
+    const size_t qx_bytes = (size_t)M * nb_k * sizeof(FcBlockQ8_1);
+    const size_t total_tx = off_qx + qx_bytes;
+
+    cudaMemsetAsync(tx_dev, 0, 4, s);
+    int n_blk = (M <= 8) ? 16 : 64;
+    k_moe_split_pack_tx<<<n_blk, 256, 0, s>>>(
+        expert_ids, expert_wts, expert_map, (const uint8_t*)qx_cur,
+        hot_ids, (uint8_t*)tx_dev, expert_hist,
+        total_slots, off_cids, off_cwts, off_qx, qx_bytes
+    );
+    cudaError_t e = cudaMemcpyAsync(tx_host, tx_dev, total_tx, cudaMemcpyDeviceToHost, s);
+    if (e != cudaSuccess) return (int)e;
+    if (ev_tx != nullptr) {
+        e = cudaEventRecord((cudaEvent_t)ev_tx, s);
+        if (e != cudaSuccess) return (int)e;
+    }
+    return (int)cudaGetLastError();
+}
+
+int fc_moe_down_hot_only_q8_1(
+    const void* W_down, int down_type,
+    const void* qh_in, const float* h_fb,
+    const int32_t* hot_ids, const float* expert_weights,
+    const float* shexp_out, const float* shexp_gate_w, const float* cur_x,
+    float* shexp_scalar_scratch, float* block_out,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    k_shexp_gate_scalar<<<M, 256, 0, s>>>(shexp_gate_w, cur_x, shexp_scalar_scratch, K);
+    size_t drb = host_row_bytes(down_type, inter);
+    const FcBlockQ8_1* qh = (const FcBlockQ8_1*)qh_in;
+    if (M >= 2 && M <= 8 && top_k == 8 && inter == 512 && N <= 2048 && (down_type == FC_TYPE_Q5_K || down_type == FC_TYPE_Q6_K)) {
+        int dev = 0; cudaGetDevice(&dev);
+        MoeGroupMeta* gm = g_moe_grp[dev];
+        float* tmp = g_moe_down_tmp[dev];
+        dim3 b_g(32, 4);
+        dim3 g_g((N + 3) / 4, 64);
+        if (down_type == FC_TYPE_Q5_K) {
+            k_moe_down_grouped_512_dp4a<FC_TYPE_Q5_K><<<g_g, b_g, 0, s>>>((const uint8_t*)W_down, drb, qh, expert_weights, gm, tmp, top_k, N);
+        } else {
+            k_moe_down_grouped_512_dp4a<FC_TYPE_Q6_K><<<g_g, b_g, 0, s>>>((const uint8_t*)W_down, drb, qh, expert_weights, gm, tmp, top_k, N);
+        }
+        dim3 g_r((N + 63) / 64, M);
+        k_moe_down_reduce_combine_masked<<<g_r, 64, 0, s>>>(tmp, hot_ids, shexp_out, shexp_scalar_scratch, block_out, top_k, N);
+        return (int)cudaGetLastError();
+    }
+    dim3 block(32, 8);
+    dim3 grid(N, M);
+    if (down_type == FC_TYPE_Q5_K)      k_moe_down_combine_dp4a<FC_TYPE_Q5_K><<<grid, block, 0, s>>>((const uint8_t*)W_down, drb, qh, hot_ids, expert_weights, shexp_out, shexp_scalar_scratch, block_out, top_k, N, inter);
+    else if (down_type == FC_TYPE_Q4_K) k_moe_down_combine_dp4a<FC_TYPE_Q4_K><<<grid, block, 0, s>>>((const uint8_t*)W_down, drb, qh, hot_ids, expert_weights, shexp_out, shexp_scalar_scratch, block_out, top_k, N, inter);
+    else if (down_type == FC_TYPE_Q8_0) k_moe_down_combine_dp4a<FC_TYPE_Q8_0><<<grid, block, 0, s>>>((const uint8_t*)W_down, drb, qh, hot_ids, expert_weights, shexp_out, shexp_scalar_scratch, block_out, top_k, N, inter);
+    else if (down_type == FC_TYPE_Q6_K) k_moe_down_combine_dp4a<FC_TYPE_Q6_K><<<grid, block, 0, s>>>((const uint8_t*)W_down, drb, qh, hot_ids, expert_weights, shexp_out, shexp_scalar_scratch, block_out, top_k, N, inter);
+    else                                k_moe_down_combine_fb<<<grid, block, 0, s>>>((const uint8_t*)W_down, down_type, drb, h_fb, hot_ids, expert_weights, shexp_out, shexp_scalar_scratch, block_out, top_k, N, inter);
+    return (int)cudaGetLastError();
+}
+
+int fc_add_cold_and_hc_combine_norm_q8_1(
+    float* block_out, const float* cold_out,
+    float* res_hc, const float* inject,
+    const float* next_w_norm, float* next_xn, void* next_qx,
+    int M, int N, int hc, float eps,
+    void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    if (cold_out != nullptr) {
+        int n = M * N;
+        k_add_vec_f32<<<(n + 255) / 256, 256, 0, s>>>(block_out, cold_out, n);
+    }
+    if (next_w_norm != nullptr) {
+        return fc_hc_combine_norm_q8_1(res_hc, block_out, inject, next_w_norm, next_xn, next_qx, M, N, hc, eps, stream);
+    }
+    return fc_hc_combine(res_hc, block_out, inject, M, N, hc, stream);
 }
 
 } // extern "C" 

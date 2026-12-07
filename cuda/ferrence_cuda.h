@@ -375,6 +375,58 @@ int fc_dflash_qk_norm_rope(float* q_io, float* k_io, const float* q_norm, const 
 int fc_dflash_gqa_attn(const float* q, const void* k_cache_f16, const void* v_cache_f16, const float* k_blk, const float* v_blk, float* out, int B, int ctx_len, int max_ctx, int swa_window, int n_head, int n_kv, int causal, void* stream);
 int fc_dflash2_select_draft(const float* logits_draft, const void* sel_prev_q8, const void* sel_next_q8, const float* gate, int32_t anchor_tok, int32_t* part_ids, float* part_vals, int32_t* cand_ids, float* cand_vals, int32_t* draft_out, int n_draft, int n_vocab, int top_k, int rank, void* stream);
 int fc_argmax_batch_f32(const float* logits, int32_t* out_ids, int M, int n_vocab, void* stream);
+int fc_host_register_mapped(void* ptr, size_t bytes);
+int fc_host_unregister(void* ptr);
+int fc_event_sync(void* ev);
+int fc_mem_info(int dev, size_t* free_b, size_t* total_b);
+
+int fc_moe_split_pack_tx(
+    const int32_t* expert_ids, const float* expert_wts,
+    const int32_t* expert_map, const void* qx_cur,
+    int32_t* hot_ids, void* tx_dev, void* tx_host,
+    uint32_t* expert_hist,
+    int M, int top_k, int nb_k,
+    void* ev_tx, void* stream
+);
+
+int fc_moe_down_hot_only_q8_1(
+    const void* W_down, int down_type,
+    const void* qh_in, const float* h_fb,
+    const int32_t* hot_ids, const float* expert_weights,
+    const float* shexp_out, const float* shexp_gate_w, const float* cur_x,
+    float* shexp_scalar_scratch, float* block_out,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+);
+
+int fc_add_cold_and_hc_combine_norm_q8_1(
+    float* block_out, const float* cold_out,
+    float* res_hc, const float* inject,
+    const float* next_w_norm, float* next_xn, void* next_qx,
+    int M, int N, int hc, float eps,
+    void* stream
+);
+
+int fc_moe_prefill_hot_only(
+    const void* W_gate, int gate_type,
+    const void* W_up, int up_type,
+    const void* W_down, int down_type,
+    const float* cur_x, const void* qx_in,
+    const int32_t* hot_ids, const float* expert_wts,
+    float* block_out_tmp,
+    int M, int top_k, int N, int inter, int K,
+    void* stream
+);
+
+int fc_pf_add_cold_shexp_hc_combine_norm(
+    float* block_out_tmp, const float* cold_out,
+    const float* shexp_out, const float* shexp_gate_w, const float* cur_x,
+    float* res_hc, const float* inject,
+    const float* next_w_norm, float* next_xn,
+    int M, int N, int hc, float eps,
+    void* stream
+);
+
 int fc_topk_candidates_batch_f32(const float* logits, float* out_vals, int32_t* out_ids, int M, int n_vocab, void* stream);
 int fc_conv_state_advance(float* conv_state, const float* saved, int n_commit, int dim, int hist, int stride, void* stream);
 int fc_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);

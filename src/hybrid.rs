@@ -1,0 +1,487 @@
+use crate::ffi::{
+    cuda_check, fc_event_create, fc_event_destroy, fc_memcpy_d2h, fc_memcpy_h2d_async,
+    fc_set_device, DevBuf,
+};
+use crate::gguf::GgufModel;
+use crate::weights::GpuTensor;
+use anyhow::Result;
+use std::os::raw::{c_int, c_void};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+extern "C" {
+    fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
+    fn free(ptr: *mut c_void);
+
+    // CUDA hybrid helpers (cuda/qwen4_ops.cu, cuda/gemv.cu, cuda/prefill_blas_impl.cuh)
+    pub fn fc_host_register_mapped(ptr: *mut c_void, bytes: usize) -> c_int;
+    pub fn fc_host_unregister(ptr: *mut c_void) -> c_int;
+    pub fn fc_event_sync(ev: *mut c_void) -> c_int;
+    pub fn fc_mem_info(dev: c_int, free_b: *mut usize, total_b: *mut usize) -> c_int;
+
+    pub fn fc_moe_split_pack_tx(
+        expert_ids: *const i32,
+        expert_wts: *const f32,
+        expert_map: *const i32,
+        qx_cur: *const c_void,
+        hot_ids: *mut i32,
+        tx_dev: *mut c_void,
+        tx_host: *mut c_void,
+        expert_hist: *mut u32,
+        m: c_int,
+        top_k: c_int,
+        nb_k: c_int,
+        ev_tx: *mut c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_moe_down_hot_only_q8_1(
+        w_down: *const c_void,
+        down_type: c_int,
+        qh_in: *const c_void,
+        h_fb: *const f32,
+        hot_ids: *const i32,
+        expert_weights: *const f32,
+        shexp_out: *const f32,
+        shexp_gate_w: *const f32,
+        cur_x: *const f32,
+        shexp_scalar_scratch: *mut f32,
+        block_out: *mut f32,
+        m: c_int,
+        top_k: c_int,
+        n: c_int,
+        inter: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_add_cold_and_hc_combine_norm_q8_1(
+        block_out: *mut f32,
+        cold_out: *const f32,
+        res_hc: *mut f32,
+        inject: *const f32,
+        next_w_norm: *const f32,
+        next_xn: *mut f32,
+        next_qx: *mut c_void,
+        m: c_int,
+        n: c_int,
+        hc: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_moe_prefill_hot_only(
+        w_gate: *const c_void,
+        gate_type: c_int,
+        w_up: *const c_void,
+        up_type: c_int,
+        w_down: *const c_void,
+        down_type: c_int,
+        cur_x: *const f32,
+        qx_in: *const c_void,
+        hot_ids: *const i32,
+        expert_wts: *const f32,
+        block_out_tmp: *mut f32,
+        m: c_int,
+        top_k: c_int,
+        n: c_int,
+        inter: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    pub fn fc_pf_add_cold_shexp_hc_combine_norm(
+        block_out_tmp: *mut f32,
+        cold_out: *const f32,
+        shexp_out: *const f32,
+        shexp_gate_w: *const f32,
+        cur_x: *const f32,
+        res_hc: *mut f32,
+        inject: *const f32,
+        next_w_norm: *const f32,
+        next_xn: *mut f32,
+        m: c_int,
+        n: c_int,
+        hc: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    // AMD ROCm/HIP cold expert worker (hip/cold_moe.hip)
+    pub fn fhc_init(max_batch: c_int, embd: c_int, inter: c_int, top_k: c_int) -> c_int;
+    pub fn fhc_alloc_upload(out_ptr: *mut *mut c_void, host_src: *const c_void, bytes: usize) -> c_int;
+    pub fn fhc_free(ptr: *mut c_void) -> c_int;
+    pub fn fhc_register_shared(host_ptr: *mut c_void, bytes: usize, out_hip_dev_ptr: *mut *mut c_void) -> c_int;
+    pub fn fhc_unregister_shared(host_ptr: *mut c_void) -> c_int;
+    pub fn fhc_moe_cold_run_async(
+        w_gate: *const c_void,
+        gate_type: c_int,
+        w_up: *const c_void,
+        up_type: c_int,
+        w_down: *const c_void,
+        down_type: c_int,
+        qx_hip: *const c_void,
+        cold_ids_hip: *const i32,
+        cold_wts_hip: *const f32,
+        out_hip: *mut f32,
+        m: c_int,
+        top_k: c_int,
+        n_cold: c_int,
+        n: c_int,
+        inter: c_int,
+        k: c_int,
+    ) -> c_int;
+    pub fn fhc_sync() -> c_int;
+}
+
+#[inline]
+pub fn hip_check(code: c_int, what: &str) {
+    if code != 0 {
+        panic!("HIP cold-MoE error in {what}: code={code}");
+    }
+}
+
+#[inline]
+pub fn align64(x: usize) -> usize {
+    (x + 63) & !63
+}
+
+pub struct HipDevBuf {
+    pub ptr: *mut c_void,
+    pub bytes: usize,
+}
+
+impl HipDevBuf {
+    pub fn upload(data: &[u8]) -> Self {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        if !data.is_empty() {
+            hip_check(
+                unsafe { fhc_alloc_upload(&mut ptr, data.as_ptr() as *const c_void, data.len()) },
+                "fhc_alloc_upload",
+            );
+        }
+        Self { ptr, bytes: data.len() }
+    }
+}
+
+impl Drop for HipDevBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { let _ = fhc_free(self.ptr); }
+        }
+    }
+}
+
+pub struct HybridLayerCold {
+    pub gate_exps: HipDevBuf,
+    pub up_exps: HipDevBuf,
+    pub down_exps: HipDevBuf,
+    pub expert_map_cuda: DevBuf,          // [256] i32 on RTX 4080
+    pub expert_hist_cuda: Option<DevBuf>, // [256] u32 on RTX 4080 (when profiling)
+    pub n_hot: usize,
+    pub n_cold: usize,
+}
+
+/// Shared zero-copy dual-vendor (NVIDIA CUDA <-> AMD HIP) ring buffer + scratch on RTX 4080.
+pub struct HybridBridge {
+    pub cuda_dev: c_int,
+    pub tx_host: *mut c_void,
+    pub tx_hip_dev: *mut c_void,
+    pub tx_bytes: usize,
+    pub rx_host: *mut c_void,
+    pub rx_hip_dev: *mut c_void,
+    pub rx_bytes: usize,
+    pub hot_ids_dev: DevBuf,   // [max_batch * top_k] i32 on CUDA
+    pub tx_dev: DevBuf,        // [tx_bytes] on CUDA
+    pub cold_out_dev: DevBuf,  // [max_batch * embd] f32 on CUDA
+    pub ev_tx: *mut c_void,    // CUDA event for D2H completion
+    pub hot_hits: AtomicU64,
+    pub cold_hits: AtomicU64,
+    pub zero_cold_layers: AtomicU64,
+    pub total_layers: AtomicU64,
+    pub ns_ev_tx: AtomicU64,
+    pub ns_hip_cold: AtomicU64,
+    pub ns_cuda_enq: AtomicU64,
+}
+
+impl HybridBridge {
+    pub fn new(cuda_dev: c_int, max_batch: usize, embd: usize, inter: usize, top_k: usize) -> Self {
+        hip_check(
+            unsafe { fhc_init(max_batch as c_int, embd as c_int, inter as c_int, top_k as c_int) },
+            "fhc_init",
+        );
+
+        let total_slots = max_batch * top_k;
+        let off_cids = 64usize;
+        let off_cwts = off_cids + align64(total_slots * 4);
+        let off_qx = off_cwts + align64(total_slots * 4);
+        let qx_bytes = max_batch * (embd / 32) * 36;
+        let tx_bytes = ((off_qx + qx_bytes) + 4095) & !4095;
+        let rx_bytes = ((max_batch * embd * 4) + 4095) & !4095;
+
+        let mut tx_host: *mut c_void = std::ptr::null_mut();
+        let mut rx_host: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(posix_memalign(&mut tx_host, 4096, tx_bytes), 0, "posix_memalign tx");
+            assert_eq!(posix_memalign(&mut rx_host, 4096, rx_bytes), 0, "posix_memalign rx");
+            std::ptr::write_bytes(tx_host as *mut u8, 0, tx_bytes);
+            std::ptr::write_bytes(rx_host as *mut u8, 0, rx_bytes);
+        }
+
+        // Register the exact same pages with BOTH CUDA (RTX 4080) and HIP (Radeon 8060S)!
+        cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid set_dev");
+        cuda_check(unsafe { fc_host_register_mapped(tx_host, tx_bytes) }, "cudaHostRegister tx");
+        cuda_check(unsafe { fc_host_register_mapped(rx_host, rx_bytes) }, "cudaHostRegister rx");
+
+        let mut tx_hip_dev: *mut c_void = std::ptr::null_mut();
+        let mut rx_hip_dev: *mut c_void = std::ptr::null_mut();
+        hip_check(unsafe { fhc_register_shared(tx_host, tx_bytes, &mut tx_hip_dev) }, "hipHostRegister tx");
+        hip_check(unsafe { fhc_register_shared(rx_host, rx_bytes, &mut rx_hip_dev) }, "hipHostRegister rx");
+
+        let hot_ids_dev = DevBuf::alloc(cuda_dev, total_slots * 4);
+        let tx_dev = DevBuf::alloc(cuda_dev, tx_bytes);
+        let cold_out_dev = DevBuf::alloc(cuda_dev, max_batch * embd * 4);
+        let mut ev_tx: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_event_create(&mut ev_tx) }, "hybrid ev_tx");
+
+        println!(
+            "Hybrid Dual-Vendor Bridge READY: shared zero-copy TX={:.1} KiB + RX={:.1} KiB (CUDA dev {} <-> HIP Radeon 8060S)",
+            tx_bytes as f64 / 1024.0,
+            rx_bytes as f64 / 1024.0,
+            cuda_dev,
+        );
+
+        Self {
+            cuda_dev,
+            tx_host,
+            tx_hip_dev,
+            tx_bytes,
+            rx_host,
+            rx_hip_dev,
+            rx_bytes,
+            hot_ids_dev,
+            tx_dev,
+            cold_out_dev,
+            ev_tx,
+            hot_hits: AtomicU64::new(0),
+            cold_hits: AtomicU64::new(0),
+            zero_cold_layers: AtomicU64::new(0),
+            total_layers: AtomicU64::new(0),
+            ns_ev_tx: AtomicU64::new(0),
+            ns_hip_cold: AtomicU64::new(0),
+            ns_cuda_enq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn tx_offsets(m: usize, top_k: usize) -> (usize, usize, usize) {
+        let total_slots = m * top_k;
+        let off_cids = 64usize;
+        let off_cwts = off_cids + align64(total_slots * 4);
+        let off_qx = off_cwts + align64(total_slots * 4);
+        (off_cids, off_cwts, off_qx)
+    }
+
+    pub fn copy_cold_out_h2d(&self, m: usize, embd: usize, stream: *mut c_void) {
+        let bytes = m * embd * 4;
+        cuda_check(
+            unsafe { fc_memcpy_h2d_async(self.cold_out_dev.ptr, self.rx_host, bytes, stream) },
+            "hybrid cold_out h2d",
+        );
+    }
+
+    pub fn reset_stats(&self) {
+        self.hot_hits.store(0, Ordering::Relaxed);
+        self.cold_hits.store(0, Ordering::Relaxed);
+        self.zero_cold_layers.store(0, Ordering::Relaxed);
+        self.total_layers.store(0, Ordering::Relaxed);
+    }
+
+    pub fn print_stats(&self, tag: &str) {
+        let h = self.hot_hits.load(Ordering::Relaxed);
+        let c = self.cold_hits.load(Ordering::Relaxed);
+        let tot = h + c;
+        let zl = self.zero_cold_layers.load(Ordering::Relaxed);
+        let tl = self.total_layers.load(Ordering::Relaxed);
+        if tot > 0 {
+            let steps = (tl as f64 / 40.0).max(1.0);
+            let ms_ev = self.ns_ev_tx.load(Ordering::Relaxed) as f64 / 1e6 / steps;
+            let ms_hip = self.ns_hip_cold.load(Ordering::Relaxed) as f64 / 1e6 / steps;
+            let ms_enq = self.ns_cuda_enq.load(Ordering::Relaxed) as f64 / 1e6 / steps;
+            println!(
+                "[Hybrid {tag}] Hot-Expert Hit Rate = {:.1}% ({h}/{tot}) | Zero-Cold Layers = {:.1}% ({zl}/{tl}) | per-40L: ev_tx={:.2}ms hip_cold={:.2}ms cuda_enq={:.2}ms",
+                100.0 * (h as f64) / (tot as f64),
+                if tl > 0 { 100.0 * (zl as f64) / (tl as f64) } else { 0.0 },
+                ms_ev, ms_hip, ms_enq,
+            );
+        }
+    }
+}
+
+impl Drop for HybridBridge {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ev_tx.is_null() { let _ = fc_event_destroy(self.ev_tx); }
+            let _ = fhc_unregister_shared(self.tx_host);
+            let _ = fhc_unregister_shared(self.rx_host);
+            let _ = fc_set_device(self.cuda_dev);
+            let _ = fc_host_unregister(self.tx_host);
+            let _ = fc_host_unregister(self.rx_host);
+            free(self.tx_host);
+            free(self.rx_host);
+        }
+    }
+}
+
+/// Parse a 40-line expert hotness ranking file (each line: 256 expert IDs hottest-first).
+pub fn load_expert_profile(path: &Path, n_layer: usize, n_expert: usize) -> Result<Vec<Vec<usize>>> {
+    let txt = std::fs::read_to_string(path)?;
+    let mut orders = Vec::with_capacity(n_layer);
+    for (li, line) in txt.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let ids: Vec<usize> = trimmed
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<usize>())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        anyhow::ensure!(
+            ids.len() == n_expert,
+            "expert profile line {li} has {} entries, expected {n_expert}",
+            ids.len()
+        );
+        orders.push(ids);
+    }
+    anyhow::ensure!(
+        orders.len() == n_layer,
+        "expert profile has {} layers, expected {n_layer}",
+        orders.len()
+    );
+    Ok(orders)
+}
+
+/// Dump accumulated per-layer expert activation counts as a sorted 40x256 hotness profile
+/// and print theoretical hit-rate curves for different `n_hot` budgets!
+pub fn dump_expert_profile(
+    layers: &[crate::weights::LayerWeights],
+    cuda_dev: c_int,
+    path: &Path,
+) -> Result<()> {
+    let mut lines = Vec::with_capacity(layers.len() + 1);
+    lines.push("# Qwen4 per-layer expert hotness ranking (hottest first, 256 IDs/layer)".to_string());
+    let mut tot_all = 0u64;
+    let budgets = [96usize, 112, 120, 128, 144, 160, 192];
+    let mut budget_hits = vec![0u64; budgets.len()];
+
+    cuda_check(unsafe { fc_set_device(cuda_dev) }, "dump profile set_dev");
+    for lw in layers {
+        let hc = lw.hybrid_cold.as_ref().expect("hybrid_cold missing");
+        let hbuf = hc.expert_hist_cuda.as_ref().expect("expert_hist_cuda missing");
+        let mut counts = vec![0u32; 256];
+        cuda_check(
+            unsafe { fc_memcpy_d2h(counts.as_mut_ptr() as *mut c_void, hbuf.ptr, 256 * 4) },
+            "dump profile d2h",
+        );
+        let mut ranked: Vec<(usize, u32)> = counts.iter().enumerate().map(|(i, &c)| (i, c)).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let ltot: u64 = ranked.iter().map(|&(_, c)| c as u64).sum();
+        tot_all += ltot;
+        for (bi, &k) in budgets.iter().enumerate() {
+            let kh: u64 = ranked.iter().take(k).map(|&(_, c)| c as u64).sum();
+            budget_hits[bi] += kh;
+        }
+        let row = ranked.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(" ");
+        lines.push(row);
+    }
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    println!("Saved expert hotness profile to {} ({tot_all} total expert activations):", path.display());
+    if tot_all > 0 {
+        for (bi, &k) in budgets.iter().enumerate() {
+            println!(
+                "  Top-{k:3}/256 ({:4.1}% VRAM) -> {:5.1}% activation hit rate",
+                100.0 * k as f64 / 256.0,
+                100.0 * budget_hits[bi] as f64 / tot_all as f64,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Partition one layer's 256 routed experts into `n_hot` on CUDA (RTX 4080) and `256 - n_hot` on HIP (8060S).
+pub fn split_and_upload_layer_experts(
+    gguf: &GgufModel,
+    il: usize,
+    n_expert: usize,
+    n_hot: usize,
+    order_opt: Option<&[usize]>,
+    cuda_dev: c_int,
+    enable_profile: bool,
+) -> Result<(GpuTensor, GpuTensor, GpuTensor, HybridLayerCold)> {
+    let n_hot = n_hot.min(n_expert);
+    let n_cold = n_expert - n_hot;
+
+    let default_order: Vec<usize> = (0..n_expert).collect();
+    let order = order_opt.unwrap_or(&default_order);
+    let mut expert_map = vec![0i32; n_expert];
+    let mut hot_list = Vec::with_capacity(n_hot);
+    let mut cold_list = Vec::with_capacity(n_cold);
+    for (rank, &eid) in order.iter().enumerate() {
+        if rank < n_hot {
+            expert_map[eid] = rank as i32;
+            hot_list.push(eid);
+        } else {
+            let cslot = rank - n_hot;
+            expert_map[eid] = -((cslot as i32) + 1);
+            cold_list.push(eid);
+        }
+    }
+
+    let split_one = |suffix: &str| -> Result<(GpuTensor, HipDevBuf)> {
+        let name = format!("blk.{il}.{suffix}");
+        let (info, raw) = gguf.tensor_bytes(&name)?;
+        assert_eq!(raw.len() % n_expert, 0, "{name} byte length not divisible by {n_expert}");
+        let bpe = raw.len() / n_expert;
+
+        let mut hot_bytes = Vec::with_capacity(n_hot * bpe);
+        for &eid in &hot_list {
+            hot_bytes.extend_from_slice(&raw[eid * bpe..(eid + 1) * bpe]);
+        }
+        let mut cold_bytes = Vec::with_capacity(n_cold * bpe);
+        for &eid in &cold_list {
+            cold_bytes.extend_from_slice(&raw[eid * bpe..(eid + 1) * bpe]);
+        }
+
+        let hot_buf = if hot_bytes.is_empty() {
+            DevBuf::alloc(cuda_dev, 64)
+        } else {
+            DevBuf::upload(cuda_dev, &hot_bytes)
+        };
+        let cold_buf = HipDevBuf::upload(&cold_bytes);
+        Ok((GpuTensor { buf: hot_buf, dtype: info.dtype }, cold_buf))
+    };
+
+    let (hot_gate, cold_gate) = split_one("ffn_gate_exps.weight")?;
+    let (hot_up, cold_up) = split_one("ffn_up_exps.weight")?;
+    let (hot_down, cold_down) = split_one("ffn_down_exps.weight")?;
+
+    let map_bytes = unsafe { std::slice::from_raw_parts(expert_map.as_ptr() as *const u8, n_expert * 4) };
+    let expert_map_cuda = DevBuf::upload(cuda_dev, map_bytes);
+    let expert_hist_cuda = if enable_profile {
+        Some(DevBuf::alloc_zero(cuda_dev, n_expert * 4))
+    } else {
+        None
+    };
+
+    let cold = HybridLayerCold {
+        gate_exps: cold_gate,
+        up_exps: cold_up,
+        down_exps: cold_down,
+        expert_map_cuda,
+        expert_hist_cuda,
+        n_hot,
+        n_cold,
+    };
+    Ok((hot_gate, hot_up, hot_down, cold))
+}

@@ -71,6 +71,8 @@ pub struct LayerWeights {
     pub ffn_gate_shexp: GpuTensor,
     pub ffn_up_shexp: GpuTensor,
     pub ffn_down_shexp: GpuTensor,
+    #[cfg(feature = "hybrid")]
+    pub hybrid_cold: Option<crate::hybrid::HybridLayerCold>,
 }
 
 pub struct ModelWeights {
@@ -202,6 +204,8 @@ impl ModelWeights {
                 ffn_gate_shexp,
                 ffn_up_shexp,
                 ffn_down_shexp,
+                #[cfg(feature = "hybrid")]
+                hybrid_cold: None,
             });
         }
 
@@ -221,6 +225,183 @@ impl ModelWeights {
         Ok(Self {
             stage0_dev,
             stage1_dev,
+            split_layer,
+            tok_embd,
+            layers,
+            output_hc_norm,
+            output_hc_down,
+            output_hc_up,
+            output,
+        })
+    }
+
+    #[cfg(feature = "hybrid")]
+    pub fn load_hybrid(
+        gguf: &GgufModel,
+        hp: &Qwen4HParams,
+        split_layer: usize,
+        max_ctx: usize,
+        kv_q8: bool,
+        hot_experts_req: usize,
+        profile_path: Option<&std::path::Path>,
+        enable_profile: bool,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let dev: c_int = 0; // RTX 4080 (CUDA GPU 0)
+        let mut cuda_dense_bytes = 0usize;
+
+        let tok_embd = GpuTensor::load(gguf, "token_embd.weight", dev)?;
+        cuda_dense_bytes += tok_embd.buf.bytes;
+
+        // First load all dense spine + shared experts + output onto RTX 4080
+        let mut partial_layers = Vec::with_capacity(hp.n_layer);
+        let mut total_routed_bytes = 0usize;
+        for il in 0..hp.n_layer {
+            let p = format!("blk.{il}");
+            let mut load_t = |suffix: &str| -> Result<GpuTensor> {
+                let t = GpuTensor::load(gguf, &format!("{p}.{suffix}"), dev)?;
+                cuda_dense_bytes += t.buf.bytes;
+                Ok(t)
+            };
+            let hc_attn_norm = load_t("hc_attn_norm.weight")?;
+            let hc_attn_down_inject = load_t("hc_attn_down_inject.weight")?;
+            let hc_attn_up = load_t("hc_attn_up.weight")?;
+            let hc_ffn_norm = load_t("hc_ffn_norm.weight")?;
+            let hc_ffn_down_inject = load_t("hc_ffn_down_inject.weight")?;
+            let hc_ffn_up = load_t("hc_ffn_up.weight")?;
+            let ple = if hp.ple_layer == Some(il) {
+                Some(PleLayerWeights {
+                    ple_key: load_t("ple_key.weight")?,
+                    ple_value: load_t("ple_value.weight")?,
+                    ple_norm_key: load_t("ple_norm_key.weight")?,
+                    ple_norm_query: load_t("ple_norm_query.weight")?,
+                    ple_norm_conv: load_t("ple_norm_conv.weight")?,
+                    ple_conv1d: load_t("ple_conv1d.weight")?,
+                })
+            } else {
+                None
+            };
+            let mixer = if hp.is_recr[il] {
+                MixerWeights::Gdn(GdnWeights {
+                    attn_qkv_gate: load_t("attn_qkv_gate.weight")?,
+                    ssm_beta_alpha: load_t("ssm_beta_alpha.weight")?,
+                    ssm_conv1d: load_t("ssm_conv1d.weight")?,
+                    ssm_dt: load_t("ssm_dt.bias")?,
+                    ssm_a: load_t("ssm_a")?,
+                    ssm_norm: load_t("ssm_norm.weight")?,
+                    ssm_out: load_t("ssm_out.weight")?,
+                })
+            } else {
+                MixerWeights::FullAttn(FullAttnWeights {
+                    attn_q: load_t("attn_q.weight")?,
+                    attn_k: load_t("attn_k.weight")?,
+                    attn_v: load_t("attn_v.weight")?,
+                    attn_output: load_t("attn_output.weight")?,
+                    attn_q_norm: load_t("attn_q_norm.weight")?,
+                    attn_k_norm: load_t("attn_k_norm.weight")?,
+                })
+            };
+            let ffn_gate_inp = load_t("ffn_gate_inp.weight")?;
+            let ffn_gate_inp_shexp = load_t("ffn_gate_inp_shexp.weight")?;
+            let ffn_gate_shexp = load_t("ffn_gate_shexp.weight")?;
+            let ffn_up_shexp = load_t("ffn_up_shexp.weight")?;
+            let ffn_down_shexp = load_t("ffn_down_shexp.weight")?;
+
+            for sfx in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                let (_, sl) = gguf.tensor_bytes(&format!("{p}.{sfx}"))?;
+                total_routed_bytes += sl.len();
+            }
+
+            partial_layers.push((
+                hc_attn_norm, hc_attn_down_inject, hc_attn_up,
+                hc_ffn_norm, hc_ffn_down_inject, hc_ffn_up,
+                ple, mixer, ffn_gate_inp,
+                ffn_gate_inp_shexp, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp,
+            ));
+        }
+
+        let output_hc_norm = GpuTensor::load(gguf, "output_hc_norm.weight", dev)?;
+        let output_hc_down = GpuTensor::load(gguf, "output_hc_down.weight", dev)?;
+        let output_hc_up = GpuTensor::load(gguf, "output_hc_up.weight", dev)?;
+        let output = GpuTensor::load(gguf, "output.weight", dev)?;
+        cuda_dense_bytes += output_hc_norm.buf.bytes + output_hc_down.buf.bytes + output_hc_up.buf.bytes + output.buf.bytes;
+
+        // Compute exact hot-expert budget from live free RTX 4080 VRAM!
+        let n_hot = if hot_experts_req > 0 {
+            hot_experts_req.min(hp.n_expert)
+        } else {
+            let mut free_b = 0usize;
+            let mut total_b = 0usize;
+            cuda_check(unsafe { crate::hybrid::fc_mem_info(dev, &mut free_b, &mut total_b) }, "fc_mem_info");
+            let n_full = hp.is_recr.iter().filter(|&&r| !r).count();
+            let kv_row_b = if kv_q8 { 272 } else { hp.head_dim * 2 };
+            let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b;
+            let reserve = 1_100 * 1024 * 1024; // DFlash2 (~550MiB) + scratch/GDN/verify (~400MiB) + 600MiB headroom
+            let avail = free_b.saturating_sub(kv_total + reserve);
+            let bytes_per_slot = (total_routed_bytes / hp.n_expert).max(1);
+            (avail / bytes_per_slot).min(hp.n_expert)
+        };
+
+        let profile_orders = if let Some(pp) = profile_path {
+            Some(crate::hybrid::load_expert_profile(pp, hp.n_layer, hp.n_expert)?)
+        } else {
+            None
+        };
+
+        // Initialize HIP cold worker before uploading cold experts
+        crate::hybrid::hip_check(
+            unsafe { crate::hybrid::fhc_init(256, hp.n_embd as c_int, hp.n_ff_exp as c_int, hp.n_expert_used as c_int) },
+            "fhc_init weights",
+        );
+
+        let mut layers = Vec::with_capacity(hp.n_layer);
+        let mut hot_exp_bytes = 0usize;
+        let mut cold_exp_bytes = 0usize;
+        for (il, part) in partial_layers.into_iter().enumerate() {
+            let order_ref = profile_orders.as_ref().map(|v| v[il].as_slice());
+            let (ffn_gate_exps, ffn_up_exps, ffn_down_exps, cold) =
+                crate::hybrid::split_and_upload_layer_experts(
+                    gguf, il, hp.n_expert, n_hot, order_ref, dev, enable_profile,
+                )?;
+            hot_exp_bytes += ffn_gate_exps.buf.bytes + ffn_up_exps.buf.bytes + ffn_down_exps.buf.bytes;
+            cold_exp_bytes += cold.gate_exps.bytes + cold.up_exps.bytes + cold.down_exps.bytes;
+            layers.push(LayerWeights {
+                dev,
+                hc_attn_norm: part.0,
+                hc_attn_down_inject: part.1,
+                hc_attn_up: part.2,
+                hc_ffn_norm: part.3,
+                hc_ffn_down_inject: part.4,
+                hc_ffn_up: part.5,
+                ple: part.6,
+                mixer: part.7,
+                ffn_gate_inp: part.8,
+                ffn_gate_exps,
+                ffn_up_exps,
+                ffn_down_exps,
+                ffn_gate_inp_shexp: part.9,
+                ffn_gate_shexp: part.10,
+                ffn_up_shexp: part.11,
+                ffn_down_shexp: part.12,
+                hybrid_cold: Some(cold),
+            });
+        }
+
+        println!(
+            "Loaded HYBRID weights in {:.2}s: RTX 4080 (CUDA 0) = {:.2} GiB (spine {:.2} + {}/{} hot exps {:.2}) | Radeon 8060S (HIP 0) = {:.2} GiB ({}/{} cold exps){}",
+            t0.elapsed().as_secs_f64(),
+            (cuda_dense_bytes + hot_exp_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+            cuda_dense_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            n_hot, hp.n_expert,
+            hot_exp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            cold_exp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            hp.n_expert - n_hot, hp.n_expert,
+            if profile_orders.is_some() { " [PROFILED HOTNESS]" } else { " [CONTIGUOUS 0..N]" },
+        );
+
+        Ok(Self {
+            stage0_dev: dev,
+            stage1_dev: dev,
             split_layer,
             tok_embd,
             layers,

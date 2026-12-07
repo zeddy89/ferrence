@@ -217,6 +217,8 @@ pub struct Qwen4Engine<'a> {
     pub max_ctx: usize,
     pub kv_q8: bool,
     pub verify: Option<VerifyRollbackBufs>,
+    #[cfg(feature = "hybrid")]
+    pub hybrid: Option<crate::hybrid::HybridBridge>,
 }
 
 impl<'a> Drop for Qwen4Engine<'a> {
@@ -252,6 +254,52 @@ impl<'a> Qwen4Engine<'a> {
         kv_q8: bool,
     ) -> Result<Self> {
         let weights = ModelWeights::load(gguf, &hp, split_layer, reverse_stages)?;
+        Self::new_with_weights(
+            gguf, hp, weights, split_layer, max_ctx, max_batch, use_graphs, use_l2_persist, kv_q8,
+            #[cfg(feature = "hybrid")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "hybrid")]
+    pub fn new_hybrid(
+        gguf: &'a GgufModel,
+        hp: Qwen4HParams,
+        split_layer: usize,
+        max_ctx: usize,
+        max_batch: usize,
+        use_l2_persist: bool,
+        kv_q8: bool,
+        hot_experts: usize,
+        profile_path: Option<&std::path::Path>,
+        enable_profile: bool,
+    ) -> Result<Self> {
+        let weights = ModelWeights::load_hybrid(
+            gguf, &hp, split_layer, max_ctx, kv_q8, hot_experts, profile_path, enable_profile,
+        )?;
+        let bridge = crate::hybrid::HybridBridge::new(
+            weights.stage0_dev, max_batch, hp.n_embd, hp.n_ff_exp, hp.n_expert_used,
+        );
+        // Target engine cannot use CUDA Graphs because each layer synchronizes CUDA <-> HIP;
+        // DFlash2 drafter still runs 100% natively on RTX 4080 with its own Draft CUDA Graph!
+        Self::new_with_weights(
+            gguf, hp, weights, split_layer, max_ctx, max_batch, false, use_l2_persist, kv_q8, Some(bridge),
+        )
+    }
+
+    fn new_with_weights(
+        gguf: &'a GgufModel,
+        hp: Qwen4HParams,
+        weights: ModelWeights,
+        split_layer: usize,
+        max_ctx: usize,
+        max_batch: usize,
+        use_graphs: bool,
+        use_l2_persist: bool,
+        kv_q8: bool,
+        #[cfg(feature = "hybrid")]
+        hybrid: Option<crate::hybrid::HybridBridge>,
+    ) -> Result<Self> {
         cuda_check(unsafe { fc_init_scratch(weights.stage0_dev) }, "init_scratch s0");
         cuda_check(unsafe { fc_init_scratch(weights.stage1_dev) }, "init_scratch s1");
         let s0 = StageScratch::new(weights.stage0_dev, &hp, max_batch, false);
@@ -362,6 +410,8 @@ impl<'a> Qwen4Engine<'a> {
             max_ctx,
             kv_q8,
             verify: None,
+            #[cfg(feature = "hybrid")]
+            hybrid,
         };
 
         if use_graphs {
@@ -400,6 +450,7 @@ impl<'a> Qwen4Engine<'a> {
             Self::run_layer_inner(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), 1, 0, true, None, skip_in, next_w,
+                #[cfg(feature = "hybrid")] None,
             );
         }
         let same_dev = self.weights.stage0_dev == self.weights.stage1_dev;
@@ -432,6 +483,7 @@ impl<'a> Qwen4Engine<'a> {
             Self::run_layer_inner(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, 1, 0, true, None, skip_in, next_w,
+                #[cfg(feature = "hybrid")] None,
             );
         }
         Self::run_hc_mix(
@@ -650,6 +702,8 @@ impl<'a> Qwen4Engine<'a> {
         gdn_rec: Option<GdnVerifyRec>,
         skip_attn_norm: bool,
         next_hc_norm: Option<*const f32>,
+        #[cfg(feature = "hybrid")]
+        hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
         let embd = hp.n_embd as c_int;
         let hc = hp.hc as c_int;
@@ -883,6 +937,118 @@ impl<'a> Qwen4Engine<'a> {
             && inter == 512;
         unsafe {
             let nxt_w = next_hc_norm.unwrap_or(std::ptr::null());
+            #[cfg(feature = "hybrid")]
+            if let (Some(ref hc_cold), Some(br)) = (&lw.hybrid_cold, hybrid) {
+                use std::sync::atomic::Ordering;
+                let hist_ptr = hc_cold.expert_hist_cuda.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr as *mut u32);
+                if can_pf_moe {
+                    cuda_check(fc_blas_gemm(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "hyb_pf_router");
+                    cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "hyb_pf_q_cur");
+                    cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "hyb_pf_topk");
+                } else {
+                    cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "hyb_router");
+                    cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "hyb_q_cur");
+                    cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "hyb_topk");
+                }
+                cuda_check(crate::hybrid::fc_moe_split_pack_tx(
+                    s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                    hc_cold.expert_map_cuda.as_i32(), s.qx_cur.ptr,
+                    br.hot_ids_dev.as_i32_mut(), br.tx_dev.ptr, br.tx_host,
+                    hist_ptr, m, top_k, embd / 32, br.ev_tx, s.stream,
+                ), "hyb_split_pack_tx");
+
+                let t_enq0 = std::time::Instant::now();
+                // Enqueue RTX 4080 hot experts + shared experts immediately so 4080 has ZERO bubble!
+                if can_pf_moe {
+                    cuda_check(fc_blas_dense_gate_up_swiglu(
+                        lw.ffn_gate_shexp.ptr(), lw.ffn_gate_shexp.dt(),
+                        lw.ffn_up_shexp.ptr(), lw.ffn_up_shexp.dt(),
+                        s.cur.as_f32(), s.shexp_h.as_f32_mut(),
+                        m, shexp_inter, embd, s.stream,
+                    ), "hyb_pf_shexp_gu");
+                    cuda_check(fc_blas_gemm(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "hyb_pf_shexp_dn");
+                    cuda_check(crate::hybrid::fc_moe_prefill_hot_only(
+                        lw.ffn_gate_exps.ptr(), g_dt,
+                        lw.ffn_up_exps.ptr(), u_dt,
+                        lw.ffn_down_exps.ptr(), d_dt,
+                        s.cur.as_f32(), s.qx_cur.ptr, br.hot_ids_dev.as_i32(), s.expert_wts.as_f32(),
+                        s.block_out.as_f32_mut(), m, top_k, embd, inter, embd, s.stream,
+                    ), "hyb_pf_hot");
+                } else {
+                    cuda_check(fc_moe_gate_up_swiglu_q8_1(
+                        lw.ffn_gate_exps.ptr(), g_dt,
+                        lw.ffn_up_exps.ptr(), u_dt,
+                        s.qx_cur.ptr, s.cur.as_f32(), br.hot_ids_dev.as_i32(), s.moe_h.as_f32_mut(), s.qh_moe.ptr,
+                        m, top_k, inter, embd, s.stream,
+                    ), "hyb_hot_gu");
+                    cuda_check(fc_dense_gate_up_swiglu_q8_1(
+                        lw.ffn_gate_shexp.ptr(), lw.ffn_gate_shexp.dt(),
+                        lw.ffn_up_shexp.ptr(), lw.ffn_up_shexp.dt(),
+                        s.qx_cur.ptr, s.cur.as_f32(), s.shexp_h.as_f32_mut(),
+                        m, shexp_inter, embd, s.stream,
+                    ), "hyb_shexp_gu");
+                    cuda_check(fc_gemv(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "hyb_shexp_dn");
+                    cuda_check(crate::hybrid::fc_moe_down_hot_only_q8_1(
+                        lw.ffn_down_exps.ptr(), d_dt,
+                        s.qh_moe.ptr, s.moe_h.as_f32(), br.hot_ids_dev.as_i32(), s.expert_wts.as_f32(),
+                        s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
+                        s.shexp_scalar.as_f32_mut(), s.block_out.as_f32_mut(),
+                        m, top_k, embd, inter, embd, s.stream,
+                    ), "hyb_hot_dn");
+                }
+
+                br.ns_cuda_enq.fetch_add(t_enq0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                // Wait for TB5 D2H completion while 4080 is already executing hot experts, then fire 8060S cold experts in parallel!
+                let t_ev0 = std::time::Instant::now();
+                cuda_check(crate::hybrid::fc_event_sync(br.ev_tx), "hyb_ev_tx");
+                br.ns_ev_tx.fetch_add(t_ev0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let n_cold = std::ptr::read_volatile(br.tx_host as *const i32) as usize;
+                let total_slots = (m as usize) * (top_k as usize);
+                br.cold_hits.fetch_add(n_cold as u64, Ordering::Relaxed);
+                br.hot_hits.fetch_add(total_slots.saturating_sub(n_cold) as u64, Ordering::Relaxed);
+                br.total_layers.fetch_add(1, Ordering::Relaxed);
+
+                let cold_ptr = if n_cold > 0 {
+                    let t_h0 = std::time::Instant::now();
+                    let (off_cids, off_cwts, off_qx) = crate::hybrid::HybridBridge::tx_offsets(m as usize, top_k as usize);
+                    let base = br.tx_hip_dev as *const u8;
+                    crate::hybrid::hip_check(crate::hybrid::fhc_moe_cold_run_async(
+                        hc_cold.gate_exps.ptr, g_dt,
+                        hc_cold.up_exps.ptr, u_dt,
+                        hc_cold.down_exps.ptr, d_dt,
+                        base.add(off_qx) as *const c_void,
+                        base.add(off_cids) as *const i32,
+                        base.add(off_cwts) as *const f32,
+                        br.rx_hip_dev as *mut f32,
+                        m, top_k, n_cold as c_int, embd, inter, embd,
+                    ), "fhc_moe_cold_run_async");
+                    crate::hybrid::hip_check(crate::hybrid::fhc_sync(), "fhc_sync");
+                    br.ns_hip_cold.fetch_add(t_h0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    br.copy_cold_out_h2d(m as usize, hp.n_embd, s.stream);
+                    br.cold_out_dev.as_f32()
+                } else {
+                    br.zero_cold_layers.fetch_add(1, Ordering::Relaxed);
+                    std::ptr::null()
+                };
+
+                if can_pf_moe {
+                    cuda_check(crate::hybrid::fc_pf_add_cold_shexp_hc_combine_norm(
+                        s.block_out.as_f32_mut(), cold_ptr,
+                        s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
+                        s.res_hc.as_f32_mut(), s.inject.as_f32(),
+                        nxt_w, s.xn.as_f32_mut(),
+                        m, embd, hc, hp.rms_eps, s.stream,
+                    ), "hyb_pf_combine");
+                } else {
+                    cuda_check(crate::hybrid::fc_add_cold_and_hc_combine_norm_q8_1(
+                        s.block_out.as_f32_mut(), cold_ptr,
+                        s.res_hc.as_f32_mut(), s.inject.as_f32(),
+                        nxt_w, s.xn.as_f32_mut(), s.qx_xn.ptr,
+                        m, embd, hc, hp.rms_eps, s.stream,
+                    ), "hyb_combine");
+                }
+                return;
+            }
             if can_pf_moe {
                 cuda_check(fc_blas_gemm(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "blas_moe_router");
                 cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "moe_router_topk");
@@ -1017,6 +1183,7 @@ impl<'a> Qwen4Engine<'a> {
             Self::run_layer_inner(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w,
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
         }
 
@@ -1044,6 +1211,7 @@ impl<'a> Qwen4Engine<'a> {
             Self::run_layer_inner(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, None, skip_in, next_w,
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
         }
 
@@ -1231,6 +1399,7 @@ impl<'a> Qwen4Engine<'a> {
                 Self::run_layer_inner(
                     &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                     self.ple_conv_state.as_ref(), m_i, 0, true, rec, skip_in, next_w,
+                    #[cfg(feature = "hybrid")] None,
                 );
                 if self.hp.ple_layer == Some(il) {
                     if let Some(ref psv) = vb.ple_saved_normed {
@@ -1290,6 +1459,7 @@ impl<'a> Qwen4Engine<'a> {
                 Self::run_layer_inner(
                     &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                     None, m_i, 0, true, rec, skip_in, next_w,
+                    #[cfg(feature = "hybrid")] None,
                 );
             }
             Self::run_hc_mix(
@@ -1429,6 +1599,7 @@ impl<'a> Qwen4Engine<'a> {
             Self::run_layer_inner(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, rec, skip_in, next_w,
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
             if snapshot_and_record && self.hp.ple_layer == Some(il) {
                 if let Some(ref psv) = vb.ple_saved_normed {
@@ -1483,6 +1654,7 @@ impl<'a> Qwen4Engine<'a> {
             Self::run_layer_inner(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, rec, skip_in, next_w,
+                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
             );
         }
 

@@ -3,6 +3,8 @@ mod dflash;
 mod engine;
 mod ffi;
 mod gguf;
+#[cfg(feature = "hybrid")]
+mod hybrid;
 mod ple;
 mod server;
 mod tokenizer;
@@ -93,6 +95,15 @@ struct Args {
     /// Served model IDs reported by GET /v1/models (repeatable; defaults to qwen4-35b-a3b)
     #[arg(long = "served-model-name")]
     served_model_names: Vec<String>,
+    /// Hybrid mode: hot experts per layer on RTX 4080 (0 = auto-size from live free VRAM)
+    #[arg(long, default_value_t = 0)]
+    hot_experts: usize,
+    /// Hybrid mode: path to per-layer expert hotness ranking profile file
+    #[arg(long)]
+    expert_profile: Option<PathBuf>,
+    /// Hybrid mode: record expert routing histograms and dump hotness profile on exit
+    #[arg(long)]
+    dump_expert_profile: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -141,7 +152,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let (split_layer, reverse_stages) = if args.dflash.is_some() && !args.reverse_stages && args.split_layer == 23 {
+    let (split_layer, _reverse_stages) = if args.dflash.is_some() && !args.reverse_stages && args.split_layer == 23 {
         (20, true) // Keep all 5 DFlash2 tap layers [20,24,28,32,36] + output.weight + DFlash2 on RTX 5080!
     } else {
         (args.split_layer, args.reverse_stages)
@@ -151,7 +162,14 @@ fn main() -> Result<()> {
         "f16" | "fp16" => false,
         other => anyhow::bail!("Unsupported --kv-quant {other} (expected f16 or q8)"),
     };
-    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, reverse_stages, kv_q8)?;
+    #[cfg(feature = "hybrid")]
+    let mut eng = engine::Qwen4Engine::new_hybrid(
+        &gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch,
+        !args.no_l2_persist, kv_q8, args.hot_experts,
+        args.expert_profile.as_deref(), args.dump_expert_profile.is_some(),
+    )?;
+    #[cfg(not(feature = "hybrid"))]
+    let mut eng = engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, _reverse_stages, kv_q8)?;
     if let Some(ref addr) = args.serve {
         if let Some(ref df_path) = args.dflash {
             let mut df = dflash::DFlash2Drafter::load(df_path, &gguf, eng.weights.stage1_dev, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
@@ -179,6 +197,8 @@ fn main() -> Result<()> {
         times.sort_by(|a, b| a.total_cmp(b));
         println!("M=8 TARGET VERIFY BENCH: median={:.2} ms (min={:.2}, max={:.2}) -> 4.5-tok/step ceiling = {:.1} tok/s!",
             times[times.len()/2], times[0], times[times.len()-1], 4500.0 / times[times.len()/2]);
+        #[cfg(feature = "hybrid")]
+        if let Some(ref br) = eng.hybrid { br.print_stats("bench-m8"); }
         return Ok(());
     }
 
@@ -314,6 +334,13 @@ fn main() -> Result<()> {
             sorted.sort_by(|a, b| a.total_cmp(b));
             println!("DFLASH2 BENCH SUMMARY ({} reps): median={:.2} tok/s, min={:.2}, max={:.2}", sorted.len(), sorted[sorted.len()/2], sorted[0], sorted[sorted.len()-1]);
         }
+        #[cfg(feature = "hybrid")]
+        {
+            if let Some(ref br) = eng.hybrid { br.print_stats("dflash2"); }
+            if let Some(ref dp) = args.dump_expert_profile {
+                hybrid::dump_expert_profile(&eng.weights.layers, eng.weights.stage0_dev, dp)?;
+            }
+        }
         return Ok(());
     }
 
@@ -370,6 +397,13 @@ fn main() -> Result<()> {
         sorted.sort_by(|a, b| a.total_cmp(b));
         let med = sorted[sorted.len() / 2];
         println!("BENCH SUMMARY ({} reps): median={:.2} tok/s, min={:.2}, max={:.2}", sorted.len(), med, sorted[0], sorted[sorted.len()-1]);
+    }
+    #[cfg(feature = "hybrid")]
+    {
+        if let Some(ref br) = eng.hybrid { br.print_stats("decode"); }
+        if let Some(ref dp) = args.dump_expert_profile {
+            hybrid::dump_expert_profile(&eng.weights.layers, eng.weights.stage0_dev, dp)?;
+        }
     }
     Ok(())
 }

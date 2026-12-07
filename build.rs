@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let use_hip = env::var("CARGO_FEATURE_HIP").is_ok();
+    let use_hybrid = env::var("CARGO_FEATURE_HYBRID").is_ok();
 
     println!("cargo:rerun-if-changed=cuda/ferrence_cuda.h");
     println!("cargo:rerun-if-changed=cuda/prefill_blas_impl.cuh");
@@ -113,5 +114,36 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=cudart");
         println!("cargo:rustc-link-lib=dylib=cublas");
         println!("cargo:rustc-link-lib=dylib=stdc++");
+
+        if use_hybrid {
+            let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
+            let hip_arch = env::var("HIP_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
+            println!("cargo:rerun-if-changed=hip/cold_moe.hip");
+            println!("cargo:rerun-if-changed=hip/prefill_wmma.cuh");
+            println!("cargo:rerun-if-changed=hip/quant_common.cuh");
+            println!("cargo:rerun-if-changed=hip/hip_compat.h");
+            let cold_obj = out_dir.join("cold_moe.o");
+            let status = Command::new(&hipcc)
+                .args([
+                    "-O3", "-std=c++17", "-ffast-math", "-fPIC", "-Wno-unused-value",
+                    "-Icuda", "-Ihip",
+                    &format!("--offload-arch={hip_arch}"),
+                    "-c", "hip/cold_moe.hip",
+                    "-o", cold_obj.to_str().unwrap(),
+                ])
+                .status()
+                .expect("failed to invoke hipcc for hip/cold_moe.hip");
+            assert!(status.success(), "hipcc failed compiling hip/cold_moe.hip");
+            let cold_lib = out_dir.join("libferrence_hip_cold.a");
+            let status = Command::new("ar")
+                .args(["rcs", cold_lib.to_str().unwrap(), cold_obj.to_str().unwrap()])
+                .status()
+                .expect("ar failed for cold_moe");
+            assert!(status.success(), "ar failed for libferrence_hip_cold.a");
+            println!("cargo:rustc-link-search=native=/usr/lib64");
+            println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+            println!("cargo:rustc-link-lib=static=ferrence_hip_cold");
+            println!("cargo:rustc-link-lib=dylib=amdhip64");
+        }
     }
 }
