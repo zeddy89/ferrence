@@ -1621,11 +1621,12 @@ mod tests {
     #[test]
     fn test_cold_moe_bf16_decode_verify_and_prefill_e2e() {
         let _hip_guard = HIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut br = HybridBridge::new(0, 32, 64, 64, 2);
-        let n_exp = 4usize;
-        let n_dim = 64usize;
-        let inter = 64usize;
-        let k_dim = 64usize;
+        // Test real Qwen4 BF16 dimensions (K=2048, inter=512, N=2048) exercising vectorized uint4+LDS kernels!
+        let mut br = HybridBridge::new(0, 32, 2048, 512, 2);
+        let n_exp = 3usize;
+        let n_dim = 2048usize;
+        let inter = 512usize;
+        let k_dim = 2048usize;
         let top_k = 2usize;
 
         let f32_to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
@@ -1742,7 +1743,7 @@ mod tests {
                     max_err = max_err.max((got[t * n_dim + j] - ref_y[j]).abs());
                 }
             }
-            assert!(max_err < 1e-4, "BF16 cold MoE mismatch at M={m}: max_err={max_err}");
+            assert!(max_err < 1e-3, "BF16 cold MoE mismatch at M={m}: max_err={max_err}");
         }
         let _ = &mut br;
     }

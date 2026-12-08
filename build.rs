@@ -13,8 +13,15 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/dflash_attn_flash.cuh");
     println!("cargo:rerun-if-changed=cuda/topk_sample.cuh");
 
+    let default_rocm_lib = PathBuf::from("/opt/rocm/lib");
+    let default_hipcc = if PathBuf::from("/opt/rocm/bin/hipcc").exists() {
+        "/opt/rocm/bin/hipcc"
+    } else {
+        "hipcc"
+    };
+
     if use_hip {
-        let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
+        let hipcc = env::var("HIPCC").unwrap_or_else(|_| default_hipcc.to_string());
         let hip_arch = env::var("HIP_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
         let hip_files = [
             "hip/probe.hip",
@@ -60,8 +67,11 @@ fn main() {
         assert!(status.success(), "ar failed");
 
         println!("cargo:rustc-link-search=native={}", out_dir.display());
+        if default_rocm_lib.exists() {
+            println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/rocm/lib");
+        }
         println!("cargo:rustc-link-search=native=/usr/lib64");
-        println!("cargo:rustc-link-search=native=/opt/rocm/lib");
         println!("cargo:rustc-link-lib=static=ferrence_hip");
         println!("cargo:rustc-link-lib=dylib=amdhip64");
         println!("cargo:rustc-link-lib=dylib=hipblas");
@@ -116,7 +126,7 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=stdc++");
 
         if use_hybrid {
-            let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
+            let hipcc = env::var("HIPCC").unwrap_or_else(|_| default_hipcc.to_string());
             let hip_arch = env::var("HIP_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
             println!("cargo:rerun-if-changed=hip/cold_moe.hip");
             println!("cargo:rerun-if-changed=hip/prefill_wmma.cuh");
@@ -143,8 +153,11 @@ fn main() {
                 .status()
                 .expect("ar failed for cold_moe");
             assert!(status.success(), "ar failed for libferrence_hip_cold.a");
+            if default_rocm_lib.exists() {
+                println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+                println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/rocm/lib");
+            }
             println!("cargo:rustc-link-search=native=/usr/lib64");
-            println!("cargo:rustc-link-search=native=/opt/rocm/lib");
             println!("cargo:rustc-link-lib=static=ferrence_hip_cold");
             println!("cargo:rustc-link-lib=dylib=amdhip64");
         }

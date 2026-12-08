@@ -947,6 +947,442 @@ __global__ void k_quantize_q8_1_xsum16_active(
 
 // Sum ONLY active cold slots (cold_ids[tok*top_k + k] >= 0) directly into zero-copy out_cold[M, N]
 
+
+// Helper: dot 8 BF16s (packed in uint4) with 8 floats from bank-conflict-free LDS
+static __device__ __forceinline__ float fhc_dot_bf16x8(const uint4 wv, const float* __restrict__ xp) {
+    float sum = 0.0f;
+    sum = fmaf(__uint_as_float(wv.x << 16),          xp[0], sum);
+    sum = fmaf(__uint_as_float(wv.x & 0xFFFF0000u),  xp[1], sum);
+    sum = fmaf(__uint_as_float(wv.y << 16),          xp[2], sum);
+    sum = fmaf(__uint_as_float(wv.y & 0xFFFF0000u),  xp[3], sum);
+    sum = fmaf(__uint_as_float(wv.z << 16),          xp[4], sum);
+    sum = fmaf(__uint_as_float(wv.z & 0xFFFF0000u),  xp[5], sum);
+    sum = fmaf(__uint_as_float(wv.w << 16),          xp[6], sum);
+    sum = fmaf(__uint_as_float(wv.w & 0xFFFF0000u),  xp[7], sum);
+    return sum;
+}
+
+// Helper: dot 8 BF16s (uint4) with 8 signed int8s (int2), returning unscaled sum (caller multiplies once by dx!)
+static __device__ __forceinline__ float fhc_dot_bf16x8_i8x8(const uint4 wv, const int2 q8) {
+    const int q0 = q8.x;
+    const int q1 = q8.y;
+    float sum = 0.0f;
+    sum = fmaf(__uint_as_float(wv.x << 16),          (float)(int8_t)(q0 & 0xFF),         sum);
+    sum = fmaf(__uint_as_float(wv.x & 0xFFFF0000u),  (float)(int8_t)((q0 >> 8) & 0xFF), sum);
+    sum = fmaf(__uint_as_float(wv.y << 16),          (float)(int8_t)((q0 >> 16) & 0xFF),sum);
+    sum = fmaf(__uint_as_float(wv.y & 0xFFFF0000u),  (float)(int8_t)(q0 >> 24),         sum);
+    sum = fmaf(__uint_as_float(wv.z << 16),          (float)(int8_t)(q1 & 0xFF),         sum);
+    sum = fmaf(__uint_as_float(wv.z & 0xFFFF0000u),  (float)(int8_t)((q1 >> 8) & 0xFF), sum);
+    sum = fmaf(__uint_as_float(wv.w << 16),          (float)(int8_t)((q1 >> 16) & 0xFF),sum);
+    sum = fmaf(__uint_as_float(wv.w & 0xFFFF0000u),  (float)(int8_t)(q1 >> 24),         sum);
+    return sum;
+}
+
+// Fast RDNA 3.5 BF16 cold MoE gate+up+SwiGLU (M <= 8, K==2048 or K<=2560 & K%256==0, inter%16==0):
+// - ONE single __syncthreads() in the entire kernel! Stages all cnt x nb_q8 Q8_1 blocks in 18 KB LDS.
+// - 4 rows/warp (16 rows/CTA, grid=(inter/16, max_u)) -> 16x LDS activation reuse!
+// - Double-buffered 128-bit uint4 weight loads + factored dx * dot(bf16x8, int8x8)!
+__global__ void k_moe_gate_up_grouped_bf16_vec(
+    const uint8_t* __restrict__ W_gate, size_t gate_row_bytes,
+    const uint8_t* __restrict__ W_up,   size_t up_row_bytes,
+    const FcBlockQ8_1* __restrict__ qx,
+    const MoeGroupMeta* __restrict__ gm,
+    float* __restrict__ h_out,
+    int top_k, int inter, int K
+) {
+    const int u = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 32 + lane;
+
+    __shared__ int s_n_unique, s_exp_id, s_cnt;
+    __shared__ uint8_t s_toks[8];
+    __shared__ uint8_t s_slots[8];
+    __shared__ FcBlockQ8_1 s_qx[8][80]; // supports up to K=2560 (80 blocks * 36 B * 8 = 23 KB LDS)
+
+    if (tid == 0) {
+        s_n_unique = gm->n_unique;
+        if (u < s_n_unique) {
+            s_exp_id = gm->exp_id[u];
+            s_cnt    = (int)gm->count[u];
+        } else {
+            s_exp_id = -1;
+            s_cnt    = 0;
+        }
+    }
+    __syncthreads();
+    if (u >= s_n_unique || s_exp_id < 0 || s_cnt <= 0) return;
+    const int exp_id = s_exp_id;
+    const int cnt    = s_cnt;
+    if (tid < cnt) {
+        s_toks[tid]  = gm->toks[u][tid];
+        s_slots[tid] = gm->slots[u][tid];
+    }
+    __syncthreads();
+
+    const int nb_q8 = K >> 5;
+    // Cooperatively load ALL cnt x nb_q8 Q8_1 blocks ONCE into LDS (36 B = 9 int32s per block)
+    const int n_i32 = nb_q8 * 9;
+    for (int c = 0; c < cnt; ++c) {
+        const int* src = (const int*)(qx + (size_t)s_toks[c] * nb_q8);
+        int* dst = (int*)s_qx[c];
+        for (int k = tid; k < n_i32; k += 128) dst[k] = src[k];
+    }
+    __syncthreads(); // LAST BARRIER IN THE ENTIRE KERNEL!
+
+    const int j0 = blockIdx.x * 16 + wid * 4;
+    if (j0 >= inter) return;
+
+    const size_t base_r0 = (size_t)exp_id * inter + j0;
+    const uint8_t* wg0 = W_gate + base_r0 * gate_row_bytes;
+    const uint8_t* wg1 = wg0 + gate_row_bytes;
+    const uint8_t* wg2 = wg1 + gate_row_bytes;
+    const uint8_t* wg3 = wg2 + gate_row_bytes;
+    const uint8_t* wu0 = W_up + base_r0 * up_row_bytes;
+    const uint8_t* wu1 = wu0 + up_row_bytes;
+    const uint8_t* wu2 = wu1 + up_row_bytes;
+    const uint8_t* wu3 = wu2 + up_row_bytes;
+
+    const int blk_in_tile = lane >> 2;      // 0..7
+    const int sub_off     = (lane & 3) * 8; // 0, 8, 16, 24
+    const size_t lane_boff = (size_t)lane * 16;
+
+    if (cnt == 1) {
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        for (int b0 = 0; b0 < nb_q8; b0 += 8) {
+            const size_t boff = (size_t)b0 * 64 + lane_boff;
+            const uint4 g0 = *(const uint4*)(wg0 + boff);
+            const uint4 g1 = *(const uint4*)(wg1 + boff);
+            const uint4 g2 = *(const uint4*)(wg2 + boff);
+            const uint4 g3 = *(const uint4*)(wg3 + boff);
+            const uint4 u0 = *(const uint4*)(wu0 + boff);
+            const uint4 u1 = *(const uint4*)(wu1 + boff);
+            const uint4 u2 = *(const uint4*)(wu2 + boff);
+            const uint4 u3 = *(const uint4*)(wu3 + boff);
+            const FcBlockQ8_1& xb = s_qx[0][b0 + blk_in_tile];
+            const float dx = __low2float(xb.ds);
+            const int2 q8 = *(const int2*)(&xb.qs[sub_off]);
+            ag0 = fmaf(dx, fhc_dot_bf16x8_i8x8(g0, q8), ag0);
+            ag1 = fmaf(dx, fhc_dot_bf16x8_i8x8(g1, q8), ag1);
+            ag2 = fmaf(dx, fhc_dot_bf16x8_i8x8(g2, q8), ag2);
+            ag3 = fmaf(dx, fhc_dot_bf16x8_i8x8(g3, q8), ag3);
+            au0 = fmaf(dx, fhc_dot_bf16x8_i8x8(u0, q8), au0);
+            au1 = fmaf(dx, fhc_dot_bf16x8_i8x8(u1, q8), au1);
+            au2 = fmaf(dx, fhc_dot_bf16x8_i8x8(u2, q8), au2);
+            au3 = fmaf(dx, fhc_dot_bf16x8_i8x8(u3, q8), au3);
+        }
+        ag0 = fc_warp_sum(ag0); au0 = fc_warp_sum(au0);
+        ag1 = fc_warp_sum(ag1); au1 = fc_warp_sum(au1);
+        ag2 = fc_warp_sum(ag2); au2 = fc_warp_sum(au2);
+        ag3 = fc_warp_sum(ag3); au3 = fc_warp_sum(au3);
+        if (lane == 0) {
+            float* dst = h_out + ((size_t)s_toks[0] * top_k + (int)s_slots[0]) * inter + j0;
+            dst[0] = fc_silu(ag0) * au0;
+            dst[1] = fc_silu(ag1) * au1;
+            dst[2] = fc_silu(ag2) * au2;
+            dst[3] = fc_silu(ag3) * au3;
+        }
+        return;
+    }
+
+    // General cnt = 2..8: 2 rows per pass (2 passes for 4 rows) -> 0 VGPR spills in LLVM 24
+    // while keeping cnt==1 4-row path and static LDS 100% intact!
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint8_t* pwg0 = (pass == 0) ? wg0 : wg2;
+        const uint8_t* pwg1 = (pass == 0) ? wg1 : wg3;
+        const uint8_t* pwu0 = (pass == 0) ? wu0 : wu2;
+        const uint8_t* pwu1 = (pass == 0) ? wu1 : wu3;
+        float ag0[8], au0[8], ag1[8], au1[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            ag0[c] = 0.0f; au0[c] = 0.0f; ag1[c] = 0.0f; au1[c] = 0.0f;
+        }
+        for (int b0 = 0; b0 < nb_q8; b0 += 8) {
+            const size_t boff = (size_t)b0 * 64 + lane_boff;
+            const uint4 g0 = *(const uint4*)(pwg0 + boff);
+            const uint4 g1 = *(const uint4*)(pwg1 + boff);
+            const uint4 u0 = *(const uint4*)(pwu0 + boff);
+            const uint4 u1 = *(const uint4*)(pwu1 + boff);
+            for (int c = 0; c < cnt; ++c) {
+                const FcBlockQ8_1& xb = s_qx[c][b0 + blk_in_tile];
+                const float dx = __low2float(xb.ds);
+                const int2 q8 = *(const int2*)(&xb.qs[sub_off]);
+                ag0[c] = fmaf(dx, fhc_dot_bf16x8_i8x8(g0, q8), ag0[c]);
+                ag1[c] = fmaf(dx, fhc_dot_bf16x8_i8x8(g1, q8), ag1[c]);
+                au0[c] = fmaf(dx, fhc_dot_bf16x8_i8x8(u0, q8), au0[c]);
+                au1[c] = fmaf(dx, fhc_dot_bf16x8_i8x8(u1, q8), au1[c]);
+            }
+        }
+        const int r_off = pass * 2;
+        for (int c = 0; c < cnt; ++c) {
+            const float g0v = fc_warp_sum(ag0[c]), u0v = fc_warp_sum(au0[c]);
+            const float g1v = fc_warp_sum(ag1[c]), u1v = fc_warp_sum(au1[c]);
+            if (lane == 0) {
+                float* dst = h_out + ((size_t)s_toks[c] * top_k + (int)s_slots[c]) * inter + j0 + r_off;
+                dst[0] = fc_silu(g0v) * u0v;
+                dst[1] = fc_silu(g1v) * u1v;
+            }
+        }
+    }
+}
+
+// Fast RDNA 3.5 BF16 cold MoE down projection (M <= 8, inter == 512, N%16==0):
+// - Stages ALL cnt x 512 FP32 activations ONCE in bank-conflict-free LDS (18 KB)
+// - 4 rows/warp (16 rows/CTA, grid=(N/16, max_u)), ENTIRE 512-BF16 row in 2 uint4 loads!
+__global__ void k_moe_down_grouped_512_bf16_vec(
+    const uint8_t* __restrict__ W_down, size_t down_row_bytes,
+    const float* __restrict__ h_in,
+    const float* __restrict__ cold_wts,
+    const MoeGroupMeta* __restrict__ gm,
+    float* __restrict__ tmp_out,
+    int top_k, int N
+) {
+    const int u = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 32 + lane;
+
+    __shared__ int s_n_unique, s_exp_id, s_cnt;
+    __shared__ int s_flat_ts[8];
+    __shared__ float s_wts[8];
+    __shared__ float s_h[8][512]; // 16 KB LDS, coalesced float4 loads!
+
+    if (tid == 0) {
+        s_n_unique = gm->n_unique;
+        if (u < s_n_unique) {
+            s_exp_id = gm->exp_id[u];
+            s_cnt    = (int)gm->count[u];
+        } else {
+            s_exp_id = -1;
+            s_cnt    = 0;
+        }
+    }
+    __syncthreads();
+    if (u >= s_n_unique || s_exp_id < 0 || s_cnt <= 0) return;
+    const int exp_id = s_exp_id;
+    const int cnt    = s_cnt;
+    if (tid < cnt) {
+        const int t = (int)gm->toks[u][tid];
+        const int sl = (int)gm->slots[u][tid];
+        s_flat_ts[tid] = t * top_k + sl;
+        s_wts[tid]     = cold_wts[(size_t)t * top_k + sl];
+    }
+    __syncthreads();
+
+    // Load ALL cnt * 512 exact FP32 activations ONCE into LDS using vectorized float4!
+    const int total_h4 = cnt * 128;
+    for (int idx = tid; idx < total_h4; idx += 128) {
+        const int c = idx >> 7;
+        const int o4 = idx & 127;
+        ((float4*)s_h[c])[o4] = ((const float4*)(h_in + (size_t)s_flat_ts[c] * 512))[o4];
+    }
+    __syncthreads();
+
+    const int j0 = blockIdx.x * 16 + wid * 4;
+    if (j0 >= N) return;
+    const uint8_t* w0 = W_down + ((size_t)exp_id * N + j0) * down_row_bytes;
+    const uint8_t* w1 = w0 + down_row_bytes;
+    const uint8_t* w2 = w1 + down_row_bytes;
+    const uint8_t* w3 = w2 + down_row_bytes;
+    const size_t lo_off = (size_t)lane * 16;
+    const size_t hi_off = 512 + lo_off;
+
+    // Issue all 8 128-bit weight loads (4 rows x 2 halves = 4 KB/warp) up front!
+    const uint4 r0_lo = *(const uint4*)(w0 + lo_off);
+    const uint4 r0_hi = *(const uint4*)(w0 + hi_off);
+    const uint4 r1_lo = *(const uint4*)(w1 + lo_off);
+    const uint4 r1_hi = *(const uint4*)(w1 + hi_off);
+    const uint4 r2_lo = *(const uint4*)(w2 + lo_off);
+    const uint4 r2_hi = *(const uint4*)(w2 + hi_off);
+    const uint4 r3_lo = *(const uint4*)(w3 + lo_off);
+    const uint4 r3_hi = *(const uint4*)(w3 + hi_off);
+
+    for (int c = 0; c < cnt; ++c) {
+        const float4 x0a = *(const float4*)(&s_h[c][lane * 8 + 0]);
+        const float4 x0b = *(const float4*)(&s_h[c][lane * 8 + 4]);
+        const float4 x1a = *(const float4*)(&s_h[c][256 + lane * 8 + 0]);
+        const float4 x1b = *(const float4*)(&s_h[c][256 + lane * 8 + 4]);
+        float hp0[8] = { x0a.x, x0a.y, x0a.z, x0a.w, x0b.x, x0b.y, x0b.z, x0b.w };
+        float hp1[8] = { x1a.x, x1a.y, x1a.z, x1a.w, x1b.x, x1b.y, x1b.z, x1b.w };
+        float a0 = fhc_dot_bf16x8(r0_lo, hp0) + fhc_dot_bf16x8(r0_hi, hp1);
+        float a1 = fhc_dot_bf16x8(r1_lo, hp0) + fhc_dot_bf16x8(r1_hi, hp1);
+        float a2 = fhc_dot_bf16x8(r2_lo, hp0) + fhc_dot_bf16x8(r2_hi, hp1);
+        float a3 = fhc_dot_bf16x8(r3_lo, hp0) + fhc_dot_bf16x8(r3_hi, hp1);
+        a0 = fc_warp_sum(a0);
+        a1 = fc_warp_sum(a1);
+        a2 = fc_warp_sum(a2);
+        a3 = fc_warp_sum(a3);
+        if (lane == 0) {
+            const float w = s_wts[c];
+            float* dst = tmp_out + (size_t)s_flat_ts[c] * N + j0;
+            dst[0] = w * a0;
+            dst[1] = w * a1;
+            dst[2] = w * a2;
+            dst[3] = w * a3;
+        }
+    }
+}
+
+// Fast vectorized RDNA 3.5 BF16 prefill gate+up+SwiGLU (M = 9..256, K%256==0, inter%8==0)
+__global__ void k_pf_moe_gu_bf16_vec(
+    const uint8_t* __restrict__ W_gate, size_t gate_row_bytes,
+    const uint8_t* __restrict__ W_up,   size_t up_row_bytes,
+    const FcBlockQ8_1* __restrict__ qx,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    float* __restrict__ h_sorted,
+    int inter, int K
+) {
+    const int e = blockIdx.y;
+    const int cnt = exp_cnt[e];
+    if (cnt <= 0) return;
+
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 32 + lane;
+    const int j0   = (blockIdx.x * 4 + wid) * 2;
+    const int off  = exp_off[e];
+    const int nb_q8 = K >> 5;
+    const size_t base_r0 = (size_t)e * inter + j0;
+    const uint8_t* wg0 = W_gate + base_r0 * gate_row_bytes;
+    const uint8_t* wu0 = W_up   + base_r0 * up_row_bytes;
+    const uint8_t* wg1 = wg0 + gate_row_bytes;
+    const uint8_t* wu1 = wu0 + up_row_bytes;
+    const bool valid = (j0 < inter);
+
+    __shared__ int s_toks[8];
+    __shared__ float s_x[8][288];
+
+    for (int p0 = 0; p0 < cnt; p0 += 8) {
+        const int n_t = (cnt - p0 < 8) ? (cnt - p0) : 8;
+        if (tid < n_t) s_toks[tid] = sorted_tok[off + p0 + tid];
+        __syncthreads();
+
+        float ag0[8], au0[8], ag1[8], au1[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) { ag0[c] = 0.0f; au0[c] = 0.0f; ag1[c] = 0.0f; au1[c] = 0.0f; }
+
+        const int total_elems = n_t * 256;
+        for (int b0 = 0; b0 < nb_q8; b0 += 8) {
+            for (int idx = tid; idx < total_elems; idx += 128) {
+                const int c = idx >> 8;
+                const int o = idx & 255;
+                const FcBlockQ8_1& xb = qx[(size_t)s_toks[c] * nb_q8 + b0 + (o >> 5)];
+                s_x[c][(o >> 3) * 9 + (o & 7)] = __low2float(xb.ds) * (float)xb.qs[o & 31];
+            }
+            __syncthreads();
+            if (valid) {
+                const size_t boff = (size_t)b0 * 64 + (size_t)lane * 16;
+                const uint4 g0 = *(const uint4*)(wg0 + boff);
+                const uint4 u0 = *(const uint4*)(wu0 + boff);
+                const uint4 g1 = *(const uint4*)(wg1 + boff);
+                const uint4 u1 = *(const uint4*)(wu1 + boff);
+                for (int c = 0; c < n_t; ++c) {
+                    const float* xp = &s_x[c][lane * 9];
+                    ag0[c] += fhc_dot_bf16x8(g0, xp);
+                    au0[c] += fhc_dot_bf16x8(u0, xp);
+                    ag1[c] += fhc_dot_bf16x8(g1, xp);
+                    au1[c] += fhc_dot_bf16x8(u1, xp);
+                }
+            }
+            __syncthreads();
+        }
+        if (valid) {
+            for (int c = 0; c < n_t; ++c) {
+                const float g0v = fc_warp_sum(ag0[c]);
+                const float u0v = fc_warp_sum(au0[c]);
+                const float g1v = fc_warp_sum(ag1[c]);
+                const float u1v = fc_warp_sum(au1[c]);
+                if (lane == 0) {
+                    float* dst = h_sorted + (size_t)(off + p0 + c) * inter + j0;
+                    dst[0] = fc_silu(g0v) * u0v;
+                    dst[1] = fc_silu(g1v) * u1v;
+                }
+            }
+        }
+    }
+}
+
+// Fast vectorized RDNA 3.5 BF16 prefill down projection (M = 9..256, inter == 512, N%16==0)
+__global__ void k_pf_moe_dn_512_bf16_vec(
+    const uint8_t* __restrict__ W_down, size_t down_row_bytes,
+    const float* __restrict__ h_sorted,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    const float* __restrict__ sorted_wt,
+    float* __restrict__ out_hip,
+    int N
+) {
+    const int e = blockIdx.y;
+    const int cnt = exp_cnt[e];
+    if (cnt <= 0) return;
+
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 32 + lane;
+    const int j0   = blockIdx.x * 16 + wid * 4;
+    if (j0 >= N) return;
+    const int off  = exp_off[e];
+
+    const uint8_t* w0 = W_down + ((size_t)e * N + j0) * down_row_bytes;
+    const uint8_t* w1 = w0 + down_row_bytes;
+    const uint8_t* w2 = w1 + down_row_bytes;
+    const uint8_t* w3 = w2 + down_row_bytes;
+    const size_t lo_off = (size_t)lane * 16;
+    const size_t hi_off = 512 + lo_off;
+
+    // Read 4 rows of W_down ONCE for ALL cnt tokens of expert e!
+    const uint4 r0_lo = *(const uint4*)(w0 + lo_off);
+    const uint4 r0_hi = *(const uint4*)(w0 + hi_off);
+    const uint4 r1_lo = *(const uint4*)(w1 + lo_off);
+    const uint4 r1_hi = *(const uint4*)(w1 + hi_off);
+    const uint4 r2_lo = *(const uint4*)(w2 + lo_off);
+    const uint4 r2_hi = *(const uint4*)(w2 + hi_off);
+    const uint4 r3_lo = *(const uint4*)(w3 + lo_off);
+    const uint4 r3_hi = *(const uint4*)(w3 + hi_off);
+
+    __shared__ int s_toks[8];
+    __shared__ float s_wts[8];
+    __shared__ float s_h[8][2][288];
+
+    for (int p0 = 0; p0 < cnt; p0 += 8) {
+        const int n_t = (cnt - p0 < 8) ? (cnt - p0) : 8;
+        if (tid < n_t) {
+            s_toks[tid] = sorted_tok[off + p0 + tid];
+            s_wts[tid]  = sorted_wt[off + p0 + tid];
+        }
+        const int total_h = n_t * 512;
+        for (int idx = tid; idx < total_h; idx += 128) {
+            const int c = idx >> 9;
+            const int o = idx & 511;
+            s_h[c][o >> 8][((o & 255) >> 3) * 9 + (o & 7)] = h_sorted[(size_t)(off + p0 + c) * 512 + o];
+        }
+        __syncthreads();
+
+        for (int c = 0; c < n_t; ++c) {
+            const float* hp0 = &s_h[c][0][lane * 9];
+            const float* hp1 = &s_h[c][1][lane * 9];
+            float a0 = fc_warp_sum(fhc_dot_bf16x8(r0_lo, hp0) + fhc_dot_bf16x8(r0_hi, hp1));
+            float a1 = fc_warp_sum(fhc_dot_bf16x8(r1_lo, hp0) + fhc_dot_bf16x8(r1_hi, hp1));
+            float a2 = fc_warp_sum(fhc_dot_bf16x8(r2_lo, hp0) + fhc_dot_bf16x8(r2_hi, hp1));
+            float a3 = fc_warp_sum(fhc_dot_bf16x8(r3_lo, hp0) + fhc_dot_bf16x8(r3_hi, hp1));
+            if (lane == 0) {
+                const int tok = s_toks[c];
+                const float w = s_wts[c];
+                float* dst = out_hip + (size_t)tok * N + j0;
+                atomicAdd(&dst[0], w * a0);
+                atomicAdd(&dst[1], w * a1);
+                atomicAdd(&dst[2], w * a2);
+                atomicAdd(&dst[3], w * a3);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Grouped BF16 cold MoE gate+up+SwiGLU for M <= 8 (reads BF16 rows ONCE across up to 8 tokens, 64B coalesced!)
 __global__ void k_moe_gate_up_grouped_bf16(
     const uint8_t* __restrict__ W_gate, size_t gate_row_bytes,
@@ -1561,10 +1997,18 @@ int fhc_moe_cold_run_async(
                 fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
             );
         } else if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16) {
-            fhc::k_moe_gate_up_grouped_bf16<<<g_gu, b_gu, 0, s>>>(
-                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
-            );
+            if ((K & 255) == 0 && K <= 2560 && (inter & 15) == 0) {
+                dim3 g_gu_v(inter / 16, max_u);
+                fhc::k_moe_gate_up_grouped_bf16_vec<<<g_gu_v, b_gu, 0, s>>>(
+                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+                );
+            } else {
+                fhc::k_moe_gate_up_grouped_bf16<<<g_gu, b_gu, 0, s>>>(
+                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+                );
+            }
         } else {
             return -2;
         }
@@ -1572,10 +2016,17 @@ int fhc_moe_cold_run_async(
 
         if (down_type == FC_TYPE_BF16) {
             dim3 b_dn(32, 4);
-            dim3 g_dn((N + 3) / 4, max_u);
-            fhc::k_moe_down_grouped_bf16<<<g_dn, b_dn, 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
-            );
+            if (inter == 512 && (N & 15) == 0) {
+                dim3 g_dn(N / 16, max_u);
+                fhc::k_moe_down_grouped_512_bf16_vec<<<g_dn, b_dn, 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+                );
+            } else {
+                dim3 g_dn((N + 3) / 4, max_u);
+                fhc::k_moe_down_grouped_bf16<<<g_dn, b_dn, 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+                );
+            }
         } else {
             const int nb_i = inter >> 5;
             fhc::k_quantize_q8_1_xsum16_active<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
@@ -1625,21 +2076,37 @@ int fhc_moe_cold_run_async(
         if ((rc = fhc_stage_sync_check(s, "prefill:build_csr", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
         if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && down_type == FC_TYPE_BF16) {
-            dim3 g_gu_bf((inter + 3) / 4, 512);
-            fhc::k_pf_moe_gu_bf16<<<g_gu_bf, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
-            );
+            if ((K & 255) == 0 && (inter & 7) == 0) {
+                dim3 g_gu_bf(inter / 8, 512);
+                fhc::k_pf_moe_gu_bf16_vec<<<g_gu_bf, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            } else {
+                dim3 g_gu_bf((inter + 3) / 4, 512);
+                fhc::k_pf_moe_gu_bf16<<<g_gu_bf, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            }
             if ((rc = fhc_stage_sync_check(s, "prefill:bf16_gu", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
             hipMemsetAsync(out_hip, 0, (size_t)M * N * sizeof(float), s);
             if ((rc = fhc_stage_sync_check(s, "prefill:memset_out", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
-            dim3 g_dn_bf((N + 3) / 4, 512);
-            fhc::k_pf_moe_dn_bf16<<<g_dn_bf, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.moe_h,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
-            );
+            if (inter == 512 && (N & 15) == 0) {
+                dim3 g_dn_bf(N / 16, 512);
+                fhc::k_pf_moe_dn_512_bf16_vec<<<g_dn_bf, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.moe_h,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N
+                );
+            } else {
+                dim3 g_dn_bf((N + 3) / 4, 512);
+                fhc::k_pf_moe_dn_bf16<<<g_dn_bf, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.moe_h,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
+                );
+            }
         } else {
             dim3 g_gu(inter / 64, 512);
             if (gate_type == FC_TYPE_Q4_K) {

@@ -460,10 +460,26 @@ static __device__ __forceinline__ float fc_warp_dot_row(
             acc += (d * (float)FC_KVALUES_IQ4NL[idx]) * x[(b << 5) + lane];
         }
     } else if (ggml_type == FC_TYPE_BF16) {
-        const uint16_t* w16 = (const uint16_t*)row;
-        for (int i = lane; i < K; i += 32) {
-            uint32_t bits = ((uint32_t)w16[i]) << 16;
-            acc += __uint_as_float(bits) * x[i];
+        if ((K & 7) == 0 && ((((uintptr_t)row) & 15) == 0) && ((((uintptr_t)x) & 15) == 0)) {
+            for (int k = lane * 8; k < K; k += 256) {
+                const uint4 wv = *(const uint4*)(row + (size_t)k * 2);
+                const float4 x0 = *(const float4*)(x + k);
+                const float4 x1 = *(const float4*)(x + k + 4);
+                acc = fmaf(__uint_as_float(wv.x << 16),         x0.x, acc);
+                acc = fmaf(__uint_as_float(wv.x & 0xFFFF0000u), x0.y, acc);
+                acc = fmaf(__uint_as_float(wv.y << 16),         x0.z, acc);
+                acc = fmaf(__uint_as_float(wv.y & 0xFFFF0000u), x0.w, acc);
+                acc = fmaf(__uint_as_float(wv.z << 16),         x1.x, acc);
+                acc = fmaf(__uint_as_float(wv.z & 0xFFFF0000u), x1.y, acc);
+                acc = fmaf(__uint_as_float(wv.w << 16),         x1.z, acc);
+                acc = fmaf(__uint_as_float(wv.w & 0xFFFF0000u), x1.w, acc);
+            }
+        } else {
+            const uint16_t* w16 = (const uint16_t*)row;
+            for (int i = lane; i < K; i += 32) {
+                uint32_t bits = ((uint32_t)w16[i]) << 16;
+                acc += __uint_as_float(bits) * x[i];
+            }
         }
     } else if (ggml_type == FC_TYPE_F16) {
         const __half* w16 = (const __half*)row;

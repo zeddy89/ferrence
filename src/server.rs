@@ -2339,24 +2339,66 @@ Connection: close
                 let vf_ms = t_vf0.elapsed().as_secs_f64() * 1000.0;
                 if runtime_adaptive_tms && (2..=8).contains(&m_use) && (dr_ms + vf_ms) < 200.0 {
                     let obs = dr_ms + vf_ms;
-                    verify_t_seen[m_use] += 1;
-                    if verify_t_seen[m_use] == 1 {
-                        // Scale all unseen M entries smoothly from first measured round so relative slopes stay realistic!
-                        let base_ref = crate::dflash::default_verify_t_ms();
-                        let scale = obs / base_ref[m_use].max(1.0);
-                        for k in 2..=8 {
-                            if verify_t_seen[k] == 0 {
-                                verify_t_ms[k] = base_ref[k] * scale;
+                    let base_ref = crate::dflash::default_verify_t_ms();
+                    // Cross-M plausibility check: find the fastest (warmest) scale already observed
+                    // across any M in 2..=8 so a single cold NVMe PLE page fault on seen==1 of a new M
+                    // can NEVER poison verify_t_ms[m_use..=8] and lock out larger M!
+                    let mut min_scale = f64::INFINITY;
+                    for k in 2..=8 {
+                        if verify_t_seen[k] >= 1 {
+                            let sc = verify_t_ms[k] / base_ref[k].max(1.0);
+                            if sc < min_scale {
+                                min_scale = sc;
                             }
                         }
-                        verify_t_ms[m_use] = obs;
-                    } else {
-                        verify_t_ms[m_use] = verify_t_ms[m_use] * 0.85 + obs * 0.15;
                     }
-                    // Enforce monotone non-decreasing T_MS[2..=8]
-                    for k in 3..=8 {
-                        if verify_t_ms[k] < verify_t_ms[k - 1] {
-                            verify_t_ms[k] = verify_t_ms[k - 1];
+                    let obs_scale = obs / base_ref[m_use].max(1.0);
+                    let is_cold_spike = min_scale.is_finite() && obs > base_ref[m_use] * min_scale * 1.85;
+                    if !is_cold_spike {
+                        verify_t_seen[m_use] += 1;
+                        let seen = verify_t_seen[m_use];
+                        // If this fresh clean observation is much faster than an earlier cold-start
+                        // seen<=2 entry at another M, purge that stale spike and re-anchor it cleanly.
+                        if !min_scale.is_finite() || obs_scale < min_scale {
+                            for k in 2..=8 {
+                                if k != m_use && verify_t_seen[k] <= 2 && verify_t_ms[k] > base_ref[k] * obs_scale * 1.85 {
+                                    verify_t_seen[k] = 0;
+                                    verify_t_ms[k] = base_ref[k] * obs_scale;
+                                }
+                            }
+                        }
+                        if seen == 1 {
+                            for k in 2..=8 {
+                                if verify_t_seen[k] == 0 {
+                                    verify_t_ms[k] = base_ref[k] * obs_scale;
+                                }
+                            }
+                            verify_t_ms[m_use] = obs;
+                        } else if seen <= 4 {
+                            if obs < verify_t_ms[m_use] {
+                                verify_t_ms[m_use] = obs;
+                                for k in 2..=8 {
+                                    if verify_t_seen[k] == 0 {
+                                        verify_t_ms[k] = base_ref[k] * obs_scale;
+                                    }
+                                }
+                            } else if obs <= verify_t_ms[m_use] * 1.45 {
+                                verify_t_ms[m_use] = verify_t_ms[m_use] * 0.7 + obs * 0.3;
+                            }
+                        } else if obs <= verify_t_ms[m_use] * 1.65 {
+                            let alpha = if obs < verify_t_ms[m_use] { 0.30 } else { 0.12 };
+                            verify_t_ms[m_use] = verify_t_ms[m_use] * (1.0 - alpha) + obs * alpha;
+                        }
+                        // Bidirectional monotone clamp anchored at freshly measured m_use
+                        for k in (2..m_use).rev() {
+                            if verify_t_ms[k] > verify_t_ms[k + 1] {
+                                verify_t_ms[k] = verify_t_ms[k + 1];
+                            }
+                        }
+                        for k in (m_use + 1)..=8 {
+                            if verify_t_ms[k] < verify_t_ms[k - 1] {
+                                verify_t_ms[k] = verify_t_ms[k - 1];
+                            }
                         }
                     }
                 }
