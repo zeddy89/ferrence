@@ -281,9 +281,10 @@ fn main() -> Result<()> {
                 let _ = std::io::stdout().flush();
             }
             let mut generated = Vec::with_capacity(args.max_tokens);
+            let mut utf8_dec = tokenizer::Utf8StreamDecoder::new();
             generated.push(next_tok);
             if rep == 0 {
-                print!("{}", tok.decode_token(next_tok));
+                print!("{}", utf8_dec.push_token(&tok, next_tok));
                 let _ = std::io::stdout().flush();
             }
 
@@ -340,7 +341,7 @@ fn main() -> Result<()> {
                     if generated.len() >= args.max_tokens { break; }
                     generated.push(t);
                     if rep == 0 {
-                        print!("{}", tok.decode_token(t));
+                        print!("{}", utf8_dec.push_token(&tok, t));
                         let _ = std::io::stdout().flush();
                     }
                     if t == hp.eos_token_id { hit_eos = true; break; }
@@ -348,7 +349,10 @@ fn main() -> Result<()> {
                 next_tok = target_next[n_commit - 1];
                 if hit_eos { break; }
             }
-            if rep == 0 { println!(); }
+            if rep == 0 {
+                print!("{}", utf8_dec.finish());
+                println!();
+            }
             let dec_s = t_dec.elapsed().as_secs_f64();
             let dec_toks = generated.len().saturating_sub(1);
             let tps = if dec_toks > 0 { dec_toks as f64 / dec_s } else { 0.0 };
@@ -412,11 +416,12 @@ fn main() -> Result<()> {
             let _ = std::io::stdout().flush();
         }
         let mut generated = Vec::with_capacity(args.max_tokens);
+        let mut utf8_dec = tokenizer::Utf8StreamDecoder::new();
         let t_dec = Instant::now();
         for step in 0..args.max_tokens {
             generated.push(next_tok);
             if rep == 0 {
-                print!("{}", tok.decode_token(next_tok));
+                print!("{}", utf8_dec.push_token(&tok, next_tok));
                 let _ = std::io::stdout().flush();
             }
             if next_tok == hp.eos_token_id {
@@ -427,7 +432,10 @@ fn main() -> Result<()> {
                 next_tok = nt;
             }
         }
-        if rep == 0 { println!(); }
+        if rep == 0 {
+            print!("{}", utf8_dec.finish());
+            println!();
+        }
         let dec_s = t_dec.elapsed().as_secs_f64();
         let dec_toks = generated.len().saturating_sub(1);
         let tps = if dec_toks > 0 { dec_toks as f64 / dec_s } else { 0.0 };

@@ -583,6 +583,7 @@ struct Slot1Session {
     t_req_total: Instant,
     t_dec: Instant,
     parser: Qwen4OutputParser,
+    utf8_dec: crate::tokenizer::Utf8StreamDecoder,
     raw_text: String,
     raw_comp_text: String,
     gen_count: usize,
@@ -601,7 +602,7 @@ impl Slot1Session {
             self.hit_eos = true;
             return false;
         }
-        let raw_piece = tok.decode_token(t);
+        let raw_piece = self.utf8_dec.push_token(tok, t);
         let (piece, stopped) = apply_stop_check(&mut self.raw_text, &raw_piece, &self.req.stops);
         self.gen_count += 1;
         if self.req.is_chat {
@@ -648,6 +649,37 @@ impl Slot1Session {
         tel: &TelemetryHandle,
         hist_prev: &mut Vec<u32>,
     ) -> usize {
+        let utf8_tail = self.utf8_dec.finish();
+        if !utf8_tail.is_empty() {
+            let (piece, _) = apply_stop_check(&mut self.raw_text, &utf8_tail, &self.req.stops);
+            if !piece.is_empty() {
+                if self.req.is_chat {
+                    let evs = self.parser.push(&piece);
+                    if self.req.is_stream && !self.client_disconnected && !evs.is_empty() {
+                        if !emit_stream_events(
+                            evs,
+                            &mut self.stream,
+                            &self.req_id,
+                            self.now,
+                            &self.req_model_name,
+                            &mut self.sent_role,
+                        ) {
+                            self.client_disconnected = true;
+                        }
+                    }
+                } else if self.req.is_stream && !self.client_disconnected {
+                    let chunk = json!({
+                        "id": self.req_id, "object": "text_completion", "created": self.now, "model": self.req_model_name,
+                        "choices": [{"index": 0, "text": piece, "finish_reason": Value::Null}]
+                    });
+                    if !write_sse_chunk(&mut self.stream, &chunk) {
+                        self.client_disconnected = true;
+                    }
+                } else {
+                    self.raw_comp_text.push_str(&piece);
+                }
+            }
+        }
         if self.req.is_chat {
             let tail_evs = self.parser.finish();
             if self.req.is_stream && !self.client_disconnected && !tail_evs.is_empty() {
@@ -1929,21 +1961,22 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         let mut last_hist_sample = Instant::now();
         let eos_id = eng.hp.eos_token_id;
 
-        let process_token = |t: i32,
-                                 gc: &mut usize,
-                                 st: &mut TcpStream,
-                                 parser: &mut Qwen4OutputParser,
-                                 raw_text: &mut String,
-                                 raw_comp_text: &mut String,
-                                 sent_role: &mut bool,
-                                 hit_eos: &mut bool,
-                                 disc: &mut bool|
+        let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::new();
+        let mut process_token = |t: i32,
+                                     gc: &mut usize,
+                                     st: &mut TcpStream,
+                                     parser: &mut Qwen4OutputParser,
+                                     raw_text: &mut String,
+                                     raw_comp_text: &mut String,
+                                     sent_role: &mut bool,
+                                     hit_eos: &mut bool,
+                                     disc: &mut bool|
          -> bool {
             if t == eos_id || t == 248046 || t == 248044 {
                 *hit_eos = true;
                 return false;
             }
-            let raw_piece = tok.decode_token(t);
+            let raw_piece = utf8_dec.push_token(tok, t);
             let (piece, stopped) = apply_stop_check(raw_text, &raw_piece, &req.stops);
             *gc += 1;
 
@@ -2115,6 +2148,7 @@ Connection: close
                                                     t_req_total: t_s1_tot,
                                                     t_dec: Instant::now(),
                                                     parser: parser1,
+                                                    utf8_dec: crate::tokenizer::Utf8StreamDecoder::new(),
                                                     raw_text: String::new(),
                                                     raw_comp_text: String::new(),
                                                     gen_count: 0,
@@ -2535,6 +2569,32 @@ Connection: close
                             format_hms(), short_id, gen_count, req.max_tokens, live_tps, hot_pct_now
                         );
                     }
+                }
+            }
+        }
+
+        // Flush any trailing incomplete UTF-8 bytes before parser finish
+        let utf8_tail = utf8_dec.finish();
+        if !utf8_tail.is_empty() {
+            let (piece, _) = apply_stop_check(&mut raw_text, &utf8_tail, &req.stops);
+            if !piece.is_empty() {
+                if req.is_chat {
+                    let evs = parser.push(&piece);
+                    if req.is_stream && !client_disconnected && !evs.is_empty() {
+                        if !emit_stream_events(evs, &mut stream, &req_id, now, &req_model_name, &mut sent_role) {
+                            client_disconnected = true;
+                        }
+                    }
+                } else if req.is_stream && !client_disconnected {
+                    let chunk = json!({
+                        "id": req_id, "object": "text_completion", "created": now, "model": req_model_name,
+                        "choices": [{"index": 0, "text": piece, "finish_reason": Value::Null}]
+                    });
+                    if !write_sse_chunk(&mut stream, &chunk) {
+                        client_disconnected = true;
+                    }
+                } else {
+                    raw_comp_text.push_str(&piece);
                 }
             }
         }
