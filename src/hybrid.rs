@@ -903,6 +903,7 @@ mod tests {
     use super::*;
     use crate::ffi::{fc_stream_create, fc_stream_destroy, fc_stream_sync};
     use crate::gguf::GgmlType;
+    static HIP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use crate::weights::{FullAttnWeights, GpuTensor, LayerWeights, MixerWeights};
     use std::sync::Mutex;
 
@@ -1269,6 +1270,7 @@ mod tests {
 
     #[test]
     fn test_rebalance_512_hip_verify_and_prefill_e2e() {
+        let _hip_guard = HIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Exercises real Qwen3.8-Flash-Next shapes (512 experts, 35 hot / 477 cold, K=2560, inter=640, top_k=10,
         // Q4_K gate/up + Q5_1 down) across BOTH HIP verify (M=8) and HIP WMMA prefill (M=32) after cross-half swaps!
         let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1556,6 +1558,7 @@ mod tests {
 
     #[test]
     fn test_dma_prefill_clears_tx_seq_high_word_for_zc_verify() {
+        let _hip_guard = HIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Regression test for dirty recycled VRAM in tx_dev[4..8] after model unload/reload:
         // fc_moe_split_pack_tx (M > 8) must clear all 8 header bytes so subsequent M <= 8
         // zero-copy spin-waits never observe a stale high sequence word.
@@ -1613,5 +1616,134 @@ mod tests {
         assert_eq!(hdr_after_zc & 0xFFFF_FFFF, 80);
 
         cuda_check(unsafe { fc_stream_destroy(stream) }, "tx_hdr stream_destroy");
+    }
+
+    #[test]
+    fn test_cold_moe_bf16_decode_verify_and_prefill_e2e() {
+        let _hip_guard = HIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut br = HybridBridge::new(0, 32, 64, 64, 2);
+        let n_exp = 4usize;
+        let n_dim = 64usize;
+        let inter = 64usize;
+        let k_dim = 64usize;
+        let top_k = 2usize;
+
+        let f32_to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                let b = (v.to_bits() >> 16) as u16;
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            out
+        };
+        let bf16_round = |v: f32| -> f32 { f32::from_bits(v.to_bits() & 0xFFFF_0000) };
+
+        let mut wg = vec![0.0f32; n_exp * inter * k_dim];
+        let mut wu = vec![0.0f32; n_exp * inter * k_dim];
+        let mut wd = vec![0.0f32; n_exp * n_dim * inter];
+        for (i, v) in wg.iter_mut().enumerate() { *v = bf16_round((((i * 17 + 3) % 29) as f32 - 14.0) * 0.03); }
+        for (i, v) in wu.iter_mut().enumerate() { *v = bf16_round((((i * 23 + 7) % 31) as f32 - 15.0) * 0.03); }
+        for (i, v) in wd.iter_mut().enumerate() { *v = bf16_round((((i * 13 + 5) % 23) as f32 - 11.0) * 0.03); }
+
+        let wg_hip = HipDevBuf::upload(&f32_to_bf16_bytes(&wg));
+        let wu_hip = HipDevBuf::upload(&f32_to_bf16_bytes(&wu));
+        let wd_hip = HipDevBuf::upload(&f32_to_bf16_bytes(&wd));
+
+        for &m in &[1usize, 6usize, 16usize] {
+            let (off_cids, off_cwts, off_qx) = HybridBridge::tx_offsets(m, top_k);
+            let mut cids = vec![0i32; m * top_k];
+            let mut cwts = vec![0.0f32; m * top_k];
+            for t in 0..m {
+                cids[t * top_k + 0] = (t % n_exp) as i32;
+                cids[t * top_k + 1] = if t % 3 == 0 { -1 } else { ((t + 1) % n_exp) as i32 };
+                cwts[t * top_k + 0] = 0.6;
+                cwts[t * top_k + 1] = 0.4;
+            }
+            let mut x_host = vec![0.0f32; m * k_dim];
+            for (i, v) in x_host.iter_mut().enumerate() {
+                *v = (((i * 11 + 1) % 19) as f32 - 9.0) * 0.1;
+            }
+            // Build exact Q8_1 blocks matching FcBlockQ8_1 (half2 ds, int8 qs[32])
+            let nb_k = k_dim / 32;
+            let mut qx_bytes = vec![0u8; m * nb_k * 36];
+            let mut x_deq = vec![0.0f32; m * k_dim];
+            for t in 0..m {
+                for b in 0..nb_k {
+                    let sl = &x_host[t * k_dim + b * 32 .. t * k_dim + (b + 1) * 32];
+                    let amax = sl.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                    let d = half::f16::from_f32(amax / 127.0);
+                    let df = d.to_f32();
+                    let inv = if df > 0.0 { 1.0 / df } else { 0.0 };
+                    let off = (t * nb_k + b) * 36;
+                    let mut sum_q = 0i32;
+                    for i in 0..32 {
+                        let q = (sl[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                        qx_bytes[off + 4 + i] = q as u8;
+                        sum_q += q as i32;
+                        x_deq[t * k_dim + b * 32 + i] = df * (q as f32);
+                    }
+                    let s_val = half::f16::from_f32(df * sum_q as f32);
+                    qx_bytes[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    qx_bytes[off + 2..off + 4].copy_from_slice(&s_val.to_le_bytes());
+                }
+            }
+
+            let n_cold = cids.iter().filter(|&&id| id >= 0).count() as c_int;
+            unsafe {
+                let tx = br.tx_host as *mut u8;
+                std::ptr::copy_nonoverlapping(cids.as_ptr() as *const u8, tx.add(off_cids), cids.len() * 4);
+                std::ptr::copy_nonoverlapping(cwts.as_ptr() as *const u8, tx.add(off_cwts), cwts.len() * 4);
+                std::ptr::copy_nonoverlapping(qx_bytes.as_ptr(), tx.add(off_qx), qx_bytes.len());
+                let base = br.tx_hip_dev as *const u8;
+                hip_check(fhc_moe_cold_run_async(
+                    wg_hip.ptr, GgmlType::Bf16 as c_int,
+                    wu_hip.ptr, GgmlType::Bf16 as c_int,
+                    wd_hip.ptr, GgmlType::Bf16 as c_int,
+                    base.add(off_qx) as *const c_void,
+                    base.add(off_cids) as *const i32,
+                    base.add(off_cwts) as *const f32,
+                    br.rx_hip_dev as *mut f32,
+                    m as c_int, top_k as c_int, n_cold,
+                    n_dim as c_int, inter as c_int, k_dim as c_int,
+                ), "bf16 cold run");
+                hip_check(fhc_sync(), "bf16 cold sync");
+            }
+            let got = unsafe { std::slice::from_raw_parts(br.rx_host as *const f32, m * n_dim) };
+
+            // Exact CPU reference
+            let mut max_err = 0.0f32;
+            for t in 0..m {
+                let mut ref_y = vec![0.0f32; n_dim];
+                for sl in 0..top_k {
+                    let e = cids[t * top_k + sl];
+                    if e < 0 { continue; }
+                    let e = e as usize;
+                    let w = cwts[t * top_k + sl];
+                    let mut h = vec![0.0f32; inter];
+                    for j in 0..inter {
+                        let mut g = 0.0f32;
+                        let mut u = 0.0f32;
+                        for k in 0..k_dim {
+                            let xv = x_deq[t * k_dim + k];
+                            g += wg[(e * inter + j) * k_dim + k] * xv;
+                            u += wu[(e * inter + j) * k_dim + k] * xv;
+                        }
+                        h[j] = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for j in 0..n_dim {
+                        let mut d = 0.0f32;
+                        for k in 0..inter {
+                            d += wd[(e * n_dim + j) * inter + k] * h[k];
+                        }
+                        ref_y[j] += w * d;
+                    }
+                }
+                for j in 0..n_dim {
+                    max_err = max_err.max((got[t * n_dim + j] - ref_y[j]).abs());
+                }
+            }
+            assert!(max_err < 1e-4, "BF16 cold MoE mismatch at M={m}: max_err={max_err}");
+        }
+        let _ = &mut br;
     }
 }

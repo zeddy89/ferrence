@@ -58,6 +58,20 @@
       "expert_profile": "/opt/ferrence/qwen4_hot_experts.txt",
       "adapt_gamma": 1.3,
       "mmproj": "/opt/gufo/models/qwen4-35b-a3b-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf"
+    },
+    {
+      "id": "qwen4-35b-a3b-bf16",
+      "aliases": [
+        "qwen4-35b-bf16",
+        "qwen4-bf16"
+      ],
+      "name": "Qwen4-35B-A3B (Full BF16)",
+      "model": "/opt/gufo/models/qwen4-35b-a3b-bf16/BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf",
+      "dflash": "/opt/gufo/models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+      "draft_vocab": 98304,
+      "expert_profile": "/opt/ferrence/qwen4_hot_experts.txt",
+      "adapt_gamma": 1.3,
+      "mmproj": "/opt/gufo/models/qwen4-35b-a3b-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf"
     }
   ]
 }

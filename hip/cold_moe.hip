@@ -28,6 +28,7 @@ static inline size_t row_bytes(int dtype, int K) {
         case FC_TYPE_Q5_K: return (size_t)(K / 256) * 176;
         case FC_TYPE_Q6_K: return (size_t)(K / 256) * 210;
         case FC_TYPE_Q8_0: return (size_t)(K / 32)  * 34;
+        case FC_TYPE_BF16: return (size_t)K * 2;
         default:           return (size_t)K * 4;
     }
 }
@@ -945,6 +946,246 @@ __global__ void k_quantize_q8_1_xsum16_active(
 }
 
 // Sum ONLY active cold slots (cold_ids[tok*top_k + k] >= 0) directly into zero-copy out_cold[M, N]
+
+// Grouped BF16 cold MoE gate+up+SwiGLU for M <= 8 (reads BF16 rows ONCE across up to 8 tokens, 64B coalesced!)
+__global__ void k_moe_gate_up_grouped_bf16(
+    const uint8_t* __restrict__ W_gate, size_t gate_row_bytes,
+    const uint8_t* __restrict__ W_up,   size_t up_row_bytes,
+    const FcBlockQ8_1* __restrict__ qx,
+    const MoeGroupMeta* __restrict__ gm,
+    float* __restrict__ h_out,
+    int top_k, int inter, int K
+) {
+    const int u = blockIdx.y;
+    const int j = blockIdx.x * blockDim.y + threadIdx.y;
+
+    __shared__ int s_n_unique;
+    __shared__ int s_exp_id;
+    __shared__ int s_cnt;
+    __shared__ uint8_t s_toks[8];
+    __shared__ uint8_t s_slots[8];
+
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+        s_n_unique = gm->n_unique;
+        if (u < s_n_unique) {
+            s_exp_id = gm->exp_id[u];
+            s_cnt    = (int)gm->count[u];
+        } else {
+            s_exp_id = -1;
+            s_cnt    = 0;
+        }
+    }
+    __syncthreads();
+    if (u >= s_n_unique || s_exp_id < 0 || s_cnt <= 0) return;
+    if (threadIdx.y == 0 && threadIdx.x < s_cnt) {
+        s_toks[threadIdx.x]  = gm->toks[u][threadIdx.x];
+        s_slots[threadIdx.x] = gm->slots[u][threadIdx.x];
+    }
+    __syncthreads();
+    if (j >= inter) return;
+
+    const int lane = threadIdx.x;
+    const int exp_id = s_exp_id;
+    const int cnt = s_cnt;
+    const int nb_q8 = K >> 5;
+    const size_t exp_row_idx = (size_t)exp_id * inter + j;
+    const uint16_t* wg = (const uint16_t*)(W_gate + exp_row_idx * gate_row_bytes);
+    const uint16_t* wu = (const uint16_t*)(W_up   + exp_row_idx * up_row_bytes);
+
+    float acc_g[8], acc_u[8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) { acc_g[c] = 0.0f; acc_u[c] = 0.0f; }
+
+    for (int b = 0; b < nb_q8; ++b) {
+        const int idx = (b << 5) + lane;
+        const float gv = __uint_as_float((uint32_t)wg[idx] << 16);
+        const float uv = __uint_as_float((uint32_t)wu[idx] << 16);
+        for (int c = 0; c < cnt; ++c) {
+            const FcBlockQ8_1& xb = qx[(size_t)s_toks[c] * nb_q8 + b];
+            const float xv = __low2float(xb.ds) * (float)xb.qs[lane];
+            acc_g[c] = fmaf(gv, xv, acc_g[c]);
+            acc_u[c] = fmaf(uv, xv, acc_u[c]);
+        }
+    }
+
+    for (int c = 0; c < cnt; ++c) {
+        const float g = fc_warp_sum(acc_g[c]);
+        const float u_v = fc_warp_sum(acc_u[c]);
+        if (lane == 0) {
+            const int tok = (int)s_toks[c];
+            const int slot = (int)s_slots[c];
+            h_out[((size_t)tok * top_k + slot) * inter + j] = fc_silu(g) * u_v;
+        }
+    }
+}
+
+// Grouped BF16 cold MoE down projection for M <= 8 (reads exact FP32 moe_h directly, 0 Q8_1 loss!)
+__global__ void k_moe_down_grouped_bf16(
+    const uint8_t* __restrict__ W_down, size_t down_row_bytes,
+    const float* __restrict__ h_in,
+    const float* __restrict__ cold_wts,
+    const MoeGroupMeta* __restrict__ gm,
+    float* __restrict__ tmp_out,
+    int top_k, int N, int inter
+) {
+    const int u = blockIdx.y;
+    const int j = blockIdx.x * blockDim.y + threadIdx.y;
+
+    __shared__ int s_n_unique;
+    __shared__ int s_exp_id;
+    __shared__ int s_cnt;
+    __shared__ uint8_t s_toks[8];
+    __shared__ uint8_t s_slots[8];
+    __shared__ float s_wts[8];
+
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+        s_n_unique = gm->n_unique;
+        if (u < s_n_unique) {
+            s_exp_id = gm->exp_id[u];
+            s_cnt    = (int)gm->count[u];
+        } else {
+            s_exp_id = -1;
+            s_cnt    = 0;
+        }
+    }
+    __syncthreads();
+    if (u >= s_n_unique || s_exp_id < 0 || s_cnt <= 0) return;
+    if (threadIdx.y == 0 && threadIdx.x < s_cnt) {
+        uint8_t t = gm->toks[u][threadIdx.x];
+        uint8_t sl = gm->slots[u][threadIdx.x];
+        s_toks[threadIdx.x]  = t;
+        s_slots[threadIdx.x] = sl;
+        s_wts[threadIdx.x]   = cold_wts[(size_t)t * top_k + sl];
+    }
+    __syncthreads();
+    if (j >= N) return;
+
+    const int lane = threadIdx.x;
+    const int cnt = s_cnt;
+    const size_t row_idx = (size_t)s_exp_id * N + j;
+    const uint16_t* wd = (const uint16_t*)(W_down + row_idx * down_row_bytes);
+
+    float acc[8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) acc[c] = 0.0f;
+
+    for (int k = lane; k < inter; k += 32) {
+        const float wv = __uint_as_float((uint32_t)wd[k] << 16);
+        for (int c = 0; c < cnt; ++c) {
+            const size_t pair_idx = (size_t)s_toks[c] * top_k + s_slots[c];
+            acc[c] = fmaf(wv, h_in[pair_idx * inter + k], acc[c]);
+        }
+    }
+
+    for (int c = 0; c < cnt; ++c) {
+        const float v = fc_warp_sum(acc[c]);
+        if (lane == 0) {
+            const size_t pair_idx = (size_t)s_toks[c] * top_k + s_slots[c];
+            tmp_out[pair_idx * N + j] = s_wts[c] * v;
+        }
+    }
+}
+
+// CSR-grouped BF16 cold MoE gate+up+SwiGLU for prefill (M = 9..256), tiled TM=8 tokens/weight-read!
+__global__ void k_pf_moe_gu_bf16(
+    const uint8_t* __restrict__ W_gate, size_t gate_row_bytes,
+    const uint8_t* __restrict__ W_up,   size_t up_row_bytes,
+    const FcBlockQ8_1* __restrict__ qx,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    float* __restrict__ h_sorted,
+    int inter, int K
+) {
+    const int e = blockIdx.y;
+    const int cnt = exp_cnt[e];
+    if (cnt <= 0) return;
+    const int j = blockIdx.x * blockDim.y + threadIdx.y;
+    if (j >= inter) return;
+
+    const int lane = threadIdx.x;
+    const int off = exp_off[e];
+    const int nb_q8 = K >> 5;
+    const size_t exp_row_idx = (size_t)e * inter + j;
+    const uint16_t* wg = (const uint16_t*)(W_gate + exp_row_idx * gate_row_bytes);
+    const uint16_t* wu = (const uint16_t*)(W_up   + exp_row_idx * up_row_bytes);
+
+    for (int p0 = 0; p0 < cnt; p0 += 8) {
+        const int n_t = (cnt - p0 < 8) ? (cnt - p0) : 8;
+        int toks[8];
+        float acc_g[8], acc_u[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            toks[c] = (c < n_t) ? sorted_tok[off + p0 + c] : 0;
+            acc_g[c] = 0.0f;
+            acc_u[c] = 0.0f;
+        }
+        for (int b = 0; b < nb_q8; ++b) {
+            const int idx = (b << 5) + lane;
+            const float gv = __uint_as_float((uint32_t)wg[idx] << 16);
+            const float uv = __uint_as_float((uint32_t)wu[idx] << 16);
+            for (int c = 0; c < n_t; ++c) {
+                const FcBlockQ8_1& xb = qx[(size_t)toks[c] * nb_q8 + b];
+                const float xv = __low2float(xb.ds) * (float)xb.qs[lane];
+                acc_g[c] = fmaf(gv, xv, acc_g[c]);
+                acc_u[c] = fmaf(uv, xv, acc_u[c]);
+            }
+        }
+        for (int c = 0; c < n_t; ++c) {
+            const float g = fc_warp_sum(acc_g[c]);
+            const float u_v = fc_warp_sum(acc_u[c]);
+            if (lane == 0) {
+                h_sorted[(size_t)(off + p0 + c) * inter + j] = fc_silu(g) * u_v;
+            }
+        }
+    }
+}
+
+// CSR-grouped BF16 cold MoE down projection for prefill (M = 9..256), reading exact FP32 h_sorted!
+__global__ void k_pf_moe_dn_bf16(
+    const uint8_t* __restrict__ W_down, size_t down_row_bytes,
+    const float* __restrict__ h_sorted,
+    const int32_t* __restrict__ exp_cnt,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ sorted_tok,
+    const float* __restrict__ sorted_wt,
+    float* __restrict__ out_hip,
+    int N, int inter
+) {
+    const int e = blockIdx.y;
+    const int cnt = exp_cnt[e];
+    if (cnt <= 0) return;
+    const int j = blockIdx.x * blockDim.y + threadIdx.y;
+    if (j >= N) return;
+
+    const int lane = threadIdx.x;
+    const int off = exp_off[e];
+    const size_t row_idx = (size_t)e * N + j;
+    const uint16_t* wd = (const uint16_t*)(W_down + row_idx * down_row_bytes);
+
+    for (int p0 = 0; p0 < cnt; p0 += 8) {
+        const int n_t = (cnt - p0 < 8) ? (cnt - p0) : 8;
+        float acc[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) acc[c] = 0.0f;
+
+        for (int k = lane; k < inter; k += 32) {
+            const float wv = __uint_as_float((uint32_t)wd[k] << 16);
+            for (int c = 0; c < n_t; ++c) {
+                acc[c] = fmaf(wv, h_sorted[(size_t)(off + p0 + c) * inter + k], acc[c]);
+            }
+        }
+        for (int c = 0; c < n_t; ++c) {
+            const float v = fc_warp_sum(acc[c]);
+            if (lane == 0) {
+                const int tok = sorted_tok[off + p0 + c];
+                const float wt = sorted_wt[off + p0 + c];
+                atomicAdd(&out_hip[(size_t)tok * N + j], wt * v);
+            }
+        }
+    }
+}
+
 __global__ void k_reduce_cold_sum(
     const float* __restrict__ tmp_out,
     const int32_t* __restrict__ cold_ids,
@@ -1319,37 +1560,50 @@ int fhc_moe_cold_run_async(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
                 fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
             );
+        } else if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16) {
+            fhc::k_moe_gate_up_grouped_bf16<<<g_gu, b_gu, 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+            );
         } else {
             return -2;
         }
         if ((rc = fhc_stage_sync_check(s, "verify:gate_up_grouped", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
-        const int nb_i = inter >> 5;
-        fhc::k_quantize_q8_1_xsum16_active<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
-            fhc::g_st.moe_h, fhc::g_st.cids_c, fhc::g_st.qh, fhc::g_st.xsum16, nb_i
-        );
-        if ((rc = fhc_stage_sync_check(s, "verify:quantize_q8_1_active", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
-
-        dim3 b_dn(32, 4);
-        dim3 g_dn(N / 16, max_u);
-        if (down_type == FC_TYPE_Q5_K) {
-            fhc::k_moe_down_grouped_512_q5k_pipe2<<<g_dn, b_dn, 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
-            );
-        } else if (down_type == FC_TYPE_Q6_K) {
-            fhc::k_moe_down_grouped_512_q6k_pipe2<<<g_dn, b_dn, 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.xsum16, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
-            );
-        } else if (down_type == FC_TYPE_Q5_1) {
-            fhc::k_moe_down_grouped_q5_1_pipe2<<<g_dn, b_dn, 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
-            );
-        } else if (down_type == FC_TYPE_Q8_0) {
-            fhc::k_moe_down_grouped_512_q8_0_pipe2<<<g_dn, b_dn, 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+        if (down_type == FC_TYPE_BF16) {
+            dim3 b_dn(32, 4);
+            dim3 g_dn((N + 3) / 4, max_u);
+            fhc::k_moe_down_grouped_bf16<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
             );
         } else {
-            return -3;
+            const int nb_i = inter >> 5;
+            fhc::k_quantize_q8_1_xsum16_active<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
+                fhc::g_st.moe_h, fhc::g_st.cids_c, fhc::g_st.qh, fhc::g_st.xsum16, nb_i
+            );
+            if ((rc = fhc_stage_sync_check(s, "verify:quantize_q8_1_active", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+            dim3 b_dn(32, 4);
+            dim3 g_dn(N / 16, max_u);
+            if (down_type == FC_TYPE_Q5_K) {
+                fhc::k_moe_down_grouped_512_q5k_pipe2<<<g_dn, b_dn, 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+                );
+            } else if (down_type == FC_TYPE_Q6_K) {
+                fhc::k_moe_down_grouped_512_q6k_pipe2<<<g_dn, b_dn, 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.xsum16, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+                );
+            } else if (down_type == FC_TYPE_Q5_1) {
+                fhc::k_moe_down_grouped_q5_1_pipe2<<<g_dn, b_dn, 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+                );
+            } else if (down_type == FC_TYPE_Q8_0) {
+                fhc::k_moe_down_grouped_512_q8_0_pipe2<<<g_dn, b_dn, 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+                );
+            } else {
+                return -3;
+            }
         }
         if ((rc = fhc_stage_sync_check(s, "verify:down_grouped_pipe2", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
@@ -1370,74 +1624,92 @@ int fhc_moe_cold_run_async(
         );
         if ((rc = fhc_stage_sync_check(s, "prefill:build_csr", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
-        dim3 g_gu(inter / 64, 512);
-        if (gate_type == FC_TYPE_Q4_K) {
-            k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
+        if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && down_type == FC_TYPE_BF16) {
+            dim3 g_gu_bf((inter + 3) / 4, 512);
+            fhc::k_pf_moe_gu_bf16<<<g_gu_bf, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
             );
-        } else if (gate_type == FC_TYPE_Q5_K) {
-            k_hip_moe_wmma_proj<FC_TYPE_Q5_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
-            );
-        } else if (gate_type == FC_TYPE_Q8_0) {
-            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, false><<<g_gu, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
-            );
-        } else { return -2; }
-        if ((rc = fhc_stage_sync_check(s, "prefill:wmma_gate", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+            if ((rc = fhc_stage_sync_check(s, "prefill:bf16_gu", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
-        if (up_type == FC_TYPE_Q4_K) {
-            k_hip_moe_wmma_proj<FC_TYPE_Q4_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
-            );
-        } else if (up_type == FC_TYPE_Q5_K) {
-            k_hip_moe_wmma_proj<FC_TYPE_Q5_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
-            );
-        } else if (up_type == FC_TYPE_Q8_0) {
-            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, true><<<g_gu, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
-            );
-        } else { return -2; }
-        if ((rc = fhc_stage_sync_check(s, "prefill:wmma_up", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+            hipMemsetAsync(out_hip, 0, (size_t)M * N * sizeof(float), s);
+            if ((rc = fhc_stage_sync_check(s, "prefill:memset_out", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
 
-        const int nb_i = inter >> 5;
-        fhc::k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
-            fhc::g_st.moe_h, fhc::g_st.exp_off, fhc::g_st.qh, nb_i
-        );
-        if ((rc = fhc_stage_sync_check(s, "prefill:quantize_q8_1", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
-
-        hipMemsetAsync(out_hip, 0, (size_t)M * N * sizeof(float), s);
-        if ((rc = fhc_stage_sync_check(s, "prefill:memset_out", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
-
-        dim3 g_dn(N / 64, 512);
-        if (down_type == FC_TYPE_Q5_K) {
-            k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh,
+            dim3 g_dn_bf((N + 3) / 4, 512);
+            fhc::k_pf_moe_dn_bf16<<<g_dn_bf, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.moe_h,
                 fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
             );
-        } else if (down_type == FC_TYPE_Q6_K) {
-            k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
+        } else {
+            dim3 g_gu(inter / 64, 512);
+            if (gate_type == FC_TYPE_Q4_K) {
+                k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            } else if (gate_type == FC_TYPE_Q5_K) {
+                k_hip_moe_wmma_proj<FC_TYPE_Q5_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            } else if (gate_type == FC_TYPE_Q8_0) {
+                k_hip_moe_wmma_proj<FC_TYPE_Q8_0, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_gate, grb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            } else { return -2; }
+            if ((rc = fhc_stage_sync_check(s, "prefill:wmma_gate", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+            if (up_type == FC_TYPE_Q4_K) {
+                k_hip_moe_wmma_proj<FC_TYPE_Q4_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            } else if (up_type == FC_TYPE_Q5_K) {
+                k_hip_moe_wmma_proj<FC_TYPE_Q5_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            } else if (up_type == FC_TYPE_Q8_0) {
+                k_hip_moe_wmma_proj<FC_TYPE_Q8_0, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_up, urb, fhc::g_st.qx_c,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.moe_h, inter, K
+                );
+            } else { return -2; }
+            if ((rc = fhc_stage_sync_check(s, "prefill:wmma_up", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+            const int nb_i = inter >> 5;
+            fhc::k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
+                fhc::g_st.moe_h, fhc::g_st.exp_off, fhc::g_st.qh, nb_i
             );
-        } else if (down_type == FC_TYPE_Q5_1) {
-            k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
-            );
-        } else if (down_type == FC_TYPE_Q8_0) {
-            k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.qh,
-                fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
-            );
-        } else { return -3; }
+            if ((rc = fhc_stage_sync_check(s, "prefill:quantize_q8_1", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+            hipMemsetAsync(out_hip, 0, (size_t)M * N * sizeof(float), s);
+            if ((rc = fhc_stage_sync_check(s, "prefill:memset_out", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+            dim3 g_dn(N / 64, 512);
+            if (down_type == FC_TYPE_Q5_K) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
+                );
+            } else if (down_type == FC_TYPE_Q6_K) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
+                );
+            } else if (down_type == FC_TYPE_Q5_1) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
+                );
+            } else if (down_type == FC_TYPE_Q8_0) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, fhc::g_st.qh,
+                    fhc::g_st.exp_cnt, fhc::g_st.exp_off, fhc::g_st.sorted_tok, fhc::g_st.sorted_wt, out_hip, N, inter
+                );
+            } else { return -3; }
+        }
         if ((rc = fhc_stage_sync_check(s, "prefill:wmma_down", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
     }
     return (int)hipGetLastError();

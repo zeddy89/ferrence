@@ -2423,7 +2423,7 @@ int fc_moe_gate_up_swiglu_q8_1(
     } else {
         k_moe_gate_up_swiglu_fb<<<grid, block, 0, s>>>((const uint8_t*)W_gate, gate_type, grb, (const uint8_t*)W_up, up_type, urb, x_fb, expert_ids, h_out, top_k, inter, K);
     }
-    if (qh_out) {
+    if (qh_out && gate_type != FC_TYPE_BF16) {
         launch_quant_q8_1(h_out, (FcBlockQ8_1*)qh_out, M * top_k, inter, s);
     }
     return (int)cudaGetLastError();
