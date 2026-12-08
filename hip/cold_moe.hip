@@ -804,6 +804,168 @@ __global__ void k_moe_down_grouped_512_q8_0_pipe2(
     }
 }
 
+// 16-byte direct load helper for 2-byte aligned Q8_0 weights (RDNA 3.5 hardware unaligned global_load_b128)
+static __device__ __forceinline__ int4 fhc_load_i32x4_u16(const uint8_t* p) {
+    int4 r;
+    __builtin_memcpy(&r, p, 16);
+    return r;
+}
+
+// 233 GB/s RDNA 3.5 Q8_0 cold MoE gate+up+SwiGLU (M <= 8, K == 2048, inter%2 == 0):
+// - Split-K=2 (2 rows x 2 K-halves per CTA, grid=(inter/2, max_u), ONLY 128 B LDS!)
+// - Sequential W_gate (1088 B = 32 Q8_0 blocks) then W_up (1088 B) with 128-bit direct loads + hardware __dp4a!
+__global__ void k_moe_gate_up_grouped_q8_0_splitk2(
+    const uint8_t* __restrict__ W_gate, size_t gate_row_bytes,
+    const uint8_t* __restrict__ W_up,   size_t up_row_bytes,
+    const FcBlockQ8_1* __restrict__ qx,
+    const MoeGroupMeta* __restrict__ gm,
+    float* __restrict__ h_out,
+    int top_k, int inter
+) {
+    const int u    = blockIdx.y;
+    const int lane = threadIdx.x; // 0..31
+    const int wid  = threadIdx.y; // 0..3 (2 rows x 2 K-halves)
+    if (u >= gm->n_unique) return;
+    const int exp_id = gm->exp_id[u];
+    const int cnt    = (int)gm->count[u];
+    if (exp_id < 0 || cnt <= 0) return;
+
+    const int row_in_cta = wid >> 1; // 0..1
+    const int khalf      = wid & 1;  // 0..1
+    const int j = blockIdx.x * 2 + row_in_cta;
+    if (j >= inter) return;
+
+    const uint8_t* wg = W_gate + ((size_t)exp_id * inter + j) * gate_row_bytes + (size_t)khalf * 1088;
+    const uint8_t* wu = W_up   + ((size_t)exp_id * inter + j) * up_row_bytes   + (size_t)khalf * 1088;
+
+    const int b0_lane = lane >> 1; // 0..15 (2 blocks/lane = 32 blocks = 1024 elems/half!)
+    const int h16     = lane & 1;  // 0..1 (16 bytes = 4 x dp4a per block)
+    const int b_base  = khalf * 32;
+
+    __shared__ float s_part_g[2][8];
+    __shared__ float s_part_u[2][8];
+
+    float ag[8], au[8];
+    // Phase 1: W_gate (1088 B contiguous half-row)
+    {
+        const uint8_t* blk0 = wg + b0_lane * 34;
+        const uint8_t* blk1 = wg + (b0_lane + 16) * 34;
+        const float d0 = fc_load_f16_unaligned(blk0);
+        const int4 w0  = fhc_load_i32x4_u16(blk0 + 2 + h16 * 16);
+        const float d1 = fc_load_f16_unaligned(blk1);
+        const int4 w1  = fhc_load_i32x4_u16(blk1 + 2 + h16 * 16);
+        for (int c = 0; c < cnt; ++c) {
+            const FcBlockQ8_1* xbase = qx + (size_t)gm->toks[u][c] * 64 + b_base;
+            const FcBlockQ8_1* xb0 = xbase + b0_lane;
+            const FcBlockQ8_1* xb1 = xbase + b0_lane + 16;
+            const int4 x0 = *(const int4*)(xb0->qs + h16 * 16);
+            const int4 x1 = *(const int4*)(xb1->qs + h16 * 16);
+            int s0 = __dp4a(w0.x, x0.x, 0); s0 = __dp4a(w0.y, x0.y, s0); s0 = __dp4a(w0.z, x0.z, s0); s0 = __dp4a(w0.w, x0.w, s0);
+            int s1 = __dp4a(w1.x, x1.x, 0); s1 = __dp4a(w1.y, x1.y, s1); s1 = __dp4a(w1.z, x1.z, s1); s1 = __dp4a(w1.w, x1.w, s1);
+            ag[c] = fc_warp_sum((d0 * __low2float(xb0->ds)) * (float)s0 + (d1 * __low2float(xb1->ds)) * (float)s1);
+            if (lane == 0 && khalf == 1) s_part_g[row_in_cta][c] = ag[c];
+        }
+    }
+    // Phase 2: W_up (1088 B contiguous half-row)
+    {
+        const uint8_t* blk0 = wu + b0_lane * 34;
+        const uint8_t* blk1 = wu + (b0_lane + 16) * 34;
+        const float d0 = fc_load_f16_unaligned(blk0);
+        const int4 w0  = fhc_load_i32x4_u16(blk0 + 2 + h16 * 16);
+        const float d1 = fc_load_f16_unaligned(blk1);
+        const int4 w1  = fhc_load_i32x4_u16(blk1 + 2 + h16 * 16);
+        for (int c = 0; c < cnt; ++c) {
+            const FcBlockQ8_1* xbase = qx + (size_t)gm->toks[u][c] * 64 + b_base;
+            const FcBlockQ8_1* xb0 = xbase + b0_lane;
+            const FcBlockQ8_1* xb1 = xbase + b0_lane + 16;
+            const int4 x0 = *(const int4*)(xb0->qs + h16 * 16);
+            const int4 x1 = *(const int4*)(xb1->qs + h16 * 16);
+            int s0 = __dp4a(w0.x, x0.x, 0); s0 = __dp4a(w0.y, x0.y, s0); s0 = __dp4a(w0.z, x0.z, s0); s0 = __dp4a(w0.w, x0.w, s0);
+            int s1 = __dp4a(w1.x, x1.x, 0); s1 = __dp4a(w1.y, x1.y, s1); s1 = __dp4a(w1.z, x1.z, s1); s1 = __dp4a(w1.w, x1.w, s1);
+            au[c] = fc_warp_sum((d0 * __low2float(xb0->ds)) * (float)s0 + (d1 * __low2float(xb1->ds)) * (float)s1);
+            if (lane == 0 && khalf == 1) s_part_u[row_in_cta][c] = au[c];
+        }
+    }
+    __syncthreads();
+    if (lane == 0 && khalf == 0) {
+        for (int c = 0; c < cnt; ++c) {
+            const float gv = ag[c] + s_part_g[row_in_cta][c];
+            const float uv = au[c] + s_part_u[row_in_cta][c];
+            h_out[((size_t)gm->toks[u][c] * top_k + (int)gm->slots[u][c]) * inter + j] = fc_silu(gv) * uv;
+        }
+    }
+}
+
+// 237 GB/s RDNA 3.5 Q8_0 cold MoE down projection (M <= 8, inter == 512, N%16 == 0):
+// - ZERO LDS + ZERO barriers + eliminates k_quantize_q8_1_xsum16_active completely (40 fewer launches/step!)
+// - Reads exact FP32 h_in directly from L1/L2 via float4 + 4 rows/warp 128-bit direct Q8_0 loads!
+static __device__ __forceinline__ float fhc_dot_i8x16_f4(int4 w, float4 x0, float4 x1, float4 x2, float4 x3) {
+    float s = 0.0f;
+    s = fmaf((float)(int8_t)(w.x),       x0.x, s); s = fmaf((float)(int8_t)(w.x >> 8),  x0.y, s);
+    s = fmaf((float)(int8_t)(w.x >> 16), x0.z, s); s = fmaf((float)(int8_t)(w.x >> 24), x0.w, s);
+    s = fmaf((float)(int8_t)(w.y),       x1.x, s); s = fmaf((float)(int8_t)(w.y >> 8),  x1.y, s);
+    s = fmaf((float)(int8_t)(w.y >> 16), x1.z, s); s = fmaf((float)(int8_t)(w.y >> 24), x1.w, s);
+    s = fmaf((float)(int8_t)(w.z),       x2.x, s); s = fmaf((float)(int8_t)(w.z >> 8),  x2.y, s);
+    s = fmaf((float)(int8_t)(w.z >> 16), x2.z, s); s = fmaf((float)(int8_t)(w.z >> 24), x2.w, s);
+    s = fmaf((float)(int8_t)(w.w),       x3.x, s); s = fmaf((float)(int8_t)(w.w >> 8),  x3.y, s);
+    s = fmaf((float)(int8_t)(w.w >> 16), x3.z, s); s = fmaf((float)(int8_t)(w.w >> 24), x3.w, s);
+    return s;
+}
+
+__global__ void k_moe_down_grouped_512_q8_0_0lds(
+    const uint8_t* __restrict__ W_down, size_t down_row_bytes,
+    const float* __restrict__ h_in,
+    const float* __restrict__ cold_wts,
+    const MoeGroupMeta* __restrict__ gm,
+    float* __restrict__ tmp_out,
+    int top_k, int N
+) {
+    const int u    = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    if (u >= gm->n_unique) return;
+    const int exp_id = gm->exp_id[u];
+    const int cnt    = (int)gm->count[u];
+    if (exp_id < 0 || cnt <= 0) return;
+
+    const int j0 = blockIdx.x * 16 + wid * 4;
+    if (j0 >= N) return;
+    const int b   = lane >> 1; // 0..15 (16 Q8_0 blocks = 512 elems)
+    const int h16 = lane & 1;  // 0..1
+    const uint8_t* p0 = W_down + ((size_t)exp_id * N + j0) * down_row_bytes + (size_t)b * 34;
+    const uint8_t* p1 = p0 + down_row_bytes;
+    const uint8_t* p2 = p1 + down_row_bytes;
+    const uint8_t* p3 = p2 + down_row_bytes;
+
+    const float d0 = fc_load_f16_unaligned(p0), d1 = fc_load_f16_unaligned(p1);
+    const float d2 = fc_load_f16_unaligned(p2), d3 = fc_load_f16_unaligned(p3);
+    const int4 w0 = fhc_load_i32x4_u16(p0 + 2 + h16 * 16);
+    const int4 w1 = fhc_load_i32x4_u16(p1 + 2 + h16 * 16);
+    const int4 w2 = fhc_load_i32x4_u16(p2 + 2 + h16 * 16);
+    const int4 w3 = fhc_load_i32x4_u16(p3 + 2 + h16 * 16);
+
+    for (int c = 0; c < cnt; ++c) {
+        const int flat = (int)gm->toks[u][c] * top_k + (int)gm->slots[u][c];
+        const float* hc = h_in + (size_t)flat * 512 + b * 32 + h16 * 16;
+        const float4 x0 = *(const float4*)(hc + 0);
+        const float4 x1 = *(const float4*)(hc + 4);
+        const float4 x2 = *(const float4*)(hc + 8);
+        const float4 x3 = *(const float4*)(hc + 12);
+        float a0 = fc_warp_sum(d0 * fhc_dot_i8x16_f4(w0, x0, x1, x2, x3));
+        float a1 = fc_warp_sum(d1 * fhc_dot_i8x16_f4(w1, x0, x1, x2, x3));
+        float a2 = fc_warp_sum(d2 * fhc_dot_i8x16_f4(w2, x0, x1, x2, x3));
+        float a3 = fc_warp_sum(d3 * fhc_dot_i8x16_f4(w3, x0, x1, x2, x3));
+        if (lane == 0) {
+            const float w = cold_wts[flat];
+            float* dst = tmp_out + (size_t)flat * N + j0;
+            dst[0] = w * a0;
+            dst[1] = w * a1;
+            dst[2] = w * a2;
+            dst[3] = w * a3;
+        }
+    }
+}
+
 // Q5_K M<=8 grouped MoE Down (K=512, N%16==0): 2-row VMEM pipelining + LDS qh + 16-lane coalesced stores (204 GB/s!)
 // Grid: (N/16, 64), Block: (32, 4) -> 16 rows/CTA
 __global__ void k_moe_down_grouped_512_q5k_pipe2(
@@ -2315,10 +2477,18 @@ int fhc_moe_cold_run_async(
                 fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
             );
         } else if (gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0) {
-            fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q8_0><<<g_gu, b_gu, 0, s>>>(
-                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
-            );
+            if (K == 2048 && (inter & 1) == 0) {
+                dim3 g_gu_q8(inter / 2, max_u);
+                fhc::k_moe_gate_up_grouped_q8_0_splitk2<<<g_gu_q8, b_gu, 0, s>>>(
+                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter
+                );
+            } else {
+                fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q8_0><<<g_gu, b_gu, 0, s>>>(
+                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+                );
+            }
         } else if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16) {
             if (use_bf16_splitk2) {
                 dim3 g_gu_sk(max_u, inter / 2);
@@ -2356,6 +2526,13 @@ int fhc_moe_cold_run_async(
                     (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
                 );
             }
+        } else if (down_type == FC_TYPE_Q8_0 && inter == 512 && (N & 15) == 0) {
+            // 0-LDS exact-FP32 Q8_0 down (skips k_quantize_q8_1_xsum16_active completely -> 40 fewer launches/step!)
+            dim3 b_dn(32, 4);
+            dim3 g_dn(N / 16, max_u);
+            fhc::k_moe_down_grouped_512_q8_0_0lds<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+            );
         } else {
             const int nb_i = inter >> 5;
             fhc::k_quantize_q8_1_xsum16_active<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(

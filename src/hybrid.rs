@@ -1619,6 +1619,151 @@ mod tests {
     }
 
     #[test]
+    fn test_cold_moe_q8_0_decode_verify_e2e() {
+        let _guard = HIP_TEST_LOCK.lock().unwrap();
+        let k_dim = 2048usize;
+        let inter = 512usize;
+        let n_dim = 2048usize;
+        let top_k = 4usize;
+        let n_cold = 6usize;
+
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rng2: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_i8 = || -> i8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 33) % 21) as i8) - 10
+        };
+        let mut next_scale = || -> half::f16 {
+            rng2 = rng2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = 0.004f32 + ((rng2 >> 40) & 0xFF) as f32 * (0.008f32 / 255.0f32);
+            half::f16::from_f32(f)
+        };
+
+        let make_q8_0 = |n_rows: usize, cols: usize, next_i8: &mut dyn FnMut() -> i8, next_scale: &mut dyn FnMut() -> half::f16| -> (Vec<u8>, Vec<f32>) {
+            let nb = cols / 32;
+            let mut raw = vec![0u8; n_rows * nb * 34];
+            let mut f32v = vec![0.0f32; n_rows * cols];
+            for r in 0..n_rows {
+                for b in 0..nb {
+                    let off = (r * nb + b) * 34;
+                    let d = next_scale();
+                    let df = d.to_f32();
+                    raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    for i in 0..32 {
+                        let q = next_i8();
+                        raw[off + 2 + i] = q as u8;
+                        f32v[r * cols + b * 32 + i] = df * (q as f32);
+                    }
+                }
+            }
+            (raw, f32v)
+        };
+
+        let (wg_raw, wg_f) = make_q8_0(n_cold * inter, k_dim, &mut next_i8, &mut next_scale);
+        let (wu_raw, wu_f) = make_q8_0(n_cold * inter, k_dim, &mut next_i8, &mut next_scale);
+        let (wd_raw, wd_f) = make_q8_0(n_cold * n_dim, inter, &mut next_i8, &mut next_scale);
+
+        hip_check(unsafe { fhc_init(64, k_dim as c_int, inter as c_int, top_k as c_int) }, "fhc_init q8");
+        let wg_dev = HipDevBuf::upload(&wg_raw);
+        let wu_dev = HipDevBuf::upload(&wu_raw);
+        let wd_dev = HipDevBuf::upload(&wd_raw);
+        let br = HybridBridge::new(0, 64, k_dim, inter, top_k);
+
+        for m in [1usize, 2, 4, 8] {
+            let (off_cids, off_cwts, off_qx) = HybridBridge::tx_offsets(m, top_k);
+            let mut cids = vec![-1i32; m * top_k];
+            let mut cwts = vec![0.0f32; m * top_k];
+            for t in 0..m {
+                cids[t * top_k + 0] = (t % n_cold) as i32;
+                cwts[t * top_k + 0] = 0.6;
+                cids[t * top_k + 1] = ((t + 2) % n_cold) as i32;
+                cwts[t * top_k + 1] = 0.4;
+            }
+            let nb_k = k_dim / 32;
+            let mut qx_bytes = vec![0u8; m * nb_k * 36];
+            let mut x_deq = vec![0.0f32; m * k_dim];
+            for t in 0..m {
+                for b in 0..nb_k {
+                    let off = (t * nb_k + b) * 36;
+                    let d = half::f16::from_f32(0.015f32);
+                    let df = d.to_f32();
+                    let mut sum_q = 0i32;
+                    for i in 0..32 {
+                        let q = next_i8();
+                        qx_bytes[off + 4 + i] = q as u8;
+                        sum_q += q as i32;
+                        x_deq[t * k_dim + b * 32 + i] = df * (q as f32);
+                    }
+                    let s_val = half::f16::from_f32(df * sum_q as f32);
+                    qx_bytes[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    qx_bytes[off + 2..off + 4].copy_from_slice(&s_val.to_le_bytes());
+                }
+            }
+
+            let n_cold_slots = cids.iter().filter(|&&id| id >= 0).count() as c_int;
+            unsafe {
+                let tx = br.tx_host as *mut u8;
+                std::ptr::copy_nonoverlapping(cids.as_ptr() as *const u8, tx.add(off_cids), cids.len() * 4);
+                std::ptr::copy_nonoverlapping(cwts.as_ptr() as *const u8, tx.add(off_cwts), cwts.len() * 4);
+                std::ptr::copy_nonoverlapping(qx_bytes.as_ptr(), tx.add(off_qx), qx_bytes.len());
+                let base = br.tx_hip_dev as *const u8;
+                hip_check(
+                    fhc_moe_cold_run_async(
+                        wg_dev.ptr, GgmlType::Q8_0 as c_int,
+                        wu_dev.ptr, GgmlType::Q8_0 as c_int,
+                        wd_dev.ptr, GgmlType::Q8_0 as c_int,
+                        base.add(off_qx) as *const c_void,
+                        base.add(off_cids) as *const i32,
+                        base.add(off_cwts) as *const f32,
+                        br.rx_hip_dev as *mut f32,
+                        m as c_int, top_k as c_int, n_cold_slots,
+                        n_dim as c_int, inter as c_int, k_dim as c_int,
+                    ),
+                    "q8_0 e2e run",
+                );
+                hip_check(fhc_sync(), "q8_0 e2e sync");
+            }
+            let got = unsafe { std::slice::from_raw_parts(br.rx_host as *const f32, m * n_dim) };
+
+            let mut max_err = 0.0f32;
+            for t in 0..m {
+                let mut ref_out = vec![0.0f32; n_dim];
+                for sl in 0..top_k {
+                    let e = cids[t * top_k + sl];
+                    if e < 0 { continue; }
+                    let e = e as usize;
+                    let w = cwts[t * top_k + sl];
+                    let mut h = vec![0.0f32; inter];
+                    for j in 0..inter {
+                        let mut sg = 0.0f32;
+                        let mut su = 0.0f32;
+                        let rbase = (e * inter + j) * k_dim;
+                        for kk in 0..k_dim {
+                            let xv = x_deq[t * k_dim + kk];
+                            sg += wg_f[rbase + kk] * xv;
+                            su += wu_f[rbase + kk] * xv;
+                        }
+                        h[j] = (sg / (1.0 + (-sg).exp())) * su;
+                    }
+                    for j in 0..n_dim {
+                        let mut sd = 0.0f32;
+                        let dbase = (e * n_dim + j) * inter;
+                        for ii in 0..inter {
+                            sd += wd_f[dbase + ii] * h[ii];
+                        }
+                        ref_out[j] += w * sd;
+                    }
+                }
+                for j in 0..n_dim {
+                    let err = (got[t * n_dim + j] - ref_out[j]).abs();
+                    if err > max_err { max_err = err; }
+                }
+            }
+            assert!(max_err < 1e-3, "Q8_0 cold MoE mismatch at M={m}: max_err={max_err}");
+        }
+    }
+
+    #[test]
     fn test_cold_moe_bf16_decode_verify_and_prefill_e2e() {
         let _hip_guard = HIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Test real Qwen4 BF16 dimensions (K=2048, inter=512, N=2048) exercising vectorized uint4+LDS kernels!
