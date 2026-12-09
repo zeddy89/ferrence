@@ -404,6 +404,34 @@ extern "C" {
         n_head: c_int, n_head_kv: c_int, head_dim: c_int,
         rope_dim: c_int, rope_base: f32, eps: f32, stream: *mut c_void,
     ) -> c_int;
+
+    pub fn fc_qsa_prep_and_pool(
+        idx_qk_raw: *const f32, q_norm: *const f32, k_norm: *const f32,
+        idx_q_out: *mut u16, idx_k_cache: *mut u16,
+        ring_raw: *mut f32, ring_pos: *mut i32,
+        m: c_int, pos_start: c_int, rope_pos_start: c_int,
+        d_pos: *const i32, mrope_tyx: *const i32,
+        sect_h: c_int, sect_w: c_int,
+        idx_n_head: c_int, idx_head_dim: c_int,
+        rope_dim: c_int, rope_base: f32, eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_qsa_score_and_select(
+        idx_q_bf16: *const u16, idx_k_cache: *const u16,
+        scores_scratch: *mut f32, selected_out: *mut i32,
+        m: c_int, pos_start: c_int, d_pos: *const i32,
+        score_stride: c_int, idx_n_head: c_int, idx_head_dim: c_int, top_k_blocks: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_attn_gqa_qsa(
+        q: *const f32, gate: *const f32,
+        k_cache: *const c_void, v_cache: *const c_void,
+        selected_blocks: *const i32, out_ptr: *mut c_void,
+        m: c_int, pos_start: c_int, d_pos: *const i32,
+        n_head: c_int, n_head_kv: c_int, head_dim: c_int, top_k_blocks: c_int,
+        kv_q8: c_int, out_q8_1: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     pub fn fc_attn_prep_qk_store_kv_dpos_m_q8(
         q_full: *const f32, k_in: *const f32, v_in: *const f32,
         q_norm: *const f32, k_norm: *const f32,

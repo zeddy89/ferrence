@@ -527,6 +527,31 @@ int fc_attn_prep_qk_store_kv_mrope_q8(
     int rope_dim, float rope_base, float eps, void* stream
 );
 
+int fc_qsa_prep_and_pool(
+    const float* idx_qk_raw, const float* q_norm, const float* k_norm,
+    uint16_t* idx_q_out, uint16_t* idx_k_cache,
+    float* ring_raw, int32_t* ring_pos,
+    int M, int pos_start, int rope_pos_start,
+    const int32_t* d_pos, const int32_t* mrope_tyx,
+    int sect_h, int sect_w, int idx_n_head, int idx_head_dim,
+    int rope_dim, float rope_base, float eps, void* stream
+);
+int fc_qsa_score_and_select(
+    const uint16_t* idx_q_bf16, const uint16_t* idx_k_cache,
+    float* scores_scratch, int32_t* selected_out,
+    int M, int pos_start, const int32_t* d_pos,
+    int score_stride, int idx_n_head, int idx_head_dim, int top_k_blocks,
+    void* stream
+);
+int fc_attn_gqa_qsa(
+    const float* q, const float* gate,
+    const void* k_cache, const void* v_cache,
+    const int32_t* selected_blocks, void* out_ptr,
+    int M, int pos_start, const int32_t* d_pos,
+    int n_head, int n_head_kv, int head_dim, int top_k_blocks,
+    int kv_q8, int out_q8_1, void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

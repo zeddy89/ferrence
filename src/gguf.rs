@@ -467,6 +467,10 @@ pub struct Qwen4HParams {
     pub ple_head_offsets: Vec<u64>,
     pub ple_head_vocab_sizes: Vec<u64>,
     pub eos_token_id: i32,
+    pub indexer_n_head: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_top_k: usize,
+    pub qsa_block_size: usize,
 }
 
 impl Qwen4HParams {
@@ -561,6 +565,27 @@ impl Qwen4HParams {
             ple_head_offsets,
             ple_head_vocab_sizes,
             eos_token_id: gguf.kv_u32("tokenizer.ggml.eos_token_id").unwrap_or(248046) as i32,
+            indexer_n_head: gguf.kv_u32("qwen4exp.attention.indexer.head_count").unwrap_or(0) as usize,
+            indexer_head_dim: gguf.kv_u32("qwen4exp.attention.indexer.key_length").unwrap_or(0) as usize,
+            indexer_top_k: gguf.kv_u32("qwen4exp.attention.indexer.top_k").unwrap_or(0) as usize,
+            qsa_block_size: gguf
+                .kv
+                .get("qwen4exp.attention.compress_ratios")
+                .and_then(|v| v.as_u32_vec().ok())
+                .and_then(|arr| arr.into_iter().find(|&r| r > 0))
+                .unwrap_or(4) as usize,
         })
+    }
+
+    pub fn qsa_top_k_blocks(&self) -> usize {
+        if self.indexer_n_head == 4
+            && self.indexer_head_dim == 128
+            && self.qsa_block_size == 4
+            && self.indexer_top_k >= 4
+        {
+            self.indexer_top_k / self.qsa_block_size
+        } else {
+            0
+        }
     }
 }

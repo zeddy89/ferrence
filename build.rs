@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/ferrence_cuda.h");
     println!("cargo:rerun-if-changed=cuda/prefill_blas_impl.cuh");
     println!("cargo:rerun-if-changed=cuda/attn_flash.cuh");
+    println!("cargo:rerun-if-changed=cuda/qsa_ops.cuh");
     println!("cargo:rerun-if-changed=cuda/dflash_attn_flash.cuh");
     println!("cargo:rerun-if-changed=cuda/topk_sample.cuh");
 

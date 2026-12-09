@@ -59,6 +59,12 @@ pub struct GdnWeights {
     pub ssm_out: GpuTensor,
 }
 
+pub struct QsaIndexerWeights {
+    pub qk_proj: GpuTensor, // concatenated [idx_n_head * idx_head_dim + idx_head_dim, embd]
+    pub q_norm: GpuTensor,  // [idx_head_dim] F32
+    pub k_norm: GpuTensor,  // [idx_head_dim] F32
+}
+
 pub struct FullAttnWeights {
     pub attn_q: GpuTensor,
     pub attn_k: GpuTensor,
@@ -66,6 +72,44 @@ pub struct FullAttnWeights {
     pub attn_output: GpuTensor,
     pub attn_q_norm: GpuTensor,
     pub attn_k_norm: GpuTensor,
+    pub qsa: Option<QsaIndexerWeights>,
+}
+
+fn qsa_enabled_for(hp: &Qwen4HParams) -> bool {
+    if hp.qsa_top_k_blocks() == 0 {
+        return false;
+    }
+    match std::env::var("FERRENCE_NO_QSA") {
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => false,
+        _ => true,
+    }
+}
+
+fn try_load_qsa(
+    gguf: &GgufModel,
+    hp: &Qwen4HParams,
+    p: &str,
+    dev: c_int,
+) -> Result<Option<(QsaIndexerWeights, usize)>> {
+    if !qsa_enabled_for(hp) {
+        return Ok(None);
+    }
+    let qn = format!("{p}.indexer.q_proj.weight");
+    let kn = format!("{p}.indexer.k_proj.weight");
+    let qnn = format!("{p}.indexer.q_norm.weight");
+    let knn = format!("{p}.indexer.k_norm.weight");
+    if !(gguf.tensors.contains_key(&qn)
+        && gguf.tensors.contains_key(&kn)
+        && gguf.tensors.contains_key(&qnn)
+        && gguf.tensors.contains_key(&knn))
+    {
+        return Ok(None);
+    }
+    let qk_proj = GpuTensor::load_concat(gguf, &qn, &kn, dev)?;
+    let q_norm = GpuTensor::load(gguf, &qnn, dev)?;
+    let k_norm = GpuTensor::load(gguf, &knn, dev)?;
+    let bytes = qk_proj.buf.bytes + q_norm.buf.bytes + k_norm.buf.bytes;
+    Ok(Some((QsaIndexerWeights { qk_proj, q_norm, k_norm }, bytes)))
 }
 
 pub struct PleLayerWeights {
@@ -154,6 +198,8 @@ impl ModelWeights {
         bytes_s0 += tok_embd.buf.bytes;
 
         let mut layers = Vec::with_capacity(hp.n_layer);
+        let mut qsa_layers = 0usize;
+        let mut qsa_w_bytes = 0usize;
         for il in 0..hp.n_layer {
             let dev = if il < split_layer { stage0_dev } else { stage1_dev };
             let p = format!("blk.{il}");
@@ -226,6 +272,14 @@ impl ModelWeights {
                     ssm_out: load_t("ssm_out.weight")?,
                 })
             } else {
+                let qsa = if let Some((qw, qb)) = try_load_qsa(gguf, hp, &p, dev)? {
+                    extra_bytes += qb;
+                    qsa_layers += 1;
+                    qsa_w_bytes += qb;
+                    Some(qw)
+                } else {
+                    None
+                };
                 MixerWeights::FullAttn(FullAttnWeights {
                     attn_q: load_t("attn_q.weight")?,
                     attn_k: load_t("attn_k.weight")?,
@@ -233,6 +287,7 @@ impl ModelWeights {
                     attn_output: load_t("attn_output.weight")?,
                     attn_q_norm: load_t("attn_q_norm.weight")?,
                     attn_k_norm: load_t("attn_k_norm.weight")?,
+                    qsa,
                 })
             };
 
@@ -280,6 +335,12 @@ impl ModelWeights {
         let output = GpuTensor::load(gguf, "output.weight", stage1_dev)?;
         bytes_s1 += output_hc_norm.buf.bytes + output_hc_down.buf.bytes + output_hc_up.buf.bytes + output.buf.bytes;
 
+        if qsa_layers > 0 {
+            println!(
+                "[QSA] Enabled native sparse attention on {qsa_layers} FullAttn layers (top_k={}, {}x4 blocks, weights={:.1} MiB)",
+                hp.indexer_top_k, hp.qsa_top_k_blocks(), qsa_w_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
         println!(
             "Loaded weights in {:.2}s: Stage0 (GPU {}, layers 0..{}) = {:.2} GiB | Stage1 (GPU {}, layers {}..{}+head) = {:.2} GiB",
             t0.elapsed().as_secs_f64(),
@@ -334,6 +395,8 @@ impl ModelWeights {
 
         // First load all dense spine + shared experts + output onto RTX 4080
         let mut partial_layers = Vec::with_capacity(hp.n_layer);
+        let mut qsa_layers = 0usize;
+        let mut qsa_w_bytes = 0usize;
         let mut total_routed_bytes = 0usize;
         for il in 0..hp.n_layer {
             let p = format!("blk.{il}");
@@ -401,6 +464,14 @@ impl ModelWeights {
                     ssm_out: load_t("ssm_out.weight")?,
                 })
             } else {
+                let qsa = if let Some((qw, qb)) = try_load_qsa(gguf, hp, &p, dev)? {
+                    extra_dense_bytes += qb;
+                    qsa_layers += 1;
+                    qsa_w_bytes += qb;
+                    Some(qw)
+                } else {
+                    None
+                };
                 MixerWeights::FullAttn(FullAttnWeights {
                     attn_q: load_t("attn_q.weight")?,
                     attn_k: load_t("attn_k.weight")?,
@@ -408,6 +479,7 @@ impl ModelWeights {
                     attn_output: load_t("attn_output.weight")?,
                     attn_q_norm: load_t("attn_q_norm.weight")?,
                     attn_k_norm: load_t("attn_k_norm.weight")?,
+                    qsa,
                 })
             };
             let ffn_gate_inp = load_t("ffn_gate_inp.weight")?;
@@ -446,7 +518,20 @@ impl ModelWeights {
             cuda_check(unsafe { crate::hybrid::fc_mem_info(dev, &mut free_b, &mut total_b) }, "fc_mem_info");
             let n_full = hp.is_recr.iter().filter(|&&r| !r).count();
             let kv_row_b = if kv_q8 { 272 } else { hp.head_dim * 2 };
-            let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b;
+            let qsa_cache_total = if qsa_layers > 0 {
+                let idx_blocks = max_ctx / 4;
+                let per_layer = idx_blocks * hp.indexer_head_dim * 2
+                    + 2 * 16 * hp.indexer_head_dim * 4
+                    + 2 * 16 * 3 * 4;
+                let scratch = 2 * (16 * idx_blocks * 4
+                    + max_batch * hp.qsa_top_k_blocks() * 4
+                    + max_batch * (hp.indexer_n_head + 1) * hp.indexer_head_dim * 4
+                    + max_batch * hp.indexer_n_head * hp.indexer_head_dim * 2);
+                qsa_layers * per_layer + scratch
+            } else {
+                0
+            };
+            let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b + qsa_cache_total;
             // Scale VRAM reserve cleanly for larger embd/DFlash2 and max_batch > 256
             let base_res = if hp.n_embd > 2048 { 1980 } else { 1420 };
             let extra_mb = if hp.n_embd > 2048 {
@@ -522,6 +607,13 @@ impl ModelWeights {
             });
         }
 
+        if qsa_layers > 0 {
+            let idx_cache_mb = (qsa_layers * (max_ctx / 4) * hp.indexer_head_dim * 2) as f64 / (1024.0 * 1024.0);
+            println!(
+                "[QSA] Enabled native sparse attention on {qsa_layers} FullAttn layers (top_k={}, {}x4 blocks, weights={:.1} MiB, idx_k_cache={:.1} MiB)",
+                hp.indexer_top_k, hp.qsa_top_k_blocks(), qsa_w_bytes as f64 / (1024.0 * 1024.0), idx_cache_mb
+            );
+        }
         println!(
             "Loaded HYBRID weights in {:.2}s: RTX 4080 (CUDA 0) = {:.2} GiB (spine {:.2} + {}/{} hot exps {:.2}) | Radeon 8060S (HIP 0) = {:.2} GiB ({}/{} cold exps){}",
             t0.elapsed().as_secs_f64(),

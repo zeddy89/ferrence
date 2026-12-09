@@ -1003,6 +1003,7 @@ mod tests {
                 attn_output: dummy_tensor(cuda_dev),
                 attn_q_norm: dummy_tensor(cuda_dev),
                 attn_k_norm: dummy_tensor(cuda_dev),
+                qsa: None,
             }),
             ffn_gate_inp: dummy_tensor(cuda_dev),
             ffn_gate_exps: hot_gate,

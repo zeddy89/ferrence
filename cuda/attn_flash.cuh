@@ -346,7 +346,7 @@ __global__ void k_attn_gqa_splitk_p1(
     float* __restrict__ part_l,
     float* __restrict__ part_o,
     int pos_start_imm, const int32_t* __restrict__ d_pos,
-    int n_head, int n_head_kv
+    int n_head, int n_head_kv, int qsa_dense_cutoff_blocks = 0
 ) {
     constexpr int BK = 8;
     const int gqa      = n_head / n_head_kv;
@@ -362,6 +362,7 @@ __global__ void k_attn_gqa_splitk_p1(
 
     const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
     const int total_k   = pos_start + TM;
+    if (qsa_dense_cutoff_blocks > 0 && ((total_k >> 2) > qsa_dense_cutoff_blocks)) return;
     const int n_splits  = fc_attn_choose_decode_splits(total_k);
     if (split_id >= n_splits) return;
 
@@ -560,7 +561,12 @@ __global__ void k_attn_gqa_splitk_p2(
     const int lane = threadIdx.x;
 
     int n_splits = n_splits_override;
-    if (n_splits <= 0) {
+    if (n_splits <= -1000) {
+        const int top_k_blocks = -(n_splits + 1000);
+        const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
+        const int max_complete = (pos_start + M) >> 2;
+        n_splits = (max_complete > top_k_blocks) ? 32 : fc_attn_choose_decode_splits(pos_start + M);
+    } else if (n_splits <= 0) {
         const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
         n_splits = fc_attn_choose_decode_splits(pos_start + M);
     }

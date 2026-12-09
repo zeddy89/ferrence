@@ -2,6 +2,7 @@
 #include "quant_common.cuh"
 #include <float.h>
 #include "attn_flash.cuh"
+#include "qsa_ops.cuh"
 #include "topk_sample.cuh"
 
 // ======================== EMBEDDING LOOKUP ========================
