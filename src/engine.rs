@@ -1343,10 +1343,10 @@ impl Qwen4Engine {
         let g_dt = lw.ffn_gate_exps.dt();
         let u_dt = lw.ffn_up_exps.dt();
         let d_dt = lw.ffn_down_exps.dt();
+        let hip_bf16_pf = cfg!(feature = "hip") && g_dt == 30 && u_dt == 30 && d_dt == 30 && embd == 2048 && inter == 512;
         let can_pf_moe = m >= 16
             && g_dt == u_dt
-            && (g_dt == 8 || g_dt == 12 || g_dt == 13)
-            && (d_dt == 7 || d_dt == 8 || d_dt == 13 || d_dt == 14)
+            && (((g_dt == 8 || g_dt == 12 || g_dt == 13) && (d_dt == 7 || d_dt == 8 || d_dt == 13 || d_dt == 14)) || hip_bf16_pf)
             && (n_exp == 256 || n_exp == 512)
             && (top_k == 8 || top_k == 10)
             && (inter == 512 || inter == 640);
@@ -1516,10 +1516,15 @@ impl Qwen4Engine {
                 cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "moe_router_mm");
                 cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_moe");
                 cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "moe_router_topk");
+                let qh_dst = if cfg!(feature = "hip") && m <= 8 && top_k == 8 && inter == 512 && embd == 2048 && (d_dt == 8 || d_dt == 30) {
+                    std::ptr::null_mut()
+                } else {
+                    s.qh_moe.ptr
+                };
                 cuda_check(fc_moe_gate_up_swiglu_q8_1(
                     lw.ffn_gate_exps.ptr(), g_dt,
                     lw.ffn_up_exps.ptr(), u_dt,
-                    s.qx_cur.ptr, s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(), s.qh_moe.ptr,
+                    s.qx_cur.ptr, s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(), qh_dst,
                     m, top_k, inter, embd, s.stream,
                 ), "moe_gate_up");
                 cuda_check(fc_dense_gate_up_swiglu_q8_1(
@@ -3441,5 +3446,445 @@ mod qsa_tests {
             assert_eq!(tie_sel, expected, "all-tied scores must deterministically select earliest blocks 0..512");
             let _ = fc_stream_destroy(stream);
         }
+    }
+}
+
+#[cfg(all(test, feature = "hip"))]
+mod hip_moe_tests {
+    use super::*;
+
+    fn f32_to_f16(x: f32) -> u16 {
+        let bits = x.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let frac = (bits & 0x7FFFFF) >> 13;
+        if exp <= 0 { sign } else if exp >= 31 { sign | 0x7C00 } else { sign | ((exp as u16) << 10) | (frac as u16) }
+    }
+
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = ((h as u32) & 0x8000) << 16;
+        let exp = ((h >> 10) & 0x1F) as i32;
+        let frac = (h & 0x3FF) as u32;
+        if exp == 0 {
+            if frac == 0 { return f32::from_bits(sign); }
+            let v = (frac as f32) * 2.0f32.powi(-24);
+            return if sign != 0 { -v } else { v };
+        }
+        f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13))
+    }
+
+    fn f32_to_bf16(x: f32) -> u16 {
+        let u = x.to_bits();
+        ((u.wrapping_add(0x7FFFu32 + ((u >> 16) & 1))) >> 16) as u16
+    }
+
+    fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    fn lcg(st: &mut u64) -> f32 {
+        *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((*st >> 33) as u32) as f32 / (u32::MAX as f32) - 0.5) * 0.5
+    }
+
+    fn pack_q8_0(vals: &[f32]) -> (Vec<u8>, Vec<f32>) {
+        assert_eq!(vals.len() % 32, 0);
+        let nb = vals.len() / 32;
+        let mut raw = Vec::with_capacity(nb * 34);
+        let mut deq = Vec::with_capacity(vals.len());
+        for b in 0..nb {
+            let sl = &vals[b * 32..(b + 1) * 32];
+            let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let d_h = f32_to_f16(amax / 127.0);
+            let d = f16_to_f32(d_h);
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            raw.extend_from_slice(&d_h.to_le_bytes());
+            for &v in sl {
+                let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                raw.push(q as u8);
+                deq.push(d * (q as f32));
+            }
+        }
+        (raw, deq)
+    }
+
+    fn pack_bf16(vals: &[f32]) -> (Vec<u8>, Vec<f32>) {
+        let mut raw = Vec::with_capacity(vals.len() * 2);
+        let mut deq = Vec::with_capacity(vals.len());
+        for &v in vals {
+            let b = f32_to_bf16(v);
+            raw.extend_from_slice(&b.to_le_bytes());
+            deq.push(bf16_to_f32(b));
+        }
+        (raw, deq)
+    }
+
+    fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+    fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+    #[test]
+    fn test_hip_moe_q8_0_and_bf16_e2e() {
+        let dev: c_int = 0;
+        cuda_check(unsafe { fc_set_device(dev) }, "hip moe set_dev");
+        cuda_check(unsafe { fc_init_scratch(dev) }, "hip moe init_scratch");
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_stream_create(&mut stream) }, "hip moe stream");
+
+        let n_exp = 16usize;
+        let embd = 2048usize;
+        let inter = 512usize;
+        let top_k = 8usize;
+        let hc = 4usize;
+        let eps = 1e-6f32;
+        let mut rng = 0xBEEF_1234_ABCD_9876u64;
+
+        let wg_f: Vec<f32> = (0..n_exp * inter * embd).map(|_| lcg(&mut rng) * 0.1).collect();
+        let wu_f: Vec<f32> = (0..n_exp * inter * embd).map(|_| lcg(&mut rng) * 0.1).collect();
+        let wd_f: Vec<f32> = (0..n_exp * embd * inter).map(|_| lcg(&mut rng) * 0.1).collect();
+
+        let (wg_q8, wg_q8_d) = pack_q8_0(&wg_f);
+        let (wu_q8, wu_q8_d) = pack_q8_0(&wu_f);
+        let (wd_q8, wd_q8_d) = pack_q8_0(&wd_f);
+        let (wg_bf, wg_bf_d) = pack_bf16(&wg_f);
+        let (wu_bf, wu_bf_d) = pack_bf16(&wu_f);
+        let (wd_bf, wd_bf_d) = pack_bf16(&wd_f);
+
+        for &(dt, name, wg_b, wu_b, wd_b, wg_ref, wu_ref, wd_ref, tol_dec, tol_pf) in &[
+            (8i32, "Q8_0", &wg_q8, &wu_q8, &wd_q8, &wg_q8_d, &wu_q8_d, &wd_q8_d, 2.5e-2f32, 3.0e-2f32),
+            (30i32, "BF16", &wg_bf, &wu_bf, &wd_bf, &wg_bf_d, &wu_bf_d, &wd_bf_d, 2.0e-3f32, 3.0e-3f32),
+        ] {
+            let d_wg = DevBuf::upload(dev, wg_b);
+            let d_wu = DevBuf::upload(dev, wu_b);
+            let d_wd = DevBuf::upload(dev, wd_b);
+
+            for &m in &[1usize, 8usize] {
+                let x_h: Vec<f32> = (0..m * embd).map(|_| lcg(&mut rng)).collect();
+                let shexp_h: Vec<f32> = (0..m * embd).map(|_| lcg(&mut rng) * 0.2).collect();
+                let sgw_h: Vec<f32> = (0..embd).map(|_| lcg(&mut rng) * 0.05).collect();
+                let res_h: Vec<f32> = (0..m * hc * embd).map(|_| lcg(&mut rng)).collect();
+                let inj_h: Vec<f32> = (0..m * hc).map(|_| lcg(&mut rng)).collect();
+                let wnorm_h: Vec<f32> = (0..hc * embd).map(|_| 0.8 + lcg(&mut rng)).collect();
+                let mut eids = vec![0i32; m * top_k];
+                let mut ewts = vec![0.0f32; m * top_k];
+                for t in 0..m {
+                    for s_i in 0..top_k {
+                        eids[t * top_k + s_i] = ((t * 3 + s_i) % n_exp) as i32;
+                        ewts[t * top_k + s_i] = 0.05 + 0.02 * (s_i as f32);
+                    }
+                }
+
+                let d_x = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 4) });
+                let d_qx = DevBuf::alloc(dev, m * (embd / 32) * 36);
+                let d_eids = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(eids.as_ptr() as *const u8, eids.len() * 4) });
+                let d_ewts = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(ewts.as_ptr() as *const u8, ewts.len() * 4) });
+                let d_h = DevBuf::alloc_zero(dev, m * top_k * inter * 4);
+                let d_sh = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(shexp_h.as_ptr() as *const u8, shexp_h.len() * 4) });
+                let d_sgw = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(sgw_h.as_ptr() as *const u8, sgw_h.len() * 4) });
+                let d_ss = DevBuf::alloc_zero(dev, m * 4);
+                let d_bo = DevBuf::alloc_zero(dev, m * embd * 4);
+                let d_res = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(res_h.as_ptr() as *const u8, res_h.len() * 4) });
+                let d_inj = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(inj_h.as_ptr() as *const u8, inj_h.len() * 4) });
+                let d_wn = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(wnorm_h.as_ptr() as *const u8, wnorm_h.len() * 4) });
+                let d_xn = DevBuf::alloc_zero(dev, m * hc * embd * 4);
+                let d_qxn = DevBuf::alloc_zero(dev, m * (hc * embd / 32) * 36);
+
+                unsafe {
+                    cuda_check(fc_device_sync(), "sync up");
+                    cuda_check(fc_quantize_q8_1(d_x.as_f32(), d_qx.ptr, m as c_int, embd as c_int, stream), "q_x");
+                    cuda_check(fc_moe_gate_up_swiglu_q8_1(
+                        d_wg.ptr, dt, d_wu.ptr, dt,
+                        d_qx.ptr, d_x.as_f32(), d_eids.as_i32(), d_h.as_f32_mut(), std::ptr::null_mut(),
+                        m as c_int, top_k as c_int, inter as c_int, embd as c_int, stream,
+                    ), "test hip gu");
+                    cuda_check(fc_moe_down_combine_hc_norm_q8_1(
+                        d_wd.ptr, dt, std::ptr::null(), d_h.as_f32(),
+                        d_eids.as_i32(), d_ewts.as_f32(),
+                        d_sh.as_f32(), d_sgw.as_f32(), d_x.as_f32(),
+                        d_ss.as_f32_mut(), d_bo.as_f32_mut(),
+                        d_res.as_f32_mut(), d_inj.as_f32(),
+                        d_wn.as_f32(), d_xn.as_f32_mut(), d_qxn.ptr,
+                        m as c_int, top_k as c_int, embd as c_int, inter as c_int, embd as c_int, hc as c_int, eps, stream,
+                    ), "test hip dn hc");
+                    cuda_check(fc_stream_sync(stream), "sync dec");
+                }
+                let mut gpu_res = vec![0.0f32; m * hc * embd];
+                let mut gpu_xn = vec![0.0f32; m * hc * embd];
+                unsafe {
+                    cuda_check(fc_memcpy_d2h(gpu_res.as_mut_ptr() as *mut c_void, d_res.ptr, gpu_res.len() * 4), "d2h res");
+                    cuda_check(fc_memcpy_d2h(gpu_xn.as_mut_ptr() as *mut c_void, d_xn.ptr, gpu_xn.len() * 4), "d2h xn");
+                }
+
+                let mut max_res_err = 0.0f32;
+                let mut max_xn_err = 0.0f32;
+                for t in 0..m {
+                    let xt = &x_h[t * embd..(t + 1) * embd];
+                    let sg: f32 = sgw_h.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                    let sh_sc = sigmoid(sg);
+                    let mut bo = vec![0.0f32; embd];
+                    for d in 0..embd { bo[d] = shexp_h[t * embd + d] * sh_sc; }
+                    for s_i in 0..top_k {
+                        let e = eids[t * top_k + s_i] as usize;
+                        let wt = ewts[t * top_k + s_i];
+                        let mut hv = vec![0.0f32; inter];
+                        for j in 0..inter {
+                            let rg = &wg_ref[(e * inter + j) * embd..(e * inter + j + 1) * embd];
+                            let ru = &wu_ref[(e * inter + j) * embd..(e * inter + j + 1) * embd];
+                            let g: f32 = rg.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                            let u: f32 = ru.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                            hv[j] = silu(g) * u;
+                        }
+                        for d in 0..embd {
+                            let rd = &wd_ref[(e * embd + d) * inter..(e * embd + d + 1) * inter];
+                            let v: f32 = rd.iter().zip(hv.iter()).map(|(a, b)| a * b).sum();
+                            bo[d] += wt * v;
+                        }
+                    }
+                    for c in 0..hc {
+                        let w_inj = 2.0 * sigmoid(inj_h[t * hc + c]);
+                        let mut row = vec![0.0f32; embd];
+                        let mut ss = 0.0f32;
+                        for d in 0..embd {
+                            let v = res_h[(t * hc + c) * embd + d] + bo[d] * w_inj;
+                            row[d] = v;
+                            ss += v * v;
+                            max_res_err = max_res_err.max((gpu_res[(t * hc + c) * embd + d] - v).abs());
+                        }
+                        let inv_rms = 1.0 / (ss / (embd as f32) + eps).sqrt();
+                        for d in 0..embd {
+                            let xn_ref = row[d] * inv_rms * wnorm_h[c * embd + d];
+                            max_xn_err = max_xn_err.max((gpu_xn[(t * hc + c) * embd + d] - xn_ref).abs());
+                        }
+                    }
+                }
+                eprintln!("[HIP MoE test] {name} decode M={m}: max_res_err={max_res_err:.6}, max_xn_err={max_xn_err:.6}");
+                assert!(max_res_err < tol_dec, "{name} M={m} res err={max_res_err}");
+                assert!(max_xn_err < tol_dec, "{name} M={m} xn err={max_xn_err}");
+            }
+
+            let m_pf = 40usize;
+            let x_h: Vec<f32> = (0..m_pf * embd).map(|_| lcg(&mut rng)).collect();
+            let shexp_h: Vec<f32> = (0..m_pf * embd).map(|_| lcg(&mut rng) * 0.2).collect();
+            let sgw_h: Vec<f32> = (0..embd).map(|_| lcg(&mut rng) * 0.05).collect();
+            let res_h: Vec<f32> = (0..m_pf * hc * embd).map(|_| lcg(&mut rng)).collect();
+            let inj_h: Vec<f32> = (0..m_pf * hc).map(|_| lcg(&mut rng)).collect();
+            let wnorm_h: Vec<f32> = (0..hc * embd).map(|_| 0.8 + lcg(&mut rng)).collect();
+            let mut eids = vec![0i32; m_pf * top_k];
+            let mut ewts = vec![0.0f32; m_pf * top_k];
+            for t in 0..m_pf {
+                for s_i in 0..top_k {
+                    eids[t * top_k + s_i] = if s_i == 0 && t < 25 { 0 } else { ((t + s_i * 2 + 1) % n_exp) as i32 };
+                    ewts[t * top_k + s_i] = 0.04 + 0.015 * (s_i as f32);
+                }
+            }
+            let d_x = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 4) });
+            let d_eids = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(eids.as_ptr() as *const u8, eids.len() * 4) });
+            let d_ewts = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(ewts.as_ptr() as *const u8, ewts.len() * 4) });
+            let d_sh = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(shexp_h.as_ptr() as *const u8, shexp_h.len() * 4) });
+            let d_sgw = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(sgw_h.as_ptr() as *const u8, sgw_h.len() * 4) });
+            let d_bo = DevBuf::alloc_zero(dev, m_pf * embd * 4);
+            let d_res = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(res_h.as_ptr() as *const u8, res_h.len() * 4) });
+            let d_inj = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(inj_h.as_ptr() as *const u8, inj_h.len() * 4) });
+            let d_wn = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(wnorm_h.as_ptr() as *const u8, wnorm_h.len() * 4) });
+            let d_xn = DevBuf::alloc_zero(dev, m_pf * hc * embd * 4);
+
+            unsafe {
+                cuda_check(fc_device_sync(), "sync pf up");
+                cuda_check(fc_moe_prefill_fused(
+                    d_wg.ptr, dt, d_wu.ptr, dt, d_wd.ptr, dt,
+                    d_x.as_f32(), d_eids.as_i32(), d_ewts.as_f32(),
+                    d_sh.as_f32(), d_sgw.as_f32(),
+                    d_bo.as_f32_mut(), d_res.as_f32_mut(), d_inj.as_f32(),
+                    d_wn.as_f32(), d_xn.as_f32_mut(),
+                    m_pf as c_int, top_k as c_int, embd as c_int, inter as c_int, embd as c_int, hc as c_int, eps, stream,
+                ), "test hip pf fused");
+                cuda_check(fc_stream_sync(stream), "sync pf");
+            }
+            let mut gpu_res = vec![0.0f32; m_pf * hc * embd];
+            unsafe {
+                cuda_check(fc_memcpy_d2h(gpu_res.as_mut_ptr() as *mut c_void, d_res.ptr, gpu_res.len() * 4), "d2h pf res");
+            }
+            let mut max_pf_err = 0.0f32;
+            for &t in &[0usize, 15, 24, 39] {
+                let xt = &x_h[t * embd..(t + 1) * embd];
+                let sg: f32 = sgw_h.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                let sh_sc = sigmoid(sg);
+                let mut bo = vec![0.0f32; embd];
+                for d in 0..embd { bo[d] = shexp_h[t * embd + d] * sh_sc; }
+                for s_i in 0..top_k {
+                    let e = eids[t * top_k + s_i] as usize;
+                    let wt = ewts[t * top_k + s_i];
+                    let mut hv = vec![0.0f32; inter];
+                    for j in 0..inter {
+                        let rg = &wg_ref[(e * inter + j) * embd..(e * inter + j + 1) * embd];
+                        let ru = &wu_ref[(e * inter + j) * embd..(e * inter + j + 1) * embd];
+                        let g: f32 = rg.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                        let u: f32 = ru.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+                        hv[j] = silu(g) * u;
+                    }
+                    for d in 0..embd {
+                        let rd = &wd_ref[(e * embd + d) * inter..(e * embd + d + 1) * inter];
+                        let v: f32 = rd.iter().zip(hv.iter()).map(|(a, b)| a * b).sum();
+                        bo[d] += wt * v;
+                    }
+                }
+                for c in 0..hc {
+                    let w_inj = 2.0 * sigmoid(inj_h[t * hc + c]);
+                    for d in 0..embd {
+                        let v = res_h[(t * hc + c) * embd + d] + bo[d] * w_inj;
+                        max_pf_err = max_pf_err.max((gpu_res[(t * hc + c) * embd + d] - v).abs());
+                    }
+                }
+            }
+            eprintln!("[HIP MoE test] {name} prefill M={m_pf} (cnt_e0=25 > 16): max_res_err={max_pf_err:.6}");
+            assert!(max_pf_err < tol_pf, "{name} prefill err={max_pf_err}");
+        }
+        // Test BF16 hc_down_inject (fc_gemv_q8_1 Split-K=4 vec8, N=260, K=8192) and hc_up_pre_mix (BF16 8-warp swizzled, [8192, 256]) at M=1, 2, 8!
+        {
+            let mut seed: u64 = 0x517cc1b727220a95u64;
+            let rand_f32 = |st: &mut u64, scale: f32| -> f32 {
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((*st >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
+                u * scale
+            };
+            let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+            let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+            let hc_k = 8192usize;
+            let hc_n = 260usize;
+            let hc_lr = 256usize;
+            let mut w_dn_bf = vec![0u16; hc_n * hc_k];
+            for v in &mut w_dn_bf { *v = f32_to_bf16(rand_f32(&mut seed, 0.25)); }
+            let mut w_up_bf = vec![0u16; hc_k * hc_lr];
+            for v in &mut w_up_bf { *v = f32_to_bf16(rand_f32(&mut seed, 0.25)); }
+            let d_wdn = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(w_dn_bf.as_ptr() as *const u8, w_dn_bf.len() * 2) });
+            let d_wup = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(w_up_bf.as_ptr() as *const u8, w_up_bf.len() * 2) });
+            for &m in &[1usize, 2, 8] {
+                let mut x_h = vec![0f32; m * hc_k];
+                for v in &mut x_h { *v = rand_f32(&mut seed, 0.5); }
+                let mut lo_h = vec![0f32; m * hc_lr];
+                for v in &mut lo_h { *v = rand_f32(&mut seed, 0.5); }
+                let d_x = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 4) });
+                let d_lo = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(lo_h.as_ptr() as *const u8, lo_h.len() * 4) });
+                let d_y = DevBuf::alloc_zero(dev, m * hc_n * 4);
+                let d_mix = DevBuf::alloc_zero(dev, m * 2048 * 4);
+                unsafe {
+                    cuda_check(fc_gemv_q8_1(d_wdn.ptr, 30, std::ptr::null(), d_x.as_f32(), d_y.as_f32_mut(), m as c_int, hc_n as c_int, hc_k as c_int, stream), "t_bf16_hcd");
+                    cuda_check(fc_hc_up_pre_mix(d_wup.ptr, 30, d_lo.as_f32(), d_x.as_f32(), d_mix.as_f32_mut(), m as c_int, 2048, 4, hc_lr as c_int, stream), "t_bf16_hcu");
+                    cuda_check(fc_stream_sync(stream), "t_bf16_hc_sync");
+                }
+                let mut y_g = vec![0f32; m * hc_n];
+                let mut mix_g = vec![0f32; m * 2048];
+                unsafe { cuda_check(fc_memcpy_d2h(y_g.as_mut_ptr() as *mut c_void, d_y.ptr, y_g.len() * 4), "d2h_y"); }
+                unsafe { cuda_check(fc_memcpy_d2h(mix_g.as_mut_ptr() as *mut c_void, d_mix.ptr, mix_g.len() * 4), "d2h_mix"); }
+                let mut max_err_dn = 0.0f32;
+                for t in 0..m {
+                    for r in 0..hc_n {
+                        let mut acc = 0.0f64;
+                        for k in 0..hc_k { acc += bf16_to_f32(w_dn_bf[r * hc_k + k]) as f64 * x_h[t * hc_k + k] as f64; }
+                        max_err_dn = max_err_dn.max((y_g[t * hc_n + r] - acc as f32).abs());
+                    }
+                }
+                let mut max_err_up = 0.0f32;
+                for t in 0..m {
+                    for d in 0..2048usize {
+                        let mut acc_m = 0.0f64;
+                        for c in 0..4usize {
+                            let row = c * 2048 + d;
+                            let mut dot = 0.0f64;
+                            for k in 0..hc_lr { dot += bf16_to_f32(w_up_bf[row * hc_lr + k]) as f64 * lo_h[t * hc_lr + k] as f64; }
+                            let g = 1.0 / (1.0 + (-dot).exp());
+                            acc_m += x_h[t * hc_k + row] as f64 * g;
+                        }
+                        max_err_up = max_err_up.max((mix_g[t * 2048 + d] - (acc_m * 0.25) as f32).abs());
+                    }
+                }
+                eprintln!("[HIP HC BF16 test] M={m}: hc_down_err={max_err_dn:.6}, hc_up_err={max_err_up:.6}");
+                assert!(max_err_dn < 1e-3, "BF16 hc_down M={m} err={max_err_dn}");
+                assert!(max_err_up < 1e-4, "BF16 hc_up M={m} err={max_err_up}");
+            }
+        }
+
+        // Test native RDNA 3.5 BF16 WMMA dense prefill (smalln [M=40, N=260, K=512] + largeN [M=70, N=1024, K=256])
+        // AND Q8_0 WMMA dense prefill (2-block K=64 largeN [M=70, N=1024, K=512] + smalln [M=40, N=256, K=512])!
+        {
+            let mut seed: u64 = 0x9e3779b97f4a7c15u64;
+            let rand_f32 = |st: &mut u64, scale: f32| -> f32 {
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((*st >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
+                u * scale
+            };
+            let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+            let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+
+            for &(m, n, k, label) in &[(40usize, 260usize, 512usize, "BF16_smalln"), (70, 1024, 256, "BF16_largeN")] {
+                let mut w_bf = vec![0u16; n * k];
+                for v in &mut w_bf { *v = f32_to_bf16(rand_f32(&mut seed, 0.25)); }
+                let mut x_h = vec![0f32; m * k];
+                for v in &mut x_h { *v = rand_f32(&mut seed, 0.5); }
+                let d_w = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(w_bf.as_ptr() as *const u8, w_bf.len() * 2) });
+                let d_x = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 4) });
+                let d_y = DevBuf::alloc_zero(dev, m * n * 4);
+                unsafe {
+                    cuda_check(fc_blas_gemm(d_w.ptr, 30, d_x.as_f32(), d_y.as_f32_mut(), m as c_int, n as c_int, k as c_int, stream), "t_wmma_bf16");
+                    cuda_check(fc_stream_sync(stream), "t_wmma_bf16_sync");
+                }
+                let mut y_g = vec![0f32; m * n];
+                unsafe { cuda_check(fc_memcpy_d2h(y_g.as_mut_ptr() as *mut c_void, d_y.ptr, y_g.len() * 4), "d2h_bf16_wmma"); }
+                let mut max_err = 0.0f32;
+                for t in 0..m {
+                    for r in 0..n {
+                        let mut acc = 0.0f64;
+                        for kk in 0..k { acc += bf16_to_f32(w_bf[r * k + kk]) as f64 * x_h[t * k + kk] as f64; }
+                        max_err = max_err.max((y_g[t * n + r] - acc as f32).abs());
+                    }
+                }
+                eprintln!("[HIP WMMA test] {label} ({m}x{n}x{k}): max_err={max_err:.6}");
+                assert!(max_err < 0.03, "{label} err={max_err}");
+            }
+
+            // Q8_0 dense WMMA (2-block K=64 largeN & 128-bit smalln)
+            for &(m, n, k, label) in &[(40usize, 256usize, 512usize, "Q8_0_smalln"), (70, 1024, 512, "Q8_0_largeN")] {
+                let mut w_f = vec![0f32; n * k];
+                for v in &mut w_f { *v = rand_f32(&mut seed, 0.25); }
+                let mut w_q8 = Vec::with_capacity(n * (k / 32) * 34);
+                let mut w_ref = vec![0f32; n * k];
+                for r in 0..n {
+                    for b in 0..(k / 32) {
+                        let sl = &w_f[r * k + b * 32..r * k + b * 32 + 32];
+                        let amax = sl.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                        let d16 = half::f16::from_f32(d);
+                        let d_f32 = d16.to_f32();
+                        w_q8.extend_from_slice(&d16.to_le_bytes());
+                        for i in 0..32 {
+                            let q = if d_f32 > 0.0 { (sl[i] / d_f32).round().clamp(-127.0, 127.0) as i8 } else { 0i8 };
+                            w_q8.push(q as u8);
+                            w_ref[r * k + b * 32 + i] = d_f32 * (q as f32);
+                        }
+                    }
+                }
+                let mut x_h = vec![0f32; m * k];
+                for v in &mut x_h { *v = rand_f32(&mut seed, 0.5); }
+                let d_w = DevBuf::upload(dev, &w_q8);
+                let d_x = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 4) });
+                let d_y = DevBuf::alloc_zero(dev, m * n * 4);
+                unsafe {
+                    cuda_check(fc_blas_gemm(d_w.ptr, 8, d_x.as_f32(), d_y.as_f32_mut(), m as c_int, n as c_int, k as c_int, stream), "t_wmma_q8");
+                    cuda_check(fc_stream_sync(stream), "t_wmma_q8_sync");
+                }
+                let mut y_g = vec![0f32; m * n];
+                unsafe { cuda_check(fc_memcpy_d2h(y_g.as_mut_ptr() as *mut c_void, d_y.ptr, y_g.len() * 4), "d2h_q8_wmma"); }
+                let mut max_err = 0.0f32;
+                for t in 0..m {
+                    for r in 0..n {
+                        let mut acc = 0.0f64;
+                        for kk in 0..k { acc += w_ref[r * k + kk] as f64 * x_h[t * k + kk] as f64; }
+                        max_err = max_err.max((y_g[t * n + r] - acc as f32).abs());
+                    }
+                }
+                eprintln!("[HIP WMMA test] {label} ({m}x{n}x{k}): max_err={max_err:.6}");
+                assert!(max_err < 0.05, "{label} err={max_err}");
+            }
+        }
+        unsafe { let _ = fc_stream_destroy(stream); }
     }
 }

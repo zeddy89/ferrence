@@ -1,5 +1,5 @@
 {
-  "default_model": "qwen3.8-flash-next",
+  "default_model": "qwen4-35b-a3b-uncensored-q8",
   "models": [
     {
       "id": "qwen3.8-flash-next",

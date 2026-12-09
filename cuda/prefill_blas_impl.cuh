@@ -1286,6 +1286,18 @@ int fc_blas_gemm(
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (ggml_type == FC_TYPE_BF16 && (K & 15) == 0) {
+        if (N <= 512) {
+            k_hip_wmma_dense_bf16_smalln<<<dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4), 0, s>>>(
+                (const uint16_t*)W, x, y, M, N, K
+            );
+        } else {
+            k_hip_wmma_dense_bf16<<<dim3((M + 63) / 64, (N + 63) / 64), dim3(32, 4), 0, s>>>(
+                (const uint16_t*)W, x, y, M, N, K
+            );
+        }
+        return (int)cudaGetLastError();
+    }
     if (ggml_type == FC_TYPE_Q8_0 && (K & 31) == 0) {
         const int nb_k = K >> 5;
         FcBlockQ8_1* qx = ensure_pf_qx(dev, (size_t)M * nb_k);
@@ -1295,7 +1307,7 @@ int fc_blas_gemm(
                 (const uint8_t*)W, qx, y, M, N, K
             );
         } else {
-            k_hip_wmma_dense_q8_0<<<dim3((N + 63) / 64, (M + 63) / 64), dim3(32, 4), 0, s>>>(
+            k_hip_wmma_dense_q8_0<<<dim3((M + 63) / 64, (N + 63) / 64), dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W, qx, y, M, N, K
             );
         }
@@ -1418,10 +1430,13 @@ int fc_moe_prefill_fused(
     FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K);
 
     const int nb_k = K >> 5;
-    k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(cur_x, ws.qx_pf, nb_k);
+    if (!(gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16)) {
+        k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(cur_x, ws.qx_pf, nb_k);
+    }
     k_pf_moe_build_csr<<<1, 256, 0, s>>>(expert_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
 
     auto pf_rb = [](int dt, int dim) -> size_t {
+        if (dt == FC_TYPE_BF16) return (size_t)dim * 2;
         if (dt == FC_TYPE_Q5_1) return (size_t)(dim / 32) * 24;
         if (dt == FC_TYPE_Q8_0) return (size_t)(dim / 32) * 34;
         if (dt == FC_TYPE_Q4_K) return (size_t)(dim / 256) * 144;
@@ -1434,60 +1449,82 @@ int fc_moe_prefill_fused(
     const int nb_i = inter >> 5;
     const size_t drb = pf_rb(down_type, inter);
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-    dim3 g_gu(inter / 64, 512);
-    if (gate_type == FC_TYPE_Q4_K) {
-        k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
-        );
-    } else if (gate_type == FC_TYPE_Q5_K) {
-        k_hip_moe_wmma_proj<FC_TYPE_Q5_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
-        );
-    } else if (gate_type == FC_TYPE_Q8_0) {
-        k_hip_moe_wmma_proj<FC_TYPE_Q8_0, false><<<g_gu, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
-        );
-    } else { return -2; }
-    if (up_type == FC_TYPE_Q4_K) {
-        k_hip_moe_wmma_proj<FC_TYPE_Q4_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
-        );
-    } else if (up_type == FC_TYPE_Q5_K) {
-        k_hip_moe_wmma_proj<FC_TYPE_Q5_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
-        );
-    } else if (up_type == FC_TYPE_Q8_0) {
-        k_hip_moe_wmma_proj<FC_TYPE_Q8_0, true><<<g_gu, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
-        );
-    } else { return -2; }
-    k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, total_pairs), dim3(32, 4), 0, s>>>(
-        ws.h_sorted, ws.qh_sorted, nb_i
-    );
-    cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-    dim3 g_dn(N / 64, 512);
-    if (down_type == FC_TYPE_Q5_K) {
-        k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_down, drb, ws.qh_sorted,
-            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
-        );
-    } else if (down_type == FC_TYPE_Q6_K) {
-        k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_down, drb, ws.qh_sorted,
-            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
-        );
-    } else if (down_type == FC_TYPE_Q5_1) {
-        k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_down, drb, ws.qh_sorted,
-            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
-        );
-    } else if (down_type == FC_TYPE_Q8_0) {
-        k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W_down, drb, ws.qh_sorted,
-            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+    if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0) {
+        k_hip_pf_moe_gu_bf16_splitk2<<<dim3(512, inter / 2), dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, (const float4*)cur_x,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter
         );
     } else {
-        return -3;
+        dim3 g_gu(inter / 64, 512);
+        if (gate_type == FC_TYPE_Q4_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (gate_type == FC_TYPE_Q5_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q5_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (gate_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else { return -2; }
+        if (up_type == FC_TYPE_Q4_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q4_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (up_type == FC_TYPE_Q5_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q5_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (up_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_up, urb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else { return -2; }
+    }
+    const bool hip_dn_0lds = (inter == 512 && (N & 15) == 0 && down_type == FC_TYPE_BF16);
+    if (!hip_dn_0lds) {
+        k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, total_pairs), dim3(32, 4), 0, s>>>(
+            ws.h_sorted, ws.qh_sorted, nb_i
+        );
+    }
+    cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
+    if (hip_dn_0lds && down_type == FC_TYPE_Q8_0) {
+        k_hip_pf_moe_dn_512_q8_0_0lds<<<dim3(N / 16, 512), dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_down, drb, ws.h_sorted,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+        );
+    } else if (hip_dn_0lds && down_type == FC_TYPE_BF16) {
+        k_hip_pf_moe_dn_512_bf16_0lds<<<dim3(N / 16, 512), dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_down, drb, ws.h_sorted,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+        );
+    } else {
+        dim3 g_dn(N / 64, 512);
+        if (down_type == FC_TYPE_Q5_K) {
+            k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+            );
+        } else if (down_type == FC_TYPE_Q6_K) {
+            k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+            );
+        } else if (down_type == FC_TYPE_Q5_1) {
+            k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+            );
+        } else if (down_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.qh_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+            );
+        } else {
+            return -3;
+        }
     }
 #else
     if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
@@ -1621,6 +1658,7 @@ int fc_moe_prefill_hot_only(
     k_pf_moe_build_csr<<<1, 256, 0, s>>>(hot_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
 
     auto pf_rb = [](int dt, int dim) -> size_t {
+        if (dt == FC_TYPE_BF16) return (size_t)dim * 2;
         if (dt == FC_TYPE_Q5_1) return (size_t)(dim / 32) * 24;
         if (dt == FC_TYPE_Q8_0) return (size_t)(dim / 32) * 34;
         if (dt == FC_TYPE_Q4_K) return (size_t)(dim / 256) * 144;
