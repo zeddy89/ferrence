@@ -12,7 +12,7 @@ use crate::tools::{
     extract_tool_schemas, render_qwen4_chat_multimodal, split_multimodal_prompt, ChatMessage,
     OutgoingToolCall, PromptPart, Qwen4OutputParser, StreamEvent,
 };
-use crate::vision::decode_image_source;
+use crate::vision::{decode_image_source, image_token_cache_key};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1675,22 +1675,83 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         let mb = eng.max_batch();
         let mut next_tok = 0i32;
         let mut prefill_err: Option<String> = None;
-        let (cached_len, cache_mode, restore_ms): (usize, &'static str, f64);
+
+        // === PHASE 2: UNIFIED PREFIX CACHE PREPARE (text + multimodal via disjoint 64-bit keys) ===
+        let prompt_keys: Vec<u64> = if !mm_segs.is_empty() {
+            let mut keys = Vec::with_capacity(prompt_len);
+            for seg in &mm_segs {
+                match seg {
+                    PrefillSeg::Text(ids) => {
+                        keys.extend(ids.iter().map(|&t| (t as u32) as u64));
+                    }
+                    PrefillSeg::Image(enc) => {
+                        for t_i in 0..enc.n_tokens {
+                            keys.push(image_token_cache_key(enc.byte_len, enc.hash128, t_i));
+                        }
+                    }
+                }
+            }
+            keys
+        } else {
+            prompt_ids.iter().map(|&t| (t as u32) as u64).collect()
+        };
+
+        let (mut cached_len, mut cache_mode, mut restore_ms) =
+            prefix_cache.prepare_prefill(eng, dflash.as_deref_mut(), &prompt_keys, use_df);
+
+        // Defensive guard: never resume strictly mid-image (rope_delta updates once at image end).
+        if !mm_segs.is_empty() && cached_len > 0 {
+            let mut cursor = 0usize;
+            let mut mid_image = false;
+            for seg in &mm_segs {
+                let slen = match seg {
+                    PrefillSeg::Image(enc) => enc.n_tokens,
+                    PrefillSeg::Text(ids) => ids.len(),
+                };
+                if matches!(seg, PrefillSeg::Image(_)) && cursor < cached_len && cached_len < cursor + slen {
+                    mid_image = true;
+                    break;
+                }
+                cursor += slen;
+            }
+            if mid_image {
+                eng.reset();
+                if let Some(df) = dflash.as_deref_mut() {
+                    df.reset();
+                }
+                cached_len = 0;
+                cache_mode = "mm-cold";
+                restore_ms = 0.0;
+            }
+        }
+
+        if cached_len > 0 {
+            if let Ok(mut g) = tel.inner.lock() {
+                if let Some(ref mut a) = g.active {
+                    a.cached_tokens = cached_len;
+                }
+            }
+        }
+
+        let ckpts = PrefixCache::plan_checkpoints(&prompt_keys, cached_len);
 
         if !mm_segs.is_empty() {
-            // === MULTIMODAL PREFILL (3D IMRoPE + PLE image tokens + DFlash2 context tap) ===
-            eng.reset();
-            if let Some(df) = dflash.as_deref_mut() {
-                df.reset();
-            }
-            cached_len = 0;
-            cache_mode = "mm";
-            restore_ms = 0.0;
-
+            // === MULTIMODAL PREFILL (3D IMRoPE + PLE image tokens + DFlash2 tap + Prefix Checkpoints) ===
             let n_segs = mm_segs.len();
             let s1_stream = eng.stage1_stream();
+            let mut seg_start = 0usize;
+            let mut cp_idx = 0usize;
             for (si, seg) in mm_segs.iter().enumerate() {
                 let is_last_seg = si + 1 == n_segs;
+                let seg_len = match seg {
+                    PrefillSeg::Image(enc) => enc.n_tokens,
+                    PrefillSeg::Text(ids) => ids.len(),
+                };
+                let seg_end = seg_start + seg_len;
+                if seg_end <= cached_len {
+                    seg_start = seg_end;
+                    continue;
+                }
                 match seg {
                     PrefillSeg::Image(enc) => {
                         let rope0 = (eng.pos as i32) - eng.rope_delta;
@@ -1712,8 +1773,9 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                                 }
                             }
                             let embd_slice = &enc.embd[off * enc.n_embd..end * enc.n_embd];
+                            let key_slice = &prompt_keys[seg_start + off..seg_start + end];
                             let pos0 = eng.pos;
-                            if let Err(e) = eng.forward_image_chunk(embd_slice, &abs_tyx, use_df) {
+                            if let Err(e) = eng.forward_image_chunk(embd_slice, &abs_tyx, key_slice, use_df) {
                                 prefill_err = Some(e.to_string());
                                 break;
                             }
@@ -1727,11 +1789,25 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                         }
                         eng.rope_delta += (enc.n_tokens as i32) - (enc.n_pos as i32);
                         eng.has_multimodal = true;
+                        while cp_idx < ckpts.len() && ckpts[cp_idx] < seg_end {
+                            cp_idx += 1;
+                        }
+                        if cp_idx < ckpts.len() && ckpts[cp_idx] == seg_end {
+                            prefix_cache.save_snapshot(eng, if use_df { dflash.as_deref() } else { None });
+                            cp_idx += 1;
+                        }
                     }
                     PrefillSeg::Text(ids) => {
-                        let mut off = 0usize;
+                        let mut off = cached_len.saturating_sub(seg_start);
                         while off < ids.len() {
-                            let end = (off + mb).min(ids.len());
+                            let global_off = seg_start + off;
+                            let next_cp = ckpts.get(cp_idx).copied().unwrap_or(prompt_len);
+                            let target_seg_end = if next_cp > global_off && next_cp <= seg_end {
+                                next_cp - seg_start
+                            } else {
+                                ids.len()
+                            };
+                            let end = (off + mb).min(target_seg_end);
                             let is_final_chunk = is_last_seg && end == ids.len();
                             let pos0 = eng.pos;
                             if use_df {
@@ -1792,21 +1868,19 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                                 }
                             }
                             off = end;
+                            if seg_start + off == next_cp && cp_idx < ckpts.len() {
+                                prefix_cache.save_snapshot(eng, if use_df { dflash.as_deref() } else { None });
+                                cp_idx += 1;
+                            }
                         }
                         if prefill_err.is_some() {
                             break;
                         }
                     }
                 }
+                seg_start = seg_end;
             }
         } else {
-            // === PHASE 2: TEXT-ONLY PREFIX CACHE PREPARE (Tier 0 live / Tier 1 fast or full / Cold) ===
-            let (cl, cm, rm) =
-                prefix_cache.prepare_prefill(eng, dflash.as_deref_mut(), &prompt_ids, use_df);
-            cached_len = cl;
-            cache_mode = cm;
-            restore_ms = rm;
-            let ckpts = PrefixCache::plan_checkpoints(&prompt_ids, cached_len);
 
             // === PHASE 1+2: CHUNKED PREFILL WITH STRATEGIC AUTO-CHECKPOINTING ===
             if use_df {

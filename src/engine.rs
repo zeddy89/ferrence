@@ -188,6 +188,9 @@ impl Drop for VerifyRollbackBufs {
 
 pub struct EnginePrefixState {
     pub tokens: Vec<i32>,
+    pub cache_keys: Vec<u64>,
+    pub rope_delta: i32,
+    pub has_multimodal: bool,
     pub gdn_pool_s0: Vec<u8>,
     pub gdn_pool_s1: Vec<u8>,
     pub gdn_convs: Vec<(usize, Vec<u8>)>,
@@ -199,6 +202,7 @@ pub struct EnginePrefixState {
 impl EnginePrefixState {
     pub fn byte_size(&self) -> usize {
         self.tokens.len() * 4
+            + self.cache_keys.len() * 8
             + self.gdn_pool_s0.len()
             + self.gdn_pool_s1.len()
             + self.gdn_convs.iter().map(|(_, v)| v.len()).sum::<usize>()
@@ -259,6 +263,7 @@ pub struct Qwen4Engine {
     graph_s1: *mut c_void,
     pub use_graphs: bool,
     pub history_tokens: Vec<i32>,
+    pub cache_keys: Vec<u64>,
     pub pos: usize,
     pub rope_delta: i32,
     pub has_multimodal: bool,
@@ -496,6 +501,7 @@ impl Qwen4Engine {
             graph_s1: std::ptr::null_mut(),
             use_graphs,
             history_tokens: Vec::with_capacity(max_ctx),
+            cache_keys: Vec::with_capacity(max_ctx),
             pos: 0,
             rope_delta: 0,
             has_multimodal: false,
@@ -609,6 +615,7 @@ impl Qwen4Engine {
             cuda_check(fc_stream_sync(self.s1.stream), "rst sync1");
         }
         self.history_tokens.clear();
+        self.cache_keys.clear();
         self.pos = 0;
         self.rope_delta = 0;
         self.has_multimodal = false;
@@ -645,6 +652,7 @@ impl Qwen4Engine {
         }
         let pos = self.pos;
         let tokens = self.history_tokens[..pos].to_vec();
+        let cache_keys = self.cache_keys[..pos].to_vec();
         let mut gdn_pool_s0 = vec![0u8; self.gdn_pool_s0.bytes];
         let mut gdn_pool_s1 = vec![0u8; self.gdn_pool_s1.bytes];
         unsafe {
@@ -705,7 +713,18 @@ impl Qwen4Engine {
                 }
             }
         }
-        EnginePrefixState { tokens, gdn_pool_s0, gdn_pool_s1, gdn_convs, ple_conv, attn_kv, attn_qsa }
+        EnginePrefixState {
+            tokens,
+            cache_keys,
+            rope_delta: self.rope_delta,
+            has_multimodal: self.has_multimodal,
+            gdn_pool_s0,
+            gdn_pool_s1,
+            gdn_convs,
+            ple_conv,
+            attn_kv,
+            attn_qsa,
+        }
     }
 
     pub fn restore_prefix(&mut self, st: &EnginePrefixState, restore_kv: bool) {
@@ -768,8 +787,12 @@ impl Qwen4Engine {
             }
         }
         self.pos = st.tokens.len();
+        self.rope_delta = st.rope_delta;
+        self.has_multimodal = st.has_multimodal;
         self.history_tokens.clear();
         self.history_tokens.extend_from_slice(&st.tokens);
+        self.cache_keys.clear();
+        self.cache_keys.extend_from_slice(&st.cache_keys);
     }
 
 
@@ -1565,6 +1588,7 @@ impl Qwen4Engine {
 
         let batch_start = self.history_tokens.len();
         self.history_tokens.extend_from_slice(tokens);
+        self.cache_keys.extend(tokens.iter().map(|&t| (t as u32) as u64));
         let m = tokens.len();
 
         if self.hp.ple_layer.is_some() {
@@ -1945,12 +1969,14 @@ impl Qwen4Engine {
         &mut self,
         embd_f32: &[f32],
         abs_tyx: &[i32],
+        chunk_cache_keys: &[u64],
         tap_dflash: bool,
     ) -> Result<()> {
         let m = abs_tyx.len() / 3;
         assert!(m >= 1 && m <= self.s0.max_batch);
         assert_eq!(embd_f32.len(), m * self.hp.n_embd);
         assert_eq!(abs_tyx.len(), m * 3);
+        assert_eq!(chunk_cache_keys.len(), m);
         assert!(self.pos + m <= self.max_ctx);
 
         let m_i = m as c_int;
@@ -1958,6 +1984,7 @@ impl Qwen4Engine {
         let batch_start = self.history_tokens.len();
         let ple_img_tok = self.hp.ple_image_token_id;
         self.history_tokens.resize(batch_start + m, ple_img_tok);
+        self.cache_keys.extend_from_slice(chunk_cache_keys);
         self.has_multimodal = true;
 
         if self.hp.ple_layer.is_some() {
@@ -2083,6 +2110,7 @@ impl Qwen4Engine {
 
         let batch_start = self.history_tokens.len();
         self.history_tokens.extend_from_slice(tokens);
+        self.cache_keys.extend(tokens.iter().map(|&t| (t as u32) as u64));
 
         if self.hp.ple_layer.is_some() {
             let ple_slice = unsafe {
@@ -2387,6 +2415,7 @@ impl Qwen4Engine {
         let drop_n = block_len - n_commit;
         self.pos -= drop_n;
         self.history_tokens.truncate(self.history_tokens.len() - drop_n);
+        self.cache_keys.truncate(self.cache_keys.len() - drop_n);
 
         let nc = n_commit as c_int;
         let n_k = self.hp.ssm_n_group as c_int;
@@ -2625,6 +2654,7 @@ impl Qwen4Engine {
         let batch_start0 = self.history_tokens.len();
         if m0 > 0 {
             self.history_tokens.extend_from_slice(toks0);
+            self.cache_keys.extend(toks0.iter().map(|&t| (t as u32) as u64));
         }
         let (pos1, batch_start1) = {
             let c2 = self.c2_slot.as_mut().expect("call ensure_c2_slot first");
@@ -2849,6 +2879,7 @@ impl Qwen4Engine {
             let drop0 = m0 - n_commit0;
             self.pos -= drop0;
             self.history_tokens.truncate(self.history_tokens.len() - drop0);
+            self.cache_keys.truncate(self.cache_keys.len() - drop0);
         }
         if m1 > 0 {
             let drop1 = m1 - n_commit1;

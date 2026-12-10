@@ -2,8 +2,8 @@ use crate::dflash::{DfKvSnapshot, DFlash2Drafter};
 use crate::engine::{EnginePrefixState, Qwen4Engine};
 use std::time::Instant;
 
-const IM_END_ID: i32 = 248046;
-const NEWLINE_ID: i32 = 198;
+const IM_END_KEY: u64 = 248046;
+const NEWLINE_KEY: u64 = 198;
 
 pub struct PrefixCheckpoint {
     pub eng: EnginePrefixState,
@@ -53,14 +53,14 @@ impl PrefixCache {
 
     /// Save the current engine (and optional DFlash2) state at `eng.pos` into the LRU.
     pub fn save_snapshot(&mut self, eng: &Qwen4Engine, df: Option<&DFlash2Drafter>) {
-        if !self.is_enabled() || eng.pos < 32 || eng.has_multimodal {
+        if !self.is_enabled() || eng.pos < 32 || eng.cache_keys.len() < eng.pos {
             return;
         }
-        let toks = &eng.history_tokens[..eng.pos];
+        let keys = &eng.cache_keys[..eng.pos];
         let want_df = df.map_or(false, |d| d.ctx_len == eng.pos);
 
         // If an identical prefix is already cached, refresh LRU (and upgrade df_kv if previously missing).
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.eng.tokens.as_slice() == toks) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.eng.cache_keys.as_slice() == keys) {
             self.tick += 1;
             existing.last_used = self.tick;
             if want_df && existing.df.is_none() {
@@ -107,28 +107,29 @@ impl PrefixCache {
         });
     }
 
-    /// Restore the deepest valid cached prefix strictly shorter than `prompt_ids.len()`
+    /// Restore the deepest valid cached prefix strictly shorter than `prompt_keys.len()`
     /// (leaving >= 1 suffix token so the final forward pass produces exact next-token logits).
+    /// Supports both text-only and multimodal prefixes via disjoint 64-bit token/image cache keys.
     /// Returns `(cached_len, mode_label, restore_ms)`.
     pub fn prepare_prefill(
         &mut self,
         eng: &mut Qwen4Engine,
         mut df: Option<&mut DFlash2Drafter>,
-        prompt_ids: &[i32],
+        prompt_keys: &[u64],
         use_df: bool,
     ) -> (usize, &'static str, f64) {
-        if !self.is_enabled() || prompt_ids.len() <= 1 {
+        if !self.is_enabled() || prompt_keys.len() <= 1 {
             eng.reset();
             if let Some(d) = df { d.reset(); }
             self.misses += 1;
             return (0, "cold", 0.0);
         }
 
-        // Tier 0 (0.0 ms): live GPU state is already a strict prefix of prompt_ids!
-        if eng.pos > 0 && !eng.has_multimodal
-            && eng.pos < prompt_ids.len()
-            && eng.history_tokens.len() >= eng.pos
-            && prompt_ids[..eng.pos] == eng.history_tokens[..eng.pos]
+        // Tier 0 (0.0 ms): live GPU state is already a strict prefix of prompt_keys!
+        if eng.pos > 0
+            && eng.pos < prompt_keys.len()
+            && eng.cache_keys.len() >= eng.pos
+            && prompt_keys[..eng.pos] == eng.cache_keys[..eng.pos]
         {
             let df_ok = !use_df || df.as_ref().map_or(false, |d| d.ctx_len == eng.pos);
             if df_ok {
@@ -139,24 +140,24 @@ impl PrefixCache {
 
         // Before modifying live state for a diverging request, preserve the current session tail
         // if it's non-trivial and not yet cached (enables instant multi-session ping-pong!).
-        if eng.pos >= 64 && eng.history_tokens.len() >= eng.pos {
-            let live_toks = &eng.history_tokens[..eng.pos];
-            let already = self.entries.iter().any(|e| e.eng.tokens.as_slice() == live_toks);
+        if eng.pos >= 64 && eng.cache_keys.len() >= eng.pos {
+            let live_keys = &eng.cache_keys[..eng.pos];
+            let already = self.entries.iter().any(|e| e.eng.cache_keys.as_slice() == live_keys);
             if !already {
                 let df_ref = df.as_deref().filter(|d| d.ctx_len == eng.pos);
                 self.save_snapshot(eng, df_ref);
             }
         }
 
-        // Tier 1: find the longest matching checkpoint strictly shorter than prompt_ids.
+        // Tier 1: find the longest matching checkpoint strictly shorter than prompt_keys.
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         for (i, cp) in self.entries.iter().enumerate() {
-            let n = cp.eng.tokens.len();
+            let n = cp.eng.cache_keys.len();
             if n > best_len
-                && n < prompt_ids.len()
+                && n < prompt_keys.len()
                 && (!use_df || cp.df.is_some())
-                && prompt_ids[..n] == cp.eng.tokens[..]
+                && prompt_keys[..n] == cp.eng.cache_keys[..]
             {
                 best_len = n;
                 best_idx = Some(i);
@@ -168,12 +169,13 @@ impl PrefixCache {
             self.tick += 1;
             self.entries[idx].last_used = self.tick;
             let cp = &self.entries[idx];
-            let cp_len = cp.eng.tokens.len();
+            let cp_len = cp.eng.cache_keys.len();
 
-            // Fast path: if live VRAM already contains identical tokens in [0..cp_len],
+            // Fast path: if live VRAM already contains identical keys in [0..cp_len],
             // FullAttn KV (and DFlash2 KV if ctx_len >= cp_len) are still intact -> restore ONLY 63 MiB recurrent state!
-            let live_kv_valid = eng.history_tokens.len() >= cp_len
-                && eng.history_tokens[..cp_len] == cp.eng.tokens[..];
+            let live_kv_valid = eng.pos >= cp_len
+                && eng.cache_keys.len() >= cp_len
+                && eng.cache_keys[..cp_len] == cp.eng.cache_keys[..];
             eng.restore_prefix(&cp.eng, !live_kv_valid);
 
             let mode = if use_df {
@@ -213,16 +215,16 @@ impl PrefixCache {
     ///  2. Last `<|im_end|>\n` boundary (right before `<|im_start|>assistant`) — guarantees multi-turn hit
     ///     even when clients like OpenCode/Hermes strip `<think>...</think>` from prior assistant turns!
     ///  3. Fallback for non-chat prompts: `prompt_ids.len() - 1` when length >= 256.
-    pub fn plan_checkpoints(prompt_ids: &[i32], start_pos: usize) -> Vec<usize> {
-        let len = prompt_ids.len();
+    pub fn plan_checkpoints(prompt_keys: &[u64], start_pos: usize) -> Vec<usize> {
+        let len = prompt_keys.len();
         if len < 64 {
             return Vec::new();
         }
         let mut turn_ends: Vec<usize> = Vec::new();
         let mut i = 0usize;
         while i < len {
-            if prompt_ids[i] == IM_END_ID {
-                let end_idx = if i + 1 < len && prompt_ids[i + 1] == NEWLINE_ID {
+            if prompt_keys[i] == IM_END_KEY {
+                let end_idx = if i + 1 < len && prompt_keys[i + 1] == NEWLINE_KEY {
                     i + 2
                 } else {
                     i + 1
@@ -264,30 +266,48 @@ mod tests {
 
     #[test]
     fn test_plan_checkpoints_multi_turn() {
-        let mut ids = vec![10i32; 100]; // system + tools
-        ids.push(IM_END_ID);
-        ids.push(NEWLINE_ID); // boundary at 102
-        ids.extend(vec![20i32; 40]); // user turn 1
-        ids.push(IM_END_ID);
-        ids.push(NEWLINE_ID); // boundary at 144
-        ids.extend([248045, 77091, 198, 248068]); // <|im_start|>assistant\n<think>
+        let mut keys = vec![10u64; 100]; // system + tools
+        keys.push(IM_END_KEY);
+        keys.push(NEWLINE_KEY); // boundary at 102
+        keys.extend(vec![20u64; 40]); // user turn 1
+        keys.push(IM_END_KEY);
+        keys.push(NEWLINE_KEY); // boundary at 144
+        keys.extend([248045u64, 77091, 198, 248068]); // <|im_start|>assistant\n<think>
 
-        let p0 = PrefixCache::plan_checkpoints(&ids, 0);
+        let p0 = PrefixCache::plan_checkpoints(&keys, 0);
         assert_eq!(p0, vec![102, 144]);
 
         // Second turn starting from cached system boundary (102)
-        let p1 = PrefixCache::plan_checkpoints(&ids, 102);
+        let p1 = PrefixCache::plan_checkpoints(&keys, 102);
         assert_eq!(p1, vec![144]);
 
         // Already at 144 -> nothing left to checkpoint
-        let p2 = PrefixCache::plan_checkpoints(&ids, 144);
+        let p2 = PrefixCache::plan_checkpoints(&keys, 144);
         assert!(p2.is_empty());
     }
 
     #[test]
+    fn test_plan_checkpoints_multimodal_keys() {
+        let mut keys = vec![10u64; 100]; // system prompt
+        keys.push(IM_END_KEY);
+        keys.push(NEWLINE_KEY); // boundary at 102
+        // Visual tokens always have bit 63 set; even if lower bits match IM_END_KEY, never split mid-image!
+        keys.push(IM_END_KEY | (1u64 << 63));
+        keys.push(NEWLINE_KEY | (1u64 << 63));
+        keys.extend((0..50u64).map(|i| (1u64 << 63) | i));
+        keys.extend(vec![20u64; 10]); // user text after image
+        keys.push(IM_END_KEY);
+        keys.push(NEWLINE_KEY); // boundary at 166
+        keys.extend([248045u64, 77091, 198]);
+
+        assert_eq!(PrefixCache::plan_checkpoints(&keys, 0), vec![102, 166]);
+        assert_eq!(PrefixCache::plan_checkpoints(&keys, 102), vec![166]);
+    }
+
+    #[test]
     fn test_plan_checkpoints_raw_completion() {
-        let ids = vec![42i32; 512];
-        assert_eq!(PrefixCache::plan_checkpoints(&ids, 0), vec![511]);
-        assert!(PrefixCache::plan_checkpoints(&ids, 511).is_empty());
+        let keys = vec![42u64; 512];
+        assert_eq!(PrefixCache::plan_checkpoints(&keys, 0), vec![511]);
+        assert!(PrefixCache::plan_checkpoints(&keys, 511).is_empty());
     }
 }

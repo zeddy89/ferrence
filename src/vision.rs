@@ -16,10 +16,12 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 const FVIS_MAGIC: u32 = 0x4656_4953; // "FVIS"
-const MAX_CACHED_IMAGES: usize = 8;
+const MAX_CACHED_IMAGES: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct EncodedImage {
+    pub byte_len: usize,
+    pub hash128: u128,
     pub n_tokens: usize,
     pub n_embd: usize,
     pub n_pos: usize,
@@ -28,6 +30,20 @@ pub struct EncodedImage {
     pub rel_tyx: Vec<i32>,
     /// FP32 visual embeddings, length `n_tokens * n_embd`.
     pub embd: Vec<f32>,
+}
+
+/// Deterministic 64-bit prefix-cache key for visual token `tok_idx` of an encoded image.
+/// Bit 63 is ALWAYS set (`1`), guaranteeing zero collisions with BPE token IDs (`0..n_vocab`).
+#[inline]
+pub fn image_token_cache_key(byte_len: usize, hash128: u128, tok_idx: usize) -> u64 {
+    let mut z = (hash128 as u64)
+        ^ ((hash128 >> 64) as u64).rotate_left(17)
+        ^ (byte_len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (tok_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z = z ^ (z >> 31);
+    z | (1u64 << 63)
 }
 
 struct HelperProc {
@@ -162,6 +178,8 @@ impl VisionEncoder {
         p.stdout.read_exact(embd_bytes)?;
 
         Ok(EncodedImage {
+            byte_len: img_bytes.len(),
+            hash128: fnv1a_128(img_bytes),
             n_tokens,
             n_embd,
             n_pos,
@@ -301,5 +319,11 @@ mod tests {
         let uri = "data:image/png;base64,iVBORw0KGgo=";
         assert_eq!(decode_image_source(uri).unwrap(), vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
         assert!(decode_image_source("https://example.com/a.png").is_err());
+        let k0 = image_token_cache_key(123, 0xABCD, 0);
+        let k1 = image_token_cache_key(123, 0xABCD, 1);
+        let k_other = image_token_cache_key(123, 0xABCE, 0);
+        assert_ne!(k0 >> 63, 0);
+        assert_ne!(k0, k1);
+        assert_ne!(k0, k_other);
     }
 }
