@@ -2147,11 +2147,15 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             let no_copy_draft = std::env::var("FERRENCE_NO_COPY_DRAFT").map_or(false, |v| v == "1");
             let no_async_draft = std::env::var("FERRENCE_NO_ASYNC_DRAFT").map_or(false, |v| v == "1");
             let log_host_gap = std::env::var("FERRENCE_LOG_HOST_GAP").map_or(false, |v| v == "1");
-            let mut token_history: Vec<i32> = Vec::with_capacity(prompt_ids.len() + req.max_tokens.min(4096));
-            token_history.extend_from_slice(&prompt_ids);
-            token_history.push(next_tok);
+            let mut copy_drafter = {
+                let mut init_toks = Vec::with_capacity(prompt_ids.len() + 1);
+                init_toks.extend_from_slice(&prompt_ids);
+                init_toks.push(next_tok);
+                crate::dflash::CopyDrafter::new(&init_toks)
+            };
+            let allow_m16_copy = eng.can_verify_m16() && verify_m == "auto" && std::env::var("FERRENCE_COPY_M16").map_or(false, |v| v == "1");
             enum PendingDraft {
-                Copy { drafts: [i32; 7], confs: [f32; 7], k: usize },
+                Copy(crate::dflash::CopyDraft),
                 GpuAsync { t_launch: Instant },
             }
             let mut pending_draft: Option<PendingDraft> = None;
@@ -2431,7 +2435,7 @@ Connection: close
                         }
                     }
                     next_tok = emitted0[nc0 - 1];
-                    token_history.extend_from_slice(&emitted0);
+                    copy_drafter.push_slice(&emitted0);
 
                     for &tok_out in &emitted1 {
                         if s1.gen_count >= s1.req.max_tokens { s1.alive = false; break; }
@@ -2488,14 +2492,28 @@ Connection: close
                     host_gap_sum_ms += t_ve.elapsed().as_secs_f64() * 1000.0;
                     host_gap_cnt += 1;
                 }
+                let choose_copy_m = |cd: &crate::dflash::CopyDraft, rem_now: usize, pos_now: usize, max_ctx: usize, vt: &[f64; 9]| -> usize {
+                    if cd.widened_m16 && allow_m16_copy && rem_now >= 16 && pos_now + 16 <= max_ctx {
+                        return 16;
+                    }
+                    let mut conf7 = [0.0f32; 7];
+                    let kk = cd.k.min(7);
+                    conf7[..kk].copy_from_slice(&cd.confs[..kk]);
+                    let cap_rem = rem_now.min(kk + 1);
+                    if runtime_adaptive_tms {
+                        crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &conf7, cap_rem, vt)
+                    } else {
+                        crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &conf7, cap_rem)
+                    }
+                };
                 let mut used_copy_draft = false;
-                let (drafts, _confs, dr_ms, m_use) = match pending_draft.take() {
-                    Some(PendingDraft::Copy { drafts: cd, confs: cc, k }) => {
+                let (drafts_vec, dr_ms, m_use): (Vec<i32>, f64, usize) = match pending_draft.take() {
+                    Some(PendingDraft::Copy(cd)) => {
                         used_copy_draft = true;
                         copy_draft_hits += 1;
                         req_copy_hits += 1;
-                        let mu = (k + 1).min(rem).clamp(2, 8);
-                        (cd, cc, 0.0f64, mu)
+                        let mu = choose_copy_m(&cd, rem, pos0, eng.max_ctx, verify_t_ms);
+                        (cd.drafts, 0.0f64, mu)
                     }
                     Some(PendingDraft::GpuAsync { t_launch }) => {
                         let (d, c) = df.finish_draft_block_async(s1_stream);
@@ -2505,28 +2523,20 @@ Connection: close
                         } else {
                             crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &c, rem)
                         };
-                        (d, c, d_ms, mu)
+                        (d.to_vec(), d_ms, mu)
                     }
                     None => {
-                        if !no_copy_draft {
-                            if let Some((cd, cc, k)) = crate::dflash::copy_draft_suffix(&token_history, rem.saturating_sub(1).min(7)) {
-                                used_copy_draft = true;
-                                copy_draft_hits += 1;
-                                req_copy_hits += 1;
-                        req_copy_hits += 1;
-                                let mu = (k + 1).min(rem).clamp(2, 8);
-                                (cd, cc, 0.0f64, mu)
-                            } else {
-                                let t_dr0 = Instant::now();
-                                let (d, c) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
-                                let d_ms = t_dr0.elapsed().as_secs_f64() * 1000.0;
-                                let mu = if runtime_adaptive_tms {
-                                    crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &c, rem, verify_t_ms)
-                                } else {
-                                    crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &c, rem)
-                                };
-                                (d, c, d_ms, mu)
-                            }
+                        let copy_opt = if !no_copy_draft {
+                            copy_drafter.draft(rem, allow_m16_copy && pos0 + 16 <= eng.max_ctx)
+                        } else {
+                            None
+                        };
+                        if let Some(cd) = copy_opt {
+                            used_copy_draft = true;
+                            copy_draft_hits += 1;
+                            req_copy_hits += 1;
+                            let mu = choose_copy_m(&cd, rem, pos0, eng.max_ctx, verify_t_ms);
+                            (cd.drafts, 0.0f64, mu)
                         } else {
                             let t_dr0 = Instant::now();
                             let (d, c) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
@@ -2536,13 +2546,14 @@ Connection: close
                             } else {
                                 crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &c, rem)
                             };
-                            (d, c, d_ms, mu)
+                            (d.to_vec(), d_ms, mu)
                         }
                     }
                 };
-                let mut block = [0i32; 8];
+                let mut block = [0i32; 16];
                 block[0] = next_tok;
-                block[1..8].copy_from_slice(&drafts);
+                let n_copy_blk = (m_use - 1).min(drafts_vec.len());
+                block[1..1 + n_copy_blk].copy_from_slice(&drafts_vec[..n_copy_blk]);
                 let t_vf0 = Instant::now();
                 let target_next = match eng.forward_dflash_step(&block[..m_use], true, true) {
                     Ok(v) => v,
@@ -2614,10 +2625,10 @@ Connection: close
                         }
                     }
                 }
-                let emitted: Vec<i32> = if need_logits {
+                let mut emitted: Vec<i32> = if need_logits {
                     let (vals, ids) = eng.extract_verify_topk(m_use);
                     let n_vocab = eng.hp.n_vocab;
-                    spec_verify_sample_with_provider(m_use, &drafts, &mut rng_state, |row| {
+                    spec_verify_sample_with_provider(m_use, &drafts_vec, &mut rng_state, |row| {
                         let off = row * TOPK_CANDIDATES;
                         build_probs_from_topk(
                             &vals[off..off + TOPK_CANDIDATES],
@@ -2635,7 +2646,7 @@ Connection: close
                 } else {
                     let mut n_match = 0usize;
                     for i in 0..(m_use - 1) {
-                        if target_next[i] == drafts[i] {
+                        if target_next[i] == drafts_vec[i] {
                             n_match += 1;
                         } else {
                             break;
@@ -2643,21 +2654,35 @@ Connection: close
                     }
                     target_next[..n_match + 1].to_vec()
                 };
+                // Protect prefix cache (never commit speculative drafts past first EOS/stop token or max_tokens!)
+                if let Some(eos_idx) = emitted.iter().position(|&t| t == eos_id || t == 248046 || t == 248044) {
+                    emitted.truncate(eos_idx + 1);
+                } else {
+                    let max_emit = req.max_tokens.saturating_sub(gen_count).max(1);
+                    if emitted.len() > max_emit {
+                        emitted.truncate(max_emit);
+                    }
+                }
                 let n_commit = emitted.len();
                 df_rounds += 1;
                 df_commits += n_commit;
+                if used_copy_draft {
+                    copy_drafter.record_outcome(m_use.saturating_sub(1), n_commit.saturating_sub(1));
+                } else {
+                    copy_drafter.note_dflash_round();
+                }
                 eng.rollback_verify(m_use, n_commit);
                 df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
                 next_tok = emitted[n_commit - 1];
-                token_history.extend_from_slice(&emitted);
+                copy_drafter.push_slice(&emitted);
                 let next_rem = req.max_tokens.saturating_sub(gen_count + n_commit);
                 let will_continue = next_rem > 0
                     && eng.pos + 8 <= eng.max_ctx
-                    && !emitted.iter().any(|&t| t == eos_id || t == 151645 || t == 151643);
+                    && !emitted.iter().any(|&t| t == eos_id || t == 248046 || t == 248044);
                 if will_continue {
                     if !no_copy_draft {
-                        if let Some((cd, cc, k)) = crate::dflash::copy_draft_suffix(&token_history, next_rem.saturating_sub(1).min(7)) {
-                            pending_draft = Some(PendingDraft::Copy { drafts: cd, confs: cc, k });
+                        if let Some(cd) = copy_drafter.draft(next_rem, allow_m16_copy && eng.pos + 16 <= eng.max_ctx) {
+                            pending_draft = Some(PendingDraft::Copy(cd));
                         }
                     }
                     if pending_draft.is_none() && !no_async_draft && slot1.is_none() {

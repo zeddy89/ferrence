@@ -42,6 +42,40 @@ __global__ void k_embed_lookup_hc(
             val = fc_load_f16_unaligned(row + d * 2);
         } else if (dtype == FC_TYPE_F32) {
             val = ((const float*)row)[d];
+        } else if (dtype == FC_TYPE_Q4_K) {
+            const int b = d >> 8;
+            const int r = d & 255;
+            const int c = r >> 6;
+            const int is_hi = (r >> 5) & 1;
+            const int l = r & 31;
+            const uint8_t* blk = row + b * 144;
+            const float sc_d = fc_load_f16_unaligned(blk);
+            const float sc_m = fc_load_f16_unaligned(blk + 2);
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qs = blk + 16;
+            uint8_t sc, m;
+            fc_get_scale_min_k4(2 * c + is_hi, scales, sc, m);
+            const uint8_t qb = qs[c * 32 + l];
+            const int qv = is_hi ? (qb >> 4) : (qb & 0x0F);
+            val = sc_d * (float)sc * (float)qv - sc_m * (float)m;
+        } else if (dtype == FC_TYPE_Q5_K) {
+            const int b = d >> 8;
+            const int r = d & 255;
+            const int c = r >> 6;
+            const int is_hi = (r >> 5) & 1;
+            const int l = r & 31;
+            const uint8_t* blk = row + b * 176;
+            const float sc_d = fc_load_f16_unaligned(blk);
+            const float sc_m = fc_load_f16_unaligned(blk + 2);
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qh = blk + 16;
+            const uint8_t* qs = blk + 48;
+            uint8_t sc, m;
+            fc_get_scale_min_k4(2 * c + is_hi, scales, sc, m);
+            const uint8_t qb = qs[c * 32 + l];
+            const int q_lo = is_hi ? (qb >> 4) : (qb & 0x0F);
+            const int q_hi = ((qh[l] >> (2 * c + is_hi)) & 1) ? 16 : 0;
+            val = sc_d * (float)sc * (float)(q_lo + q_hi) - sc_m * (float)m;
         } else if (dtype == FC_TYPE_Q6_K) {
             const int b = d >> 8;
             const int r = d & 255;

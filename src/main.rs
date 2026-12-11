@@ -87,6 +87,18 @@ struct Args {
     /// Benchmark batched M=8 verify forward pass latency
     #[arg(long)]
     bench_m8: bool,
+    /// Teacher-forced graphed verify replay benchmark (deterministic, zero acceptance drift)
+    #[arg(long)]
+    bench_replay: bool,
+    /// Context length to prefill before --bench-replay
+    #[arg(long, default_value_t = 512)]
+    replay_ctx: usize,
+    /// Number of timed M=8 verify rounds in --bench-replay
+    #[arg(long, default_value_t = 30)]
+    replay_rounds: usize,
+    /// Benchmark cold long-prompt prefill throughput across comma-separated lengths (e.g. --bench-prefill 4096,27000)
+    #[arg(long)]
+    bench_prefill: Option<String>,
     /// Run N benchmark repetitions (resetting state each rep) and report median tok/s
     #[arg(long, default_value_t = 1)]
     reps: usize,
@@ -208,6 +220,8 @@ fn main() -> Result<()> {
         } else {
             (args.split_layer, args.reverse_stages)
         }
+    } else if (args.bench_replay || args.bench_prefill.is_some()) && !args.reverse_stages && args.split_layer == 23 {
+        (7, false) // Default Qwen4 min tap layer so PLE stays on Stage 0 and taps on Stage 1
     } else {
         (args.split_layer, args.reverse_stages)
     };
@@ -239,6 +253,115 @@ fn main() -> Result<()> {
             times[times.len()/2], times[0], times[times.len()-1], 4500.0 / times[times.len()/2]);
         #[cfg(feature = "hybrid_runtime")]
         if let Some(ref br) = eng.hybrid { br.print_stats("bench-m8"); }
+        return Ok(());
+    }
+    if args.bench_replay {
+        let tap_layers = vec![7usize, 15, 23, 31, 39].into_iter().filter(|&l| l < hp.n_layer).collect();
+        eng.enable_dflash_verify(tap_layers);
+        let seed_toks = [760i32, 6511, 314, 9338, 369, 11751, 13, 561, 1492, 220, 17, 15, 3847, 821, 510, 2941];
+        let mut ctx_toks = Vec::with_capacity(args.replay_ctx);
+        for i in 0..args.replay_ctx {
+            ctx_toks.push(seed_toks[i % seed_toks.len()] + ((i / seed_toks.len()) % 7) as i32);
+        }
+        let mut off = 0usize;
+        while off < ctx_toks.len() {
+            let end = (off + args.max_batch).min(ctx_toks.len());
+            eng.forward_dflash_prefill_only(&ctx_toks[off..end])?;
+            off = end;
+        }
+        let mut vf_ms = Vec::with_capacity(args.replay_rounds);
+        let mut rb_ms = Vec::with_capacity(args.replay_rounds);
+        // 4 warmup rounds (captures graphs & warms clocks)
+        for r in 0..(args.replay_rounds + 4) {
+            let mut blk = [0i32; 8];
+            for j in 0..8 {
+                blk[j] = seed_toks[(r * 4 + j) % seed_toks.len()];
+            }
+            let t0 = Instant::now();
+            let _ = eng.forward_dflash_step(&blk, true, true)?;
+            let v_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let tr0 = Instant::now();
+            eng.rollback_verify(8, 4);
+            let r_ms = tr0.elapsed().as_secs_f64() * 1000.0;
+            if r >= 4 {
+                vf_ms.push(v_ms);
+                rb_ms.push(r_ms);
+            }
+        }
+        vf_ms.sort_by(|a, b| a.total_cmp(b));
+        rb_ms.sort_by(|a, b| a.total_cmp(b));
+        let v_med = vf_ms[vf_ms.len() / 2];
+        let v_p90 = vf_ms[(vf_ms.len() * 9) / 10];
+        let r_med = rb_ms[rb_ms.len() / 2];
+        println!(
+            "REPLAY M=8 (ctx={}, rounds={}, graphs={}): verify median={:.2} ms (min={:.2}, p90={:.2}) | rollback={:.2} ms | total={:.2} ms -> 4.0-tok={:.1} tok/s, 4.5-tok={:.1} tok/s",
+            args.replay_ctx, args.replay_rounds, !args.no_graphs,
+            v_med, vf_ms[0], v_p90, r_med, v_med + r_med,
+            4000.0 / (v_med + r_med), 4500.0 / (v_med + r_med)
+        );
+        // Also measure graphed T(M) for M=2..8 at this context
+        let mut tm = Vec::new();
+        for m_try in 2..=8usize {
+            let mut ts = Vec::new();
+            for r in 0..8 {
+                let mut blk = [0i32; 8];
+                for j in 0..m_try { blk[j] = seed_toks[(r + j) % seed_toks.len()]; }
+                let t0 = Instant::now();
+                let _ = eng.forward_dflash_step(&blk[..m_try], true, true)?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                eng.rollback_verify(m_try, 1);
+                if r >= 2 { ts.push(dt); }
+            }
+            ts.sort_by(|a, b| a.total_cmp(b));
+            tm.push(format!("M{}={:.2}", m_try, ts[ts.len() / 2]));
+        }
+        if eng.can_verify_m16() {
+            let mut ts16 = Vec::new();
+            for r in 0..8 {
+                let mut blk16 = [0i32; 16];
+                for j in 0..16 { blk16[j] = seed_toks[(r + j) % seed_toks.len()]; }
+                let t0 = Instant::now();
+                let _ = eng.forward_dflash_step(&blk16, true, true)?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                eng.rollback_verify(16, 1);
+                if r >= 2 { ts16.push(dt); }
+            }
+            ts16.sort_by(|a, b| a.total_cmp(b));
+            tm.push(format!("M16={:.2}", ts16[ts16.len() / 2]));
+        }
+        println!("REPLAY T(M) ms: {}", tm.join("  "));
+        #[cfg(feature = "hybrid_runtime")]
+        if let Some(ref br) = eng.hybrid { br.print_stats("bench-replay"); }
+        return Ok(());
+    }
+    if let Some(ref lens_str) = args.bench_prefill {
+        let seed_toks = [760i32, 6511, 314, 9338, 369, 11751, 13, 561, 1492, 220, 17, 15, 3847, 821, 510, 2941];
+        // Warmup 1 chunk so scratch / clocks are warm
+        let warm: Vec<i32> = (0..args.max_batch.min(256)).map(|i| seed_toks[i % seed_toks.len()]).collect();
+        let _ = eng.prefill(&warm, false)?;
+        for part in lens_str.split(',') {
+            let plen: usize = part.trim().parse().unwrap_or(0);
+            if plen == 0 || plen >= args.max_ctx { continue; }
+            let mut toks = Vec::with_capacity(plen);
+            for i in 0..plen {
+                toks.push(seed_toks[i % seed_toks.len()] + ((i / seed_toks.len()) % 11) as i32);
+            }
+            let mut times_ms = Vec::new();
+            for _ in 0..3 {
+                eng.reset();
+                let t0 = Instant::now();
+                let _ = eng.prefill(&toks, false)?;
+                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            let med_ms = times_ms[times_ms.len() / 2];
+            println!(
+                "PREFILL BENCH (len={}, max_batch={}, kv={}): median={:.1} ms ({:.0} tok/s) | min={:.1} ms ({:.0} tok/s)",
+                plen, args.max_batch, args.kv_quant,
+                med_ms, (plen as f64) * 1000.0 / med_ms,
+                times_ms[0], (plen as f64) * 1000.0 / times_ms[0]
+            );
+        }
         return Ok(());
     }
 

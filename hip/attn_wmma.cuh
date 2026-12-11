@@ -22,7 +22,7 @@ static _Float16* g_attn_q_f16[8] = { nullptr };
 extern "C" void fc_init_attn_wmma_scratch_dev(int dev) {
     if (!g_attn_q_f16[dev]) {
         cudaSetDevice(dev);
-        cudaMalloc(&g_attn_q_f16[dev], (size_t)512 * 16 * 256 * sizeof(_Float16));
+        cudaMalloc(&g_attn_q_f16[dev], (size_t)1024 * 16 * 256 * sizeof(_Float16));
     }
 }
 
@@ -449,8 +449,14 @@ static inline int fc_launch_attn_decode_wmma(
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
             M, pos_start, d_pos, 0, n_head, n_head_kv
         );
-    } else {
+    } else if (M <= 8) {
         k_attn_wmma_flash_p1<4, USE_DPOS, KV_Q8, false, false><<<g1, dim3(32, 4), 0, stream>>>(
+            g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
+            g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
+            M, pos_start, d_pos, 0, n_head, n_head_kv
+        );
+    } else {
+        k_attn_wmma_flash_p1<8, USE_DPOS, KV_Q8, false, false><<<g1, dim3(32, 8), 0, stream>>>(
             g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
             M, pos_start, d_pos, 0, n_head, n_head_kv

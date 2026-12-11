@@ -2,61 +2,74 @@
 
 All numbers below are measured on real hardware with **DFlash2 speculative decoding ON** and **Q8_0 KV cache (`--kv-quant q8`)** unless noted otherwise.
 
+> **Benchmark methodology note:** For strict kernel-only A/B comparisons without speculative acceptance drift, use the deterministic teacher-forced graphed verify harness (`--bench-replay --replay-ctx 512|4096`). For fixed-M live HTTP runs without suffix copy-draft overrides, pass `FERRENCE_NO_COPY_DRAFT=1`.
+
 ---
 
 ## 1. Understanding GGUF Size vs. GPU Memory Footprint
 
-Qwen4 models include a large **per-layer embedding (PLE / Engram)** lookup table that Ferrence keeps in zero-copy `mmap` host RAM (only a handful of rows are fetched per token on layer 1). Actual GPU weight footprints are therefore significantly smaller than the GGUF file on disk:
+Qwen4 models include a large **per-layer embedding (PLE / Engram)** lookup table that Ferrence keeps in zero-copy `mmap` host RAM (only a handful of rows are fetched per token on layer 2). Actual GPU weight footprints are therefore significantly smaller than the GGUF file on disk:
 
 | Model / Quant | GGUF on Disk | GPU Weights (Spine + Experts) | Host-mmap PLE |
 |---|---:|---:|---:|
 | `Qwen4-35B-A3B` (`UD-Q4_K_XL`, Unsloth) | `33.75 GiB` | **`22.46 GiB`** (`2.54` spine + `19.92` exps) | `10.77 GiB` |
+| `Qwen4-35B-A3B` (`UD-Q5_K_M`, Unsloth) | `39.47 GiB` | **`24.83 GiB`** (`2.26` spine + `22.57` exps) | `14.31 GiB` |
 | `Qwen4-35B-A3B` (`Q8_0`, Uncensored / Unsloth) | `55.32–55.87 GiB` | **`34.54–35.07 GiB`** (`2.67` spine + `31.87` exps)* | `20.29 GiB` |
 | `Qwen3.8-Flash-Next` (`177B UD-Q4_K_XL`) | `103.69 GiB` | **`76.82 GiB`** (`5.09` spine + `71.73` exps) | `26.85 GiB` |
 
 *\*In hybrid overflow mode, `token_embd.weight` (`0.50 GiB` on `Q8_0`) is also mapped in zero-copy host RAM to reclaim extra hot-expert VRAM.*
 
 ### Two distinct regimes on R9700 (32 GB) + Strix Halo (128 GB)
-Because `UD-Q4_K_XL`'s GPU weights (`22.46 GiB`) fit entirely inside the R9700's 32 GB VRAM while `Q8_0` (`34.54 GiB`) does not, `--features hip-hybrid` operates in **two completely different regimes** on that exact hardware pair:
+Because `UD-Q4_K_XL` (`22.46 GiB`) and `UD-Q5_K_M` (`24.83 GiB`, `Q8_0` spine + `Q5_K` gate/up + `Q6_K` down across all 40 layers) fit entirely inside the R9700's 32 GB VRAM while `Q8_0` (`34.54 GiB`) does not, `--features hip-hybrid` operates in **two completely different regimes** on that exact hardware pair:
 
-1. **All-Hot Single-GPU Regime (`UD-Q4_K_XL` on 32 GB R9700):**
+1. **All-Hot Single-GPU Regime (`UD-Q4_K_XL` or `UD-Q5_K_M` on 32 GB R9700):**
    - `256/256` experts fit on the R9700 (`0/256` cold).
    - Ferrence automatically loads `token_embd` in VRAM, bypasses the cross-GPU ring buffer (`ev_tx_ms = 0.0 ms`), and enables full static HIP Graphs (`M=1` and `M=2..8`).
-   - **The Strix Halo 8060S is not invoked at all during prefill or decode.**
+   - **The Strix Halo 8060S stays on standby and is not invoked during prefill or decode.**
 2. **Dual-HIP Overflow Regime (`Q8_0` on 32 GB R9700, or `UD-Q4_K_XL` / `Q8_0` on a 20 GB RX 7900 XT):**
    - On R9700 + Strix Halo with `Q8_0`, **`200/256` hot experts (`27.57 GiB` total)** stay on the R9700 and **`56/256` cold experts (`6.97 GiB`)** overflow to Strix Halo (`196/60` on ROCm 10.2).
-   - Every layer runs hot experts on R9700 in parallel with cold overflow experts on Strix Halo over a shared zero-copy host ring buffer, with idle-time adaptive rebalancing driving **`98.5–99.2%`** hot-expert hit rates.
+   - Every layer runs hot experts on R9700 inside **captured per-layer HIP graphs** (`41` graph launches/pass vs `~870` eager, **bit-exact SHA parity** with eager) in parallel with cold overflow experts on Strix Halo over a shared zero-copy host ring buffer, with idle-time adaptive rebalancing driving **`98.5–99.2%`** hot-expert hit rates.
 
 ---
 
-## 2. AMD R9700 (32 GB, TB5) + Strix Halo 8060S — ROCm 10.2 vs. `libhrx`
+## 2. AMD R9700 (32 GB, TB5) + Strix Halo 8060S (`libhrx`)
 
-Apples-to-apples live HTTP server A/B (`--verify-m auto --adapt-gamma 1.30 --kv-quant q8 --max-ctx 262144`, `T=0.0`, 256 output tokens per prompt) on the exact same `ferrence-hip-hybrid` binary:
+### 2A. Teacher-Forced Graphed Verify Replay (`--bench-replay`, Zero Acceptance Drift)
 
-### Regime A — All-Hot R9700 (`UD-Q4_K_XL`: 256/256 hot, 0 Halo calls, GPU Graphs ON)
+Deterministic `M=8` verify latency (full 40L forward + 5-layer DFlash2 feature taps + GDN rollback snapshot + LM head + argmax, `KV=q8`, `libhrx`):
 
-| Prompt / Metric (`T=0.0`, 3-rep median) | ROCm 10.2 | `libhrx` (Base) | **`libhrx` + RDNA 4 Kernels** |
-|---|---:|---:|---:|
-| C++20 Binary Search | `117.14 tok/s` | `120.55 tok/s` | **`152.29 tok/s`** *(peak `159.4`)* |
-| Rust Levenshtein | `101.74 tok/s` | `147.28 tok/s` | **`168.91 tok/s`** *(peak `172.8`)* |
-| Python LRU Cache | `113.83 tok/s` | `165.35 tok/s` | **`191.03 tok/s`** *(peak `201.3`)* |
-| Step-by-step Math | — | `226.47 tok/s` | **`251.55 tok/s`** *(peak `267.8`)* |
-| Code-Edit Refactor *(lossless copy drafter)* | — | — | **`356.30 tok/s`** *(`acc=5.67/8`)* |
-| Graphed `M=8` verify / `draft_ms` | `23.37 / 3.42 ms` | `18.35 / 2.81 ms` | **`15.63 / 2.37 ms`** |
-| CLI `--bench-m8` eager steady-state | `19.98 ms` | `19.24 ms` | **`17.47 ms`** |
+| Model / Regime | `ctx=512` `M=8` Verify | `ctx=4096` `M=8` Verify | Graphed `T(M)` (`ctx=512`, `M2..M8` ms) | Notes |
+|---|---:|---:|---|---|
+| **`UD-Q4_K_XL`** *(All-Hot, 256/0)* | **`15.38 ms`** | **`16.26 ms`** | `9.95 / 10.75 / 12.07 / 12.43 / 13.21 / 14.32 / 15.08` | 2 static HIP graphs |
+| **`UD-Q5_K_M`** *(All-Hot, 256/0)* | **`15.88 ms`** | **`16.72 ms`** | `10.00 / 11.13 / 12.59 / 12.98 / 13.84 / 14.97 / 15.93` | Only `+0.50 ms` over Q4 |
+| **`Q8_0` Dual-HIP Eager** *(200/56)* | `26.91 ms` | — | `17.50 / 18.91 / 20.38 / 21.79 / 22.49 / 23.59 / 26.55` | `FERRENCE_HYBRID_GRAPHS=0` |
+| **`Q8_0` Dual-HIP Graphed** *(200/56)* | **`22.42 ms`** *(**`-4.49 ms` / `+20.0%`**)* | — | **`12.81 / 14.48 / 15.97 / 16.62 / 18.43 / 19.90 / 22.05`** | 41 per-layer HIP graphs, bit-exact SHA |
 
-### Regime B — Dual-HIP Overflow (`Q8_0`: R9700 hot + Strix Halo 8060S cold)
+### 2B. Live HTTP Decode (`--verify-m auto --adapt-gamma 1.30 --kv-quant q8 --max-ctx 262144`, `T=0.0`, 256 output tokens)
 
-| Prompt / Metric (`T=0.0`, 3-rep median) | ROCm 10.2 (`196/60`) | `libhrx` Base (`200/56`) | **`libhrx` + RDNA 4 Kernels (`200/56`)** |
-|---|---:|---:|---:|
-| C++20 Binary Search | `95.37 tok/s` | `82.39 tok/s` | **`94.84 tok/s`** *(peak `97.7`)* |
-| Rust Levenshtein | `80.08 tok/s` | `102.42 tok/s` | **`110.75 tok/s`** *(peak `118.2`)* |
-| Python LRU Cache | `92.57 tok/s` | `96.05 tok/s` | **`109.10 tok/s`** *(peak `119.3`)* |
-| Step-by-step Math | — | `120.28 tok/s` | **`163.43 tok/s`** *(peak `173.2`)* |
-| Code-Edit Refactor *(lossless copy drafter)* | — | — | **`208.45 tok/s`** *(`dr=0.00 ms`, `acc=5.67/8`)* |
-| Hot Hit / Cold Latency (`hip_cold_ms`) | `97.8%` / `1.47 ms` | `99.2%` / `1.08 ms` | **`98.6–99.2%`** / **`~1.08 ms`** |
+All three regimes below ran the exact same 4-prompt coding/math suite + verbatim code-edit prompt (`3`-rep median, `libhrx`, upgraded full-context `CopyDrafter` with measured acceptance EMA + EOS prefix-cache clamp):
 
-> **Why `libhrx` is so much faster:** Microbenchmarks on R9700 show 600 graphed no-op launches drop from `2.79 ms` (`4.65 µs`/node) on stock ROCm 10.2 to **`0.26 ms`** (`0.43 µs`/node, **10.7×**) on `libhrx`, and 40× TB5 zero-copy ping-pong drops from `2.76 ms → 1.89 ms` (**32% faster**).
+| Prompt (`T=0.0`, 3-rep median) | **`UD-Q5_K_M`** *(All-Hot, 256/0)* | **`UD-Q4_K_XL`** *(All-Hot, 256/0)* | **`Q8_0` Graphed** *(Dual-HIP, 200/56)* | `Q8_0` Eager *(pre-graph)* |
+|---|---:|---:|---:|---:|
+| C++20 Binary Search | **`192.36 tok/s`** | `141.75–152.29 tok/s` | **`107.51 tok/s`** *(peak `145.3`)* | `94.84 tok/s` |
+| Rust Levenshtein | **`202.43 tok/s`** | `167.67–168.91 tok/s` | **`147.69 tok/s`** *(peak `149.6`)* | `110.75 tok/s` |
+| Python LRU Cache | **`223.35 tok/s`** | `191.03–192.74 tok/s` | **`156.33 tok/s`** *(peak `163.3`)* | `109.10 tok/s` |
+| Step-by-step Math Proof | **`216.73 tok/s`** | `186.89–251.55 tok/s` | **`131.90 tok/s`** *(peak `142.2`)* | `163.43 tok/s` |
+| **Core 4-Prompt Mean** | **`208.72 tok/s`** | **`172.3–190.9 tok/s`** | **`135.86 tok/s`** *(**`+13.7%`**)* | `119.53 tok/s` |
+| Verbatim Code Edit *(copy drafter)* | **`329.22 tok/s`** *(`acc=5.22`)* | **`268.3–356.3 tok/s`** | **`210.99 tok/s`** *(`acc=4.25`)* | `208.45 tok/s` |
+
+> **Why `libhrx` beats stock ROCm 10.2:** Microbenchmarks on R9700 show 600 graphed no-op launches drop from `2.79 ms` (`4.65 µs`/node) on stock ROCm 10.2 to **`0.26 ms`** (`0.43 µs`/node, **10.7×**) on `libhrx`, and 40× TB5 zero-copy ping-pong drops from `2.76 ms → 1.89 ms` (**32% faster**). Earlier stock ROCm 10.2 baselines on the pre-RDNA4 binary measured `101.7–117.1 tok/s` (all-hot `UD-Q4_K_XL`, `23.37 ms` graphed M=8) and `80.1–95.4 tok/s` (`Q8_0` `196/60` eager).
+
+### 2C. Cold Long-Prompt Prefill Scaling (`--bench-prefill 4096,27000`, `KV=q8`, `libhrx`)
+
+| Model (All-Hot R9700) | Prompt Length | `--max-batch 256` | `--max-batch 512` | `--max-batch 1024` | Gain (`256 → 1024`) |
+|---|---:|---:|---:|---:|---:|
+| **`UD-Q4_K_XL`** | `4,096 tok` | `1,493 tok/s` (`2.74 s`) | `1,707 tok/s` (`2.40 s`) | **`1,830 tok/s`** (`2.24 s`) | **`+22.6%`** |
+| **`UD-Q4_K_XL`** | `27,000 tok` | `1,359 tok/s` (`19.87 s`) | `1,551 tok/s` (`17.41 s`) | **`1,646 tok/s`** (`16.40 s`) | **`+21.1%`** |
+| **`UD-Q5_K_M`** | `4,096 tok` | `994 tok/s` (`4.12 s`) | `1,099 tok/s` (`3.73 s`) | **`1,160 tok/s`** (`3.53 s`) | **`+16.7%`** |
+| **`UD-Q5_K_M`** | `27,000 tok` | `935 tok/s` (`28.89 s`) | `1,033 tok/s` (`26.14 s`) | **`1,087 tok/s`** (`24.85 s`) | **`+16.3%`** |
+
+> Per-model `max_batch` in `models.json` keeps `Q8_0` overflow at `256` (zero hot experts evicted) while running `UD-Q5_K_M` at `512` and `UD-Q4_K_XL` at `1024`.
 
 ---
 

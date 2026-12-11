@@ -53,6 +53,9 @@
     if (low.includes('q8')) {
       return { label: 'Q8_0', cls: 'q8' };
     }
+    if (low.includes('q5') || low.includes('ud-q5')) {
+      return { label: 'UD-Q5', cls: 'q4' };
+    }
     if (low.includes('q4') || low.includes('ud-q4')) {
       return { label: 'UD-Q4', cls: 'q4' };
     }

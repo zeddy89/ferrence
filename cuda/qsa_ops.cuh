@@ -12,7 +12,7 @@
 #include <float.h>
 #include <stdint.h>
 
-static constexpr int FC_QSA_RING_SLOTS = 16; // >= 4 + max_verify_m (8) -> zero rollback copy needed!
+static constexpr int FC_QSA_RING_SLOTS = 32; // >= 4 + max_verify_m (16) -> zero rollback copy needed!
 static constexpr int FC_QSA_Q_TILE = 16;     // 16 queries share one coalesced pass over idx_k_cache
 static constexpr int FC_QSA_DECODE_SPLITS = 32;
 
@@ -689,7 +689,7 @@ static inline int fc_launch_attn_qsa_dpos(
     void* out_ptr, int M, const int32_t* d_pos,
     int n_head, int n_head_kv, int top_k_blocks, cudaStream_t stream
 ) {
-    if (M < 1 || M > 8) return -1;
+    if (M < 1 || (M > 8 && M != 16)) return -1;
     int dev = 0; cudaGetDevice(&dev);
     if (!g_attn_part_m[dev]) fc_init_attn_splitk_scratch_dev(dev);
     const int gqa = n_head / n_head_kv;
@@ -706,6 +706,7 @@ static inline int fc_launch_attn_qsa_dpos(
         case 6: k_attn_gqa_splitk_p1<6, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
         case 7: k_attn_gqa_splitk_p1<7, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
         case 8: k_attn_gqa_splitk_p1<8, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
+        case 16: k_attn_gqa_splitk_p1<16, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
     }
     // 2. Long-context sparse kernel (immediate exit when (d_pos[0] + M) / 4 <= top_k_blocks)
     dim3 g_sparse(n_head_kv * g_blocks, FC_QSA_DECODE_SPLITS, M);

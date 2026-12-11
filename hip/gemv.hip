@@ -5431,7 +5431,7 @@ int fc_moe_down_hot_only_q8_1(
         int dev = 0; cudaGetDevice(&dev);
         MoeGroupMeta* gm = g_moe_grp[dev];
         float* tmp = g_moe_down_tmp[dev];
-        k_moe_build_groups<<<1, 128, 0, s>>>(hot_ids, gm, M, top_k);
+        // Note: fc_moe_gate_up_swiglu_q8_1 just populated g_moe_grp[dev] from identical hot_ids!
         dim3 b_g(32, 4);
         dim3 g_g = fc_gfx12_safe_grid_y(dim3(N / 16, M * top_k), b_g);
         if (down_type == FC_TYPE_Q8_0) {

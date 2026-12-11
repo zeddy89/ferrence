@@ -1562,7 +1562,7 @@ int fc_moe_prefill_fused(
     }
 #else
     if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
-        dim3 g_gu = pf_gfx12_safe_grid_y(dim3(inter / 64, 512), dim3(32, 4));
+        dim3 g_gu = dim3(inter / 64, 512);
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
             k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
@@ -1585,7 +1585,7 @@ int fc_moe_prefill_fused(
             ws.h_sorted, ws.qh_sorted, nb_i
         );
         cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-        dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
+        dim3 g_dn = dim3(N / 64, 512);
         if (down_type == FC_TYPE_Q5_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
@@ -1784,7 +1784,7 @@ int fc_moe_prefill_hot_only(
     }
 #else
     if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
-        dim3 g_gu = pf_gfx12_safe_grid_y(dim3(inter / 64, 512), dim3(32, 4));
+        dim3 g_gu = dim3(inter / 64, 512);
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
             k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
@@ -1807,7 +1807,7 @@ int fc_moe_prefill_hot_only(
             ws.h_sorted, ws.qh_sorted, nb_i
         );
         cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-        dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
+        dim3 g_dn = dim3(N / 64, 512);
         if (down_type == FC_TYPE_Q5_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,

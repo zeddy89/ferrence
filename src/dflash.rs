@@ -842,6 +842,181 @@ pub fn copy_draft_suffix(history: &[i32], max_draft: usize) -> Option<([i32; 7],
     Some((drafts, confs, avail))
 }
 
+/// Result of a lossless suffix/copy draft lookup over the full token history.
+#[derive(Clone, Debug)]
+pub struct CopyDraft {
+    pub drafts: Vec<i32>,       // 2..=15 draft tokens
+    pub confs: Vec<f32>,        // per-token confidence derived from measured acceptance EMA + match length
+    pub k: usize,               // number of draft tokens (drafts.len())
+    pub match_len: usize,       // matched suffix length (5..=24)
+    pub widened_m16: bool,      // true when widened to 15 drafts (M=16) after a full copy accept
+}
+
+/// Full-context O(1) bigram suffix drafter with measured acceptance calibration
+/// and dynamic M=16 widening after full copy accepts (0 ms GPU time, 100% lossless).
+pub struct CopyDrafter {
+    tokens: Vec<i32>,
+    /// Maps bigram `(tok[i-1], tok[i])` -> up to last 16 end positions (`i + 1`) across full 256K history.
+    index: std::collections::HashMap<u64, Vec<u32>>,
+    /// Smoothed empirical per-token acceptance rate across recent copy rounds.
+    accept_ema: f32,
+    /// True if the immediately preceding copy round accepted all drafted tokens.
+    prev_full_accept: bool,
+    /// Number of copy rounds recorded so far.
+    rounds: u64,
+}
+
+impl CopyDrafter {
+    const MIN_MATCH: usize = 5;
+    const MAX_MATCH: usize = 24;
+    const MAX_POS_PER_BIGRAM: usize = 16;
+
+    #[inline]
+    fn bigram_key(a: i32, b: i32) -> u64 {
+        ((a as u32 as u64) << 32) | (b as u32 as u64)
+    }
+
+    pub fn new(initial: &[i32]) -> Self {
+        let mut d = Self {
+            tokens: Vec::with_capacity(initial.len() + 1024),
+            index: std::collections::HashMap::with_capacity(initial.len().min(65536)),
+            accept_ema: 0.86,
+            prev_full_accept: false,
+            rounds: 0,
+        };
+        d.push_slice(initial);
+        d
+    }
+
+    pub fn push_slice(&mut self, toks: &[i32]) {
+        for &t in toks {
+            self.tokens.push(t);
+            let n = self.tokens.len();
+            if n >= 2 {
+                let key = Self::bigram_key(self.tokens[n - 2], t);
+                let bucket = self.index.entry(key).or_default();
+                if bucket.len() >= Self::MAX_POS_PER_BIGRAM {
+                    bucket.remove(0);
+                }
+                bucket.push(n as u32);
+            }
+        }
+    }
+
+    pub fn accept_ema(&self) -> f32 {
+        self.accept_ema
+    }
+
+    /// Update empirical acceptance EMA and full-accept streak after verifying a copy draft.
+    /// `drafted` = `m_use - 1` tokens drafted; `accepted_drafts` = `n_commit - 1` drafts accepted.
+    pub fn record_outcome(&mut self, drafted: usize, accepted_drafts: usize) {
+        if drafted == 0 {
+            self.prev_full_accept = false;
+            return;
+        }
+        let obs = (accepted_drafts as f32 / drafted as f32).clamp(0.05, 0.99);
+        let alpha = if self.rounds < 4 { 0.35 } else { 0.22 };
+        self.accept_ema = (1.0 - alpha) * self.accept_ema + alpha * obs;
+        self.prev_full_accept = drafted >= 4 && accepted_drafts >= drafted;
+        self.rounds += 1;
+    }
+
+    /// Reset full-accept streak when a non-copy (DFlash2) round runs.
+    pub fn note_dflash_round(&mut self) {
+        self.prev_full_accept = false;
+    }
+
+    /// Look up the longest recent suffix match across the ENTIRE context (no 16K cutoff).
+    /// - `rem`: remaining tokens allowed by `max_tokens` (so max drafts <= `rem - 1`).
+    /// - `allow_m16`: true when the engine supports graphed M=16 verify (all-hot single GPU).
+    pub fn draft(&self, rem: usize, allow_m16: bool) -> Option<CopyDraft> {
+        let n = self.tokens.len();
+        if n < Self::MIN_MATCH + 2 || rem < 3 {
+            return None;
+        }
+        // If empirical acceptance on this prompt collapsed (e.g., boilerplate false positives),
+        // require a longer 7-token anchor before firing.
+        let min_match = if self.rounds >= 3 && self.accept_ema < 0.45 {
+            7
+        } else {
+            Self::MIN_MATCH
+        };
+
+        let key = Self::bigram_key(self.tokens[n - 2], self.tokens[n - 1]);
+        let candidates = self.index.get(&key)?;
+
+        let mut best_len = 0usize;
+        let mut best_end = 0usize;
+        // Scan candidates newest -> oldest so ties prefer the most recent occurrence.
+        for &end_u32 in candidates.iter().rev() {
+            let end_pos = end_u32 as usize;
+            // Must have >= min_match prefix and >= 2 continuation tokens before current tail `n`.
+            if end_pos < min_match || end_pos + 2 > n {
+                continue;
+            }
+            let max_check = Self::MAX_MATCH.min(end_pos).min(n - 2);
+            let mut mlen = 2usize;
+            while mlen < max_check
+                && self.tokens[end_pos - 1 - mlen] == self.tokens[n - 1 - mlen]
+            {
+                mlen += 1;
+            }
+            let better_len = mlen > best_len;
+            let better_span = mlen == best_len && allow_m16 && self.prev_full_accept
+                && (n - end_pos) >= 15 && (n - best_end) < 15;
+            if mlen >= min_match && (better_len || better_span) {
+                best_len = mlen;
+                best_end = end_pos;
+                if best_len == Self::MAX_MATCH {
+                    break;
+                }
+            }
+        }
+
+        if best_len < min_match {
+            return None;
+        }
+        let avail_full = n - best_end;
+        if avail_full < 2 {
+            return None;
+        }
+
+        // Dynamic M=16 widening: only after a fully accepted copy round when 15+ continuation
+        // tokens exist and engine supports graphed M=16 verify!
+        let widened_m16 = allow_m16 && self.prev_full_accept && avail_full >= 15 && rem >= 16;
+        let max_k = if widened_m16 { 15 } else { (rem - 1).min(7) };
+        let k = avail_full.min(max_k);
+        if k < 2 {
+            return None;
+        }
+
+        // Match-length-aware confidence calibrated by measured acceptance EMA (replaces fixed 0.96).
+        let len_factor = if best_len >= 9 || self.prev_full_accept {
+            1.04
+        } else if best_len >= 7 {
+            0.97
+        } else {
+            0.86
+        };
+        let base_p = (self.accept_ema * len_factor).clamp(0.30, 0.98);
+        let mut drafts = Vec::with_capacity(k);
+        let mut confs = Vec::with_capacity(k);
+        for i in 0..k {
+            drafts.push(self.tokens[best_end + i]);
+            let decay = if self.prev_full_accept { 0.995f32 } else { 0.975f32 };
+            confs.push((base_p * decay.powi(i as i32)).clamp(0.25, 0.98));
+        }
+
+        Some(CopyDraft {
+            drafts,
+            confs,
+            k,
+            match_len: best_len,
+            widened_m16,
+        })
+    }
+}
+
 #[cfg(test)]
 mod copy_draft_tests {
     use super::copy_draft_suffix;
@@ -861,4 +1036,46 @@ mod copy_draft_tests {
         let short = vec![1, 2, 3, 4, 9, 1, 2, 3, 4];
         assert!(copy_draft_suffix(&short, 7).is_none());
     }
+
+    #[test]
+    fn test_copy_drafter_full_context_ema_and_m16_widening() {
+        use super::CopyDrafter;
+        // Build a 24,000-token history where the matching file snippet sits at offset 100
+        // (well past the legacy 16,384-token window!).
+        let mut hist = Vec::with_capacity(24_100);
+        for i in 0..100 {
+            hist.push(5000 + i);
+        }
+        let anchor = [901, 902, 903, 904, 905, 906];
+        let cont: Vec<i32> = (7000..7020).collect();
+        hist.extend_from_slice(&anchor);
+        hist.extend_from_slice(&cont);
+        for i in 0..23_900 {
+            hist.push(10_000 + (i % 4000));
+        }
+        hist.extend_from_slice(&anchor);
+
+        let mut cd = CopyDrafter::new(&hist);
+        // 1. Finds match >23K tokens back (capped at k=7 before full-accept streak)
+        let d1 = cd.draft(64, true).expect("must match beyond 16K window");
+        assert_eq!(d1.k, 7);
+        assert!(!d1.widened_m16);
+        assert_eq!(&d1.drafts[..7], &cont[..7]);
+
+        // 2. After a full accept of cont[..7], pushing cont[..7] widens seamlessly to k=15 (M=16) for cont[7..20]!
+        cd.record_outcome(7, 7);
+        cd.push_slice(&cont[..7]);
+        let d2 = cd.draft(64, true).expect("must widen after full accept");
+        assert!(d2.widened_m16);
+        assert_eq!(d2.k, 15);
+        assert_eq!(&d2.drafts[..13], &cont[7..20]);
+
+        // 3. Repeated boilerplate misses lower accept_ema and tighten anchor threshold
+        for _ in 0..5 {
+            cd.record_outcome(6, 0);
+        }
+        assert!(cd.accept_ema() < 0.45);
+        assert!(!cd.prev_full_accept);
+    }
+
 }

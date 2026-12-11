@@ -8,7 +8,7 @@
 
 static constexpr int FC_ATTN_NS_MAX = 40;        // 2 kv_heads * 40 = 80 CTAs (2 full waves on 40-CU Strix Halo)
 #ifdef __HIP_PLATFORM_AMD__
-static constexpr int FC_ATTN_SCRATCH_SLOTS = 512;  // >= 40*8 (decode) and >= 2*256 (prefill) -> 8 MiB scratch
+static constexpr int FC_ATTN_SCRATCH_SLOTS = 1024; // >= 40*16 (M=16 verify) and >= 4*256 (prefill) -> 16 MiB scratch
 #else
 static constexpr int FC_ATTN_SCRATCH_SLOTS = 2048; // up to 8 splits @ M=256 for Tensor Core FlashAttention -> 32 MiB
 #endif

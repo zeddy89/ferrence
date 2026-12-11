@@ -54,6 +54,60 @@ __global__ void k_embed_lookup_plain(
             val = fc_load_f16_unaligned(row + d * 2);
         } else if (dtype == FC_TYPE_F32) {
             val = ((const float*)row)[d];
+        } else if (dtype == FC_TYPE_Q4_K) {
+            const int b = d >> 8;
+            const int r = d & 255;
+            const int c = r >> 6;
+            const int is_hi = (r >> 5) & 1;
+            const int l = r & 31;
+            const uint8_t* blk = row + b * 144;
+            const float sc_d = fc_load_f16_unaligned(blk);
+            const float sc_m = fc_load_f16_unaligned(blk + 2);
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qs = blk + 16;
+            uint8_t sc, m;
+            fc_get_scale_min_k4(2 * c + is_hi, scales, sc, m);
+            const uint8_t qb = qs[c * 32 + l];
+            const int qv = is_hi ? (qb >> 4) : (qb & 0x0F);
+            val = sc_d * (float)sc * (float)qv - sc_m * (float)m;
+        } else if (dtype == FC_TYPE_Q5_K) {
+            const int b = d >> 8;
+            const int r = d & 255;
+            const int c = r >> 6;
+            const int is_hi = (r >> 5) & 1;
+            const int l = r & 31;
+            const uint8_t* blk = row + b * 176;
+            const float sc_d = fc_load_f16_unaligned(blk);
+            const float sc_m = fc_load_f16_unaligned(blk + 2);
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qh = blk + 16;
+            const uint8_t* qs = blk + 48;
+            uint8_t sc, m;
+            fc_get_scale_min_k4(2 * c + is_hi, scales, sc, m);
+            const uint8_t qb = qs[c * 32 + l];
+            const int q_lo = is_hi ? (qb >> 4) : (qb & 0x0F);
+            const int q_hi = ((qh[l] >> (2 * c + is_hi)) & 1) ? 16 : 0;
+            val = sc_d * (float)sc * (float)(q_lo + q_hi) - sc_m * (float)m;
+        } else if (dtype == FC_TYPE_Q6_K) {
+            const int b = d >> 8;
+            const int r = d & 255;
+            const int half_idx = r >> 7;
+            const int rem = r & 127;
+            const int q_grp = rem >> 5; // 0..3
+            const int l = rem & 31;
+            const int is = l >> 4;
+            const uint8_t* blk = row + b * 210;
+            const uint8_t* ql = blk + half_idx * 64;
+            const uint8_t* qh = blk + 128 + half_idx * 32;
+            const int8_t* sc = (const int8_t*)(blk + 192 + half_idx * 8);
+            const float sc_d = fc_load_f16_unaligned(blk + 208);
+            const uint8_t qhv = qh[l];
+            int qv = 0;
+            if (q_grp == 0)      qv = (int)((ql[l] & 0xF)      | (((qhv >> 0) & 3) << 4)) - 32;
+            else if (q_grp == 1) qv = (int)((ql[l + 32] & 0xF) | (((qhv >> 2) & 3) << 4)) - 32;
+            else if (q_grp == 2) qv = (int)((ql[l] >> 4)       | (((qhv >> 4) & 3) << 4)) - 32;
+            else                 qv = (int)((ql[l + 32] >> 4)  | (((qhv >> 6) & 3) << 4)) - 32;
+            val = sc_d * (float)(sc[is + 2 * q_grp] * qv);
         }
         dst[d] = val;
     }
