@@ -40,10 +40,12 @@ Single-user greedy (`T=0.0`, DFlash2 ON) benchmarks across real hardware:
 | **RTX 5080 + RTX 4080** *(32 GB PCIe)* | `cuda` | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `266–303 tok/s` | 2-stage pipeline across 32 GB VRAM | `962 tok/s` |
 | **RTX 5070 Ti (TB5) + Strix Halo 8060S** | `hybrid` | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | **`183–282 tok/s`** | `183–194` code / `247–282` math; `~115–145 tok/s` at 50K+ ctx (`T=1.0`) | `1,600+ tok/s` |
 | **RTX 5070 Ti (TB5) + Strix Halo 8060S** | `hybrid` | `Qwen4-35B-A3B` (`Q8_0`, 55 GiB) | **`165–203 tok/s`** | `165` code / `203` math; 256K Q8_0 KV | `1,600+ tok/s` |
-| **Radeon AI PRO R9700 (32 GB, TB5) + Strix Halo 8060S** *(Pure ROCm 10.2)* | `hip-hybrid` | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | **`101.7–117.1 tok/s`** | Auto **256/256 all-hot** GPU-Graph fast path (`19.98 ms` M=8 verify, 0 cold) | `274–389 tok/s` *(short)* |
-| **Radeon AI PRO R9700 (32 GB, TB5) + Strix Halo 8060S** *(Pure ROCm 10.2)* | `hip-hybrid` | `Qwen4-35B-A3B` (`Q8_0`, 34.5 GiB) | **`80.1–95.4 tok/s`** | 196 hot R9700 + 60 cold 8060S (**`97.8%`** hot hit, `1.47 ms` cold) | `208–283 tok/s` *(short)* |
+| **Radeon AI PRO R9700 (32 GB, TB5) + Strix Halo 8060S** *(`libhrx`² / ROCm 10.2)* | `hip-hybrid` | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | **`149.4–199.9 tok/s`** *(`101.7–117.1` ROCm)* | Auto **256/256 all-hot** GPU-Graph fast path (`13.88 ms` live verify on `libhrx`) | `461–641 tok/s` *(short)* |
+| **Radeon AI PRO R9700 (32 GB, TB5) + Strix Halo 8060S** *(`libhrx`² / ROCm 10.2)* | `hip-hybrid` | `Qwen4-35B-A3B` (`Q8_0`, 34.5 GiB) | **`103.3–145.4 tok/s`** *(`80.1–95.4` ROCm)* | 200 hot R9700 + 56 cold 8060S (**`99.2%`** hot hit, `1.08 ms` cold) | `294–440 tok/s` *(short)* |
 | **RTX 4080 (TB5) + Strix Halo 8060S** | `hybrid` | `Qwen3.8-Flash-Next` (**177B** `UD-Q4_K_XL`) | `103–115 tok/s` | 177B MoE streaming hot/cold across 16 GB + 128 GB | — |
 | **Strix Halo 8060S Solo** *(128 GB RAM)* | `hip` | `Qwen4-35B-A3B` (`Q8_0`, 256K KV) | `46–68 tok/s` | `46–61` code / `60–68` math, no discrete GPU | `760 tok/s` |
+
+> ² *`libhrx` (`ROCm/hrx-system` drop-in `libamdhip64.so.7`) cuts HIP Graph dispatch overhead 10.7× (`4.65 → 0.43 µs`/node) and speeds up R9700 Dual-HIP by +24–71% over stock ROCm 10.2 with zero binary changes.*
 
 > ¹ *Flagship native PCIe desktop rig (RTX 5080 16 GB + Radeon AI PRO R9700 32 GB, 6000 MT/s DDR5, `9.49 ms/round` = `1.06 ms` draft + `8.34 ms` verify). Includes desktop-rig C8 batching, 84-SM Split-K attention, fused `rx_seq` cold reduction, and `MADV_HUGEPAGE` tuning currently being merged to `master`.*
 

@@ -1,5 +1,5 @@
 use crate::ffi::{
-    fc_device_count, fc_device_info, fc_free_host, FerrenceDeviceInfo,
+    fc_device_count, fc_device_info, FerrenceDeviceInfo,
     cuda_check, fc_event_create, fc_event_destroy, fc_memcpy_d2h, fc_memcpy_d2h_async,
     fc_memcpy_h2d, fc_memcpy_h2d_async, fc_set_device, fc_stream_sync, DevBuf, PinnedHostBuf,
 };
@@ -191,8 +191,15 @@ pub fn select_hybrid_devices() -> Result<(c_int, c_int, String, String)> {
         for d in 0..ndev {
             let mut di = unsafe { std::mem::zeroed::<FerrenceDeviceInfo>() };
             cuda_check(unsafe { fc_device_info(d, &mut di) }, "dual-hip device_info");
-            let is_igpu = unsafe { fc_device_is_integrated(d) } != 0;
-            infos.push((d, is_igpu, di.total_mem_bytes, di.name_str()));
+            let name = di.name_str();
+            let is_igpu = unsafe { fc_device_is_integrated(d) } != 0
+                || name.contains("8060S")
+                || name.contains("8050S")
+                || name.contains("8040S")
+                || name.contains("Radeon(TM) Graphics")
+                || (di.sm_major == 11 && di.sm_minor == 5)
+                || di.total_mem_bytes > (64usize << 30);
+            infos.push((d, is_igpu, di.total_mem_bytes, name));
         }
 
         let (hot_dev, cold_dev) = if let (Some(h), Some(c)) = (env_hot, env_cold) {
@@ -416,40 +423,23 @@ impl HybridBridge {
         let mut rx_hip_dev: *mut c_void = std::ptr::null_mut();
         let rx_use_dma = std::env::var("FERRENCE_RX_ZC").map_or(true, |v| v != "1");
 
-        #[cfg(feature = "hip")]
         {
-            cuda_check(unsafe { fc_set_device(cuda_dev) }, "dual-hip set_dev");
-            cuda_check(unsafe { fc_malloc_host_coherent(&mut tx_host, tx_bytes) }, "hipHostMallocCoherent tx");
-            cuda_check(unsafe { fc_malloc_host_coherent(&mut rx_host, rx_bytes) }, "hipHostMallocCoherent rx");
-            unsafe {
-                std::ptr::write_bytes(tx_host as *mut u8, 0, tx_bytes);
-                std::ptr::write_bytes(rx_host as *mut u8, 0, rx_bytes);
-            }
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut tx_cuda_dev, tx_host) }, "dual-hip hot get_dev_ptr tx");
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut rx_cuda_dev, rx_host) }, "dual-hip hot get_dev_ptr rx");
-            let cold_dev = unsafe { fhc_get_device() };
-            cuda_check(unsafe { fc_set_device(cold_dev) }, "dual-hip set cold_dev");
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut tx_hip_dev, tx_host) }, "dual-hip cold get_dev_ptr tx");
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut rx_hip_dev, rx_host) }, "dual-hip cold get_dev_ptr rx");
-            cuda_check(unsafe { fc_set_device(cuda_dev) }, "dual-hip restore hot_dev");
-        }
-
-        #[cfg(not(feature = "hip"))]
-        {
+            // Unified 4 KiB-aligned zero-copy shared ring buffer: works identically across
+            // CUDA+HIP, Dual-HIP on ROCm (global KFD mapping), and Dual-HIP on libhrx (per-device import).
             unsafe {
                 assert_eq!(posix_memalign(&mut tx_host, 4096, tx_bytes), 0, "posix_memalign tx");
                 assert_eq!(posix_memalign(&mut rx_host, 4096, rx_bytes), 0, "posix_memalign rx");
                 std::ptr::write_bytes(tx_host as *mut u8, 0, tx_bytes);
                 std::ptr::write_bytes(rx_host as *mut u8, 0, rx_bytes);
             }
-
             cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid set_dev");
-            cuda_check(unsafe { fc_host_register_mapped(tx_host, tx_bytes) }, "cudaHostRegister tx");
-            cuda_check(unsafe { fc_host_register_mapped(rx_host, rx_bytes) }, "cudaHostRegister rx");
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut tx_cuda_dev, tx_host) }, "cudaHostGetDevPtr tx");
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut rx_cuda_dev, rx_host) }, "cudaHostGetDevPtr rx");
-            hip_check(unsafe { fhc_register_shared(tx_host, tx_bytes, &mut tx_hip_dev) }, "hipHostRegister tx");
-            hip_check(unsafe { fhc_register_shared(rx_host, rx_bytes, &mut rx_hip_dev) }, "hipHostRegister rx");
+            cuda_check(unsafe { fc_host_register_mapped(tx_host, tx_bytes) }, "hostRegister tx");
+            cuda_check(unsafe { fc_host_register_mapped(rx_host, rx_bytes) }, "hostRegister rx");
+            cuda_check(unsafe { fc_host_get_device_pointer(&mut tx_cuda_dev, tx_host) }, "hostGetDevPtr tx");
+            cuda_check(unsafe { fc_host_get_device_pointer(&mut rx_cuda_dev, rx_host) }, "hostGetDevPtr rx");
+            hip_check(unsafe { fhc_register_shared(tx_host, tx_bytes, &mut tx_hip_dev) }, "cold hipHostRegister tx");
+            hip_check(unsafe { fhc_register_shared(rx_host, rx_bytes, &mut rx_hip_dev) }, "cold hipHostRegister rx");
+            cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid restore hot_dev");
         }
 
         let hot_ids_dev = DevBuf::alloc_zero(cuda_dev, total_slots * 4);
@@ -822,13 +812,6 @@ impl Drop for HybridBridge {
     fn drop(&mut self) {
         unsafe {
             if !self.ev_tx.is_null() { let _ = fc_event_destroy(self.ev_tx); }
-            #[cfg(feature = "hip")]
-            {
-                let _ = fc_set_device(self.cuda_dev);
-                let _ = fc_free_host(self.tx_host);
-                let _ = fc_free_host(self.rx_host);
-            }
-            #[cfg(not(feature = "hip"))]
             {
                 let _ = fhc_unregister_shared(self.tx_host);
                 let _ = fhc_unregister_shared(self.rx_host);

@@ -2379,14 +2379,23 @@ int fhc_register_shared(void* host_ptr, size_t bytes, void** out_hip_dev_ptr) {
     if (_dev_guard.err != hipSuccess) return (int)_dev_guard.err;
     hipError_t e = hipSuccess;
     e = hipHostRegister(host_ptr, bytes, hipHostRegisterMapped);
-    if (e != hipSuccess) return (int)e;
+    if (e == hipErrorHostMemoryAlreadyRegistered) {
+        (void)hipGetLastError(); // clear sticky thread-local error!
+    } else if (e != hipSuccess) {
+        return (int)e;
+    }
     return (int)hipHostGetDevicePointer(out_hip_dev_ptr, host_ptr, 0);
 }
 
 int fhc_unregister_shared(void* host_ptr) {
     if (!host_ptr) return 0;
     fhc::ScopedColdDev _dev_guard;
-    return (int)hipHostUnregister(host_ptr);
+    hipError_t e = hipHostUnregister(host_ptr);
+    if (e == hipErrorHostMemoryNotRegistered) {
+        (void)hipGetLastError();
+        return 0;
+    }
+    return (int)e;
 }
 
 #ifndef FERRENCE_HIP_DEBUG_SYNC_DEFAULT

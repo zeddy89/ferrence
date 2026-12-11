@@ -49,8 +49,8 @@ CARGO_TARGET_DIR=target-hip-hybrid cargo build --release \
 
 | Discrete AMD GPU | Model / Quant | Hot / Cold Experts | Measured / Expected |
 |---|---|---|---|
-| **Radeon AI PRO R9700 (32 GB, TB5)** | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `256/256` hot (`0` cold, GPU Graphs) | **`101.7–117.1 tok/s`** *(verified, ROCm 10.2)* |
-| **Radeon AI PRO R9700 (32 GB, TB5)** | `Qwen4-35B-A3B` (`Q8_0`, 34.5 GiB) | `196/256` hot + `60/256` cold (`97.8%` hit) | **`80.1–95.4 tok/s`** *(verified, ROCm 10.2)* |
+| **Radeon AI PRO R9700 (32 GB, TB5)** | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `256/256` hot (`0` cold, GPU Graphs) | **`149.4–199.9 tok/s`** on `libhrx` / `101.7–117.1 tok/s` on ROCm 10.2 |
+| **Radeon AI PRO R9700 (32 GB, TB5)** | `Qwen4-35B-A3B` (`Q8_0`, 34.5 GiB) | `200/256` hot + `56/256` cold (`99.2%` hit) | **`103.3–145.4 tok/s`** on `libhrx` / `80.1–95.4 tok/s` on ROCm 10.2 |
 | **RX 7900 XT (20 GB, `gfx1100`, 800 GB/s)** | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `~185–205/256` hot + `~51–71/256` cold | Compiles natively (`HIP_HOT_ARCH` includes `gfx1100`); `800 GB/s` GDDR6 + `95%+` hot hit after adaptive rebalance |
 | **RX 7900 XT (20 GB, `gfx1100`, 800 GB/s)** | `Qwen4-35B-A3B` (`Q8_0`) | `~110–125/256` hot + `~131–146/256` cold | Parallel streaming across 7900 XT + 8060S |
 
