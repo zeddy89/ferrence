@@ -12,6 +12,8 @@ pub struct GpuInfo {
     pub index: usize,
     pub vendor: String, // "NVIDIA" | "AMD"
     pub name: String,
+    pub short_name: String,
+    pub is_hot: bool,
     pub role: String,
     pub temp_c: f64,
     pub power_w: f64,
@@ -56,6 +58,7 @@ pub struct ActiveRequestInfo {
 pub struct RecentRequest {
     pub time_hms: String,
     pub id: String,
+    pub model: String,
     pub finish_reason: String,
     pub endpoint: String,
     pub prompt_tokens: usize,
@@ -66,6 +69,7 @@ pub struct RecentRequest {
     pub prefill_s: f64,
     pub duration_s: f64,
     pub dflash_accept: f64,
+    pub copy_hits: usize,
     pub hot_hit_pct: f64,
 }
 
@@ -78,11 +82,21 @@ pub struct LogEntry {
 }
 
 #[derive(Clone, Serialize)]
+pub struct LifecycleEvent {
+    pub seq: u64,
+    pub ts: String,
+    pub kind: String, // "loading" | "loaded" | "unloaded" | "rebalance" | "error"
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Serialize)]
 pub struct DFlashSnapshot {
     pub enabled: bool,
     pub verify_mode: String,
     pub total_rounds: u64,
     pub total_commits: u64,
+    pub copy_draft_hits: u64,
     pub avg_accept: f64,
     pub last_draft_ms: f64,
     pub last_verify_ms: f64,
@@ -144,7 +158,12 @@ pub struct TelemetrySnapshot {
     pub kv_quant: String,
     pub max_ctx: usize,
     pub max_batch: usize,
-    pub state: String, // "Idle" | "Prefilling" | "Generating" | "Thinking"
+    pub runtime: String,
+    pub regime: String,
+    pub status_detail: String,
+    pub loading_elapsed_s: f64,
+    pub last_event: Option<LifecycleEvent>,
+    pub state: String, // "Idle" | "Prefilling" | "Generating" | "Thinking" | "Loading" | "Unloaded"
     pub uptime_s: f64,
     pub queue_depth: usize,
     pub live_decode_tps: f64,
@@ -188,6 +207,11 @@ pub struct TelemetryInner {
     pub kv_quant: String,
     pub max_ctx: usize,
     pub max_batch: usize,
+    pub runtime: String,
+    pub status_detail: String,
+    pub loading_started_at: Option<Instant>,
+    pub event_seq: u64,
+    pub last_event: Option<LifecycleEvent>,
     pub state: String,
     pub queue_depth: usize,
     pub live_decode_tps: f64,
@@ -303,6 +327,11 @@ impl TelemetryHandle {
             kv_quant,
             max_ctx,
             max_batch,
+            runtime: detect_runtime(&mode),
+            status_detail: startup_msg.clone(),
+            loading_started_at: if initial_state == "Loading" { Some(Instant::now()) } else { None },
+            event_seq: 0,
+            last_event: None,
             state: initial_state.into(),
             queue_depth: 0,
             live_decode_tps: 0.0,
@@ -337,6 +366,7 @@ impl TelemetryHandle {
                 verify_mode,
                 total_rounds: 0,
                 total_commits: 0,
+                copy_draft_hits: 0,
                 avg_accept: 0.0,
                 last_draft_ms: 0.0,
                 last_verify_ms: 0.0,
@@ -409,15 +439,35 @@ impl TelemetryHandle {
         Self { inner }
     }
 
-    pub fn set_loading(&self, id: &str, display_name: &str, catalog: Vec<ModelCatalogEntry>) {
+    pub fn set_loading(&self, id: &str, display_name: &str, reason: &str, catalog: Vec<ModelCatalogEntry>) {
         let mut g = self.inner.lock().unwrap();
+        let prev = g.active_model_id.clone();
         g.state = "Loading".into();
         g.loading_model_id = Some(id.to_string());
+        g.loading_started_at = Some(Instant::now());
         g.model_name = format!("Loading {display_name}...");
         g.models = catalog;
         g.last_error = None;
         g.live_decode_tps = 0.0;
         g.live_prefill_tps = 0.0;
+        let detail = if let Some(p) = prev {
+            format!("Switching {p} -> {id} ({reason}) · releasing VRAM & loading weights...")
+        } else {
+            format!("Loading {display_name} ({reason}) · mapping GGUF & uploading weights...")
+        };
+        g.status_detail = detail.clone();
+        g.event_seq += 1;
+        let ts = format_hms();
+        g.last_event = Some(LifecycleEvent {
+            seq: g.event_seq,
+            ts: ts.clone(),
+            kind: "loading".into(),
+            title: format!("Switching model -> {display_name}"),
+            detail: detail.clone(),
+        });
+        g.ticker_line = format!("{ts}  model  {detail}");
+        if g.logs.len() >= 200 { g.logs.pop_front(); }
+        g.logs.push_back(LogEntry { ts, level: "info".into(), source: "model".into(), msg: detail });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -461,14 +511,42 @@ impl TelemetryHandle {
             verify_mode,
             total_rounds: 0,
             total_commits: 0,
+            copy_draft_hits: 0,
             avg_accept: 0.0,
             last_draft_ms: 0.0,
             last_verify_ms: 0.0,
             m_hist: [0; 9],
         };
-        g.hybrid = hybrid;
+        let regime = compute_regime(&g.mode, &hybrid, "Idle");
+        let epl = hybrid.experts_per_layer;
+        let split_note = if hybrid.cold_per_layer == 0 && hybrid.hot_per_layer > 0 && (hybrid.is_hybrid || g.mode.contains("HYBRID")) {
+            format!("{}/{} hot · 0 cold · GPU Graphs ON", hybrid.hot_per_layer, epl)
+        } else if hybrid.is_hybrid && epl > 0 {
+            format!("{}/{} hot + {} cold overflow", hybrid.hot_per_layer, epl, hybrid.cold_per_layer)
+        } else {
+            format!("{} experts/layer", epl)
+        };
+        g.loading_started_at = None;
+        g.status_detail = format!("Ready · {regime} ({split_note}) · {}", g.runtime);
+        let hw_mode = g.mode.clone();
+        g.hybrid = hybrid.clone();
         g.hex_tiers = hex_tiers;
         g.hex_heat = [0; HEX_COUNT];
+        let title = format!("Loaded {}", g.model_name);
+        let detail = format!("{regime} · {split_note} · DFlash2={} · KV={}", if dflash_enabled { "ON" } else { "OFF" }, g.kv_quant);
+        g.event_seq += 1;
+        let ts = format_hms();
+        g.last_event = Some(LifecycleEvent {
+            seq: g.event_seq,
+            ts,
+            kind: "loaded".into(),
+            title,
+            detail,
+        });
+        drop(g);
+        let hw = sample_hardware(&hybrid, &hw_mode, None);
+        let mut g2 = self.inner.lock().unwrap();
+        g2.hardware = hw;
     }
 
     pub fn set_unloaded(&self, catalog: Vec<ModelCatalogEntry>) {
@@ -492,12 +570,40 @@ impl TelemetryHandle {
         g.hybrid.hot_hit_pct = 0.0;
         g.hybrid.cold_hit_pct = 0.0;
         g.hex_heat = [0; HEX_COUNT];
+        g.loading_started_at = None;
+        g.status_detail = "Unloaded · GPU VRAM released".into();
+        g.event_seq += 1;
+        let ts = format_hms();
+        g.last_event = Some(LifecycleEvent {
+            seq: g.event_seq,
+            ts,
+            kind: "unloaded".into(),
+            title: "Model unloaded".into(),
+            detail: "GPU VRAM and host bridge memory released.".into(),
+        });
+        let hyb_snap = g.hybrid.clone();
+        let hw_mode = g.mode.clone();
+        drop(g);
+        let hw = sample_hardware(&hyb_snap, &hw_mode, None);
+        let mut g2 = self.inner.lock().unwrap();
+        g2.hardware = hw;
     }
 
     pub fn set_load_error(&self, err: String, catalog: Vec<ModelCatalogEntry>) {
         let mut g = self.inner.lock().unwrap();
         g.loading_model_id = None;
         g.active_model_id = catalog.iter().find(|m| m.status == "loaded").map(|m| m.id.clone());
+        g.loading_started_at = None;
+        g.status_detail = format!("Error: {err}");
+        g.event_seq += 1;
+        let ts = format_hms();
+        g.last_event = Some(LifecycleEvent {
+            seq: g.event_seq,
+            ts,
+            kind: "error".into(),
+            title: "Model load failed".into(),
+            detail: err.clone(),
+        });
         g.last_error = Some(err);
         g.models = catalog;
         g.state = if g.active_model_id.is_some() { "Idle".into() } else { "Unloaded".into() };
@@ -547,6 +653,11 @@ impl TelemetryHandle {
             kv_quant: g.kv_quant.clone(),
             max_ctx: g.max_ctx,
             max_batch: g.max_batch,
+            runtime: g.runtime.clone(),
+            regime: compute_regime(&g.mode, &g.hybrid, &g.state),
+            status_detail: g.status_detail.clone(),
+            loading_elapsed_s: g.loading_started_at.map_or(0.0, |t| t.elapsed().as_secs_f64()),
+            last_event: g.last_event.clone(),
             state: g.state.clone(),
             uptime_s: g.started_at.elapsed().as_secs_f64(),
             queue_depth: g.queue_depth,
@@ -681,10 +792,14 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                     } else {
                         (0, "Standby eGPU".into())
                     };
+                    let short_name = name.replace("NVIDIA ", "");
+                    let is_hot = hyb.is_hybrid || mode == "CUDA";
                     gpus.push(GpuInfo {
                         index: idx,
                         vendor: "NVIDIA".into(),
                         name,
+                        short_name,
+                        is_hot,
                         role,
                         temp_c,
                         power_w,
@@ -702,7 +817,9 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
         }
     }
 
-    // 2. Poll AMD ROCm GPU via /sys/class/drm/card*/device (Strix Halo Radeon 8060S)
+    // 2. Poll AMD ROCm/libhrx GPUs via /sys/class/drm/card*/device (distinguishes discrete R9700/7900 vs integrated 8060S APU!)
+    let hip_rt = detect_hip_runtime();
+    let all_hot_active = hyb.is_hybrid && hyb.cold_per_layer == 0 && hyb.hot_per_layer > 0;
     if let Ok(rd) = fs::read_dir("/sys/class/drm") {
         let mut cards: Vec<String> = rd
             .flatten()
@@ -716,6 +833,10 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
             if vendor.trim() != "0x1002" {
                 continue;
             }
+            let pci_id = fs::read_to_string(format!("{dev}/device"))
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
             let vram_u = read_u64_file(&format!("{dev}/mem_info_vram_used")).unwrap_or(0);
             let vram_t = read_u64_file(&format!("{dev}/mem_info_vram_total")).unwrap_or(0);
             let gtt_u = read_u64_file(&format!("{dev}/mem_info_gtt_used")).unwrap_or(0);
@@ -723,39 +844,97 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
             let busy = read_u64_file(&format!("{dev}/gpu_busy_percent")).unwrap_or(0) as f64;
             let mut temp_c = 0.0;
             let mut power_w = 0.0;
+            let mut power_limit_w = 0.0;
             if let Ok(hrd) = fs::read_dir(format!("{dev}/hwmon")) {
                 for he in hrd.flatten() {
                     let hp = he.path();
                     if let Some(t) = read_u64_file(&format!("{}/temp1_input", hp.display())) {
                         temp_c = t as f64 / 1000.0;
                     }
-                    if let Some(p) = read_u64_file(&format!("{}/power1_average", hp.display())) {
+                    if let Some(p) = read_u64_file(&format!("{}/power1_average", hp.display()))
+                        .or_else(|| read_u64_file(&format!("{}/power1_input", hp.display())))
+                    {
                         power_w = p as f64 / 1_000_000.0;
+                    }
+                    if let Some(cap) = read_u64_file(&format!("{}/power1_cap", hp.display())) {
+                        power_limit_w = cap as f64 / 1_000_000.0;
                     }
                 }
             }
-            let used_gib = (vram_u + gtt_u) as f64 / (1024.0 * 1024.0 * 1024.0);
-            let tot_gib = (vram_t + gtt_t) as f64 / (1024.0 * 1024.0 * 1024.0);
-            let (experts_held, role) = if hyb.is_hybrid {
-                (hyb.cold_experts_total, "Cold MoE Worker · Unified RAM".into())
-            } else if mode == "HIP" {
-                (hyb.total_experts, "Primary ROCm Inference · Unified RAM".into())
-            } else {
-                (0, "Unified APU".into())
+
+            let is_apu = pci_id == "0x1586" || (vram_t > 0 && vram_t <= 8 * 1024 * 1024 * 1024 && gtt_t >= 32 * 1024 * 1024 * 1024);
+            let (name, short_name, arch, link, default_cap) = match pci_id.as_str() {
+                "0x1586" => ("Radeon 8060S (gfx1151)".into(), "8060S".into(), "RDNA 3.5", "Unified LPDDR5X · 233 GB/s".into(), 120.0),
+                "0x7551" => ("Radeon AI PRO R9700 (gfx1201)".into(), "R9700".into(), "RDNA 4", "GDDR6 · 576 GB/s".into(), 300.0),
+                "0x7550" => ("Radeon RX 9070 XT (gfx1201)".into(), "RX 9070 XT".into(), "RDNA 4", "GDDR6 · 640 GB/s".into(), 304.0),
+                "0x744c" => ("Radeon RX 7900 XT/XTX (gfx1100)".into(), "RX 7900".into(), "RDNA 3", "GDDR6 · 800 GB/s".into(), 315.0),
+                _ => {
+                    let prod = fs::read_to_string(format!("{dev}/product_name"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| if is_apu { "AMD Radeon APU".into() } else { format!("AMD GPU ({pci_id})") });
+                    let short = if is_apu { "AMD APU".into() } else { "AMD GPU".into() };
+                    (prod, short, if is_apu { "RDNA APU" } else { "RDNA" }, if is_apu { "Unified RAM".into() } else { "Discrete VRAM".into() }, 250.0)
+                }
             };
+            if power_limit_w <= 0.0 { power_limit_w = default_cap; }
+
+            let (used_gib, tot_gib) = if is_apu {
+                (
+                    (vram_u + gtt_u) as f64 / (1024.0 * 1024.0 * 1024.0),
+                    (vram_t + gtt_t) as f64 / (1024.0 * 1024.0 * 1024.0),
+                )
+            } else {
+                (
+                    vram_u as f64 / (1024.0 * 1024.0 * 1024.0),
+                    vram_t as f64 / (1024.0 * 1024.0 * 1024.0),
+                )
+            };
+
+            let (is_hot, experts_held, role) = if mode.contains("DUAL-HIP") {
+                if !is_apu {
+                    let r = if all_hot_active {
+                        "All-Hot Single-GPU · Spine · KV · DFlash2 (HIP Graphs)".into()
+                    } else if hyb.total_experts > 0 {
+                        "Hot Experts · Spine · KV · DFlash2".into()
+                    } else {
+                        "Hot Discrete GPU (Idle)".into()
+                    };
+                    (true, hyb.hot_experts_total, r)
+                } else {
+                    let r = if all_hot_active {
+                        "Standby APU (All-Hot on Discrete GPU)".into()
+                    } else if hyb.cold_experts_total > 0 {
+                        "Cold MoE Worker · Unified RAM".into()
+                    } else {
+                        "Unified APU (Standby)".into()
+                    };
+                    (false, hyb.cold_experts_total, r)
+                }
+            } else if hyb.is_hybrid {
+                (false, hyb.cold_experts_total, "Cold MoE Worker · Unified RAM".into())
+            } else if mode == "HIP" {
+                (true, hyb.total_experts, format!("Primary {hip_rt} Inference"))
+            } else {
+                (false, 0, if is_apu { "Unified APU".into() } else { "Standby AMD GPU".into() })
+            };
+
             gpus.push(GpuInfo {
                 index: idx,
                 vendor: "AMD".into(),
-                name: "Radeon 8060S (gfx1151)".into(),
+                name,
+                short_name,
+                is_hot,
                 role,
                 temp_c,
                 power_w,
-                power_limit_w: 120.0,
+                power_limit_w,
                 vram_used_gib: used_gib,
                 vram_total_gib: tot_gib,
                 util_pct: busy,
-                link: "Unified LPDDR5X · 212 GB/s".into(),
-                driver: "ROCm HIP · RDNA 3.5".into(),
+                link,
+                driver: format!("{hip_rt} · {arch}"),
                 experts_held,
             });
             idx += 1;
@@ -769,5 +948,49 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
         cpu_pct: cpu_pct_opt.unwrap_or(0.0),
         ram_used_gib,
         ram_total_gib,
+    }
+}
+
+fn detect_hip_runtime() -> &'static str {
+    use std::sync::OnceLock;
+    static RT: OnceLock<&'static str> = OnceLock::new();
+    *RT.get_or_init(|| {
+        if let Ok(maps) = fs::read_to_string("/proc/self/maps") {
+            if maps.contains("hrx-install") || maps.contains("libhrx") {
+                return "libhrx";
+            }
+        }
+        "ROCm HIP"
+    })
+}
+
+fn detect_runtime(mode: &str) -> String {
+    let hip = detect_hip_runtime();
+    if mode.contains("DUAL-HIP") || mode == "HIP" {
+        hip.to_string()
+    } else if mode.contains("HYBRID") {
+        format!("CUDA + {hip}")
+    } else {
+        "CUDA".to_string()
+    }
+}
+
+fn compute_regime(mode: &str, hyb: &HybridTimingSnapshot, state: &str) -> String {
+    if state == "Loading" {
+        return "Loading".into();
+    }
+    if state == "Unloaded" || hyb.total_experts == 0 {
+        return "Unloaded".into();
+    }
+    if hyb.cold_per_layer == 0 && hyb.hot_per_layer > 0 && (hyb.is_hybrid || mode.contains("HYBRID")) {
+        "All-Hot Single-GPU".into()
+    } else if hyb.is_hybrid {
+        if mode.contains("DUAL-HIP") {
+            "Dual-HIP Overflow".into()
+        } else {
+            "Hybrid Overflow".into()
+        }
+    } else {
+        "Single GPU".into()
     }
 }

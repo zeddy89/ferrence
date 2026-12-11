@@ -8,6 +8,8 @@ use crate::telemetry::{
 const WEB_HTML: &str = include_str!("../web/index.html");
 const WEB_CSS: &str = include_str!("../web/app.css");
 const WEB_JS: &str = include_str!("../web/app.js");
+const WEB_EMBLEM_PNG: &[u8] = include_bytes!("../web/assets/emblem.png");
+const WEB_HERO_BG_WEBP: &[u8] = include_bytes!("../web/assets/hero-bg.webp");
 use crate::tools::{
     extract_tool_schemas, render_qwen4_chat_multimodal, split_multimodal_prompt, ChatMessage,
     OutgoingToolCall, PromptPart, Qwen4OutputParser, StreamEvent,
@@ -733,6 +735,7 @@ impl Slot1Session {
         let rec = RecentRequest {
             time_hms: format_hms(),
             id: self.short_id.clone(),
+            model: self.req_model_name.clone(),
             finish_reason: finish_reason.to_string(),
             endpoint: self.endpoint_tag.to_string(),
             prompt_tokens: self.prompt_len,
@@ -743,6 +746,7 @@ impl Slot1Session {
             prefill_s: pre_s,
             duration_s: dur_s,
             dflash_accept: df_acc_req,
+            copy_hits: 0,
             hot_hit_pct: final_hot_pct,
         };
         {
@@ -845,6 +849,7 @@ enum WorkerCmd {
     },
     LoadModel {
         model_id: String,
+        reason: String,
         reply: Option<std::sync::mpsc::Sender<std::result::Result<(String, f64), String>>>,
     },
     UnloadModel {
@@ -878,6 +883,16 @@ fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (Str
     (piece.to_string(), false)
 }
 
+
+fn write_bytes(stream: &mut TcpStream, content_type: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
 
 fn write_static(stream: &mut TcpStream, content_type: &str, body: &str) {
     let hdr = format!(
@@ -1029,7 +1044,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
 
     let (tx, rx) = std::sync::mpsc::channel::<WorkerCmd>();
     if let Some(lid) = init_loading {
-        let _ = tx.send(WorkerCmd::LoadModel { model_id: lid, reply: None });
+        let _ = tx.send(WorkerCmd::LoadModel { model_id: lid, reason: "startup".into(), reply: None });
     }
 
     let tel_http = tel.clone();
@@ -1061,6 +1076,14 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 }
                 if method == "GET" && path == "/app.js" {
                     write_static(&mut stream, "application/javascript; charset=utf-8", WEB_JS);
+                    return;
+                }
+                if method == "GET" && (path == "/assets/emblem.png" || path == "/favicon.ico") {
+                    write_bytes(&mut stream, "image/png", WEB_EMBLEM_PNG);
+                    return;
+                }
+                if method == "GET" && path == "/assets/hero-bg.webp" {
+                    write_bytes(&mut stream, "image/webp", WEB_HERO_BG_WEBP);
                     return;
                 }
                 if method == "GET" && path == "/api/metrics" {
@@ -1134,14 +1157,14 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                     let canonical = spec.id.clone();
                     if req.wait {
                         let (rtx, rrx) = std::sync::mpsc::channel();
-                        let _ = tx_c.send(WorkerCmd::LoadModel { model_id: canonical.clone(), reply: Some(rtx) });
+                        let _ = tx_c.send(WorkerCmd::LoadModel { model_id: canonical.clone(), reason: "API /api/models/load".into(), reply: Some(rtx) });
                         match rrx.recv() {
                             Ok(Ok((id, secs))) => write_json(&mut stream, "200 OK", &json!({"status": "loaded", "model": id, "load_s": (secs * 100.0).round() / 100.0}).to_string()),
                             Ok(Err(e)) => write_json(&mut stream, "500 Internal Server Error", &json!({"error": {"message": e, "type": "server_error"}}).to_string()),
                             Err(_) => write_json(&mut stream, "500 Internal Server Error", &json!({"error": {"message": "worker channel closed", "type": "server_error"}}).to_string()),
                         }
                     } else {
-                        let _ = tx_c.send(WorkerCmd::LoadModel { model_id: canonical.clone(), reply: None });
+                        let _ = tx_c.send(WorkerCmd::LoadModel { model_id: canonical.clone(), reason: "dashboard".into(), reply: None });
                         write_json(&mut stream, "202 Accepted", &json!({"status": "loading", "model": canonical}).to_string());
                     }
                     return;
@@ -1201,6 +1224,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
     let mut pending_cmds: std::collections::VecDeque<WorkerCmd> = std::collections::VecDeque::new();
 
     let ensure_loaded = |target_id: &str,
+                         reason: &str,
                          active: &mut Option<LoadedModel>,
                          hist_prev: &mut Vec<u32>,
                          #[cfg(feature = "hybrid_runtime")] tokens_since_rebal: &mut usize|
@@ -1217,9 +1241,9 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         tel.set_loading(
             &spec.id,
             &disp,
+            reason,
             registry.catalog_entries(active.as_ref().map(|m| m.spec.id.as_str()), Some(&spec.id)),
         );
-        tel.push_log("info", "engine", format!("Switching model -> {} ({})", spec.id, disp));
 
         unload_active_model(active);
         hist_prev.clear();
@@ -1244,19 +1268,26 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                     loaded.prefix_cache_mb,
                     loaded.dflash.is_some(),
                     loaded.verify_m.clone(),
-                    hyb_meta,
+                    hyb_meta.clone(),
                     hex_tiers,
                     cat,
                 );
+                let regime_tag = if hyb_meta.cold_per_layer == 0 && hyb_meta.hot_per_layer > 0 {
+                    format!("All-Hot Single-GPU ({}/{} hot, 0 cold, GPU Graphs)", hyb_meta.hot_per_layer, hyb_meta.experts_per_layer)
+                } else if hyb_meta.is_hybrid {
+                    format!("Hybrid Overflow ({}/{} hot + {} cold)", hyb_meta.hot_per_layer, hyb_meta.experts_per_layer, hyb_meta.cold_per_layer)
+                } else {
+                    format!("Single GPU ({} experts)", loaded.eng.hp.n_expert)
+                };
                 tel.push_log(
                     "info",
-                    "engine",
+                    "model",
                     format!(
-                        "Loaded {} ({}) in {:.2}s | {} experts | DFlash2={} | KV={}",
+                        "Loaded {} ({}) in {:.2}s | {} | DFlash2={} | KV={}",
                         id,
                         name,
                         secs,
-                        loaded.eng.hp.n_expert,
+                        regime_tag,
                         if loaded.dflash.is_some() { "ON" } else { "OFF" },
                         loaded.kv_quant,
                     ),
@@ -1283,9 +1314,10 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             },
         };
         let (mut stream, method, path, body) = match cmd {
-            WorkerCmd::LoadModel { model_id, reply } => {
+            WorkerCmd::LoadModel { model_id, reason, reply } => {
                 let res = ensure_loaded(
                     &model_id,
+                    &reason,
                     &mut active,
                     &mut hist_prev,
                     #[cfg(feature = "hybrid_runtime")]
@@ -1306,7 +1338,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 }
                 tel.set_unloaded(registry.catalog_entries(None, None));
                 if let Some(pid) = prev_id {
-                    tel.push_log("info", "engine", format!("Unloaded {pid} (GPU VRAM/RAM released)"));
+                    tel.push_log("info", "model", format!("Unloaded {pid} (GPU VRAM/RAM released)"));
                 }
                 if let Some(rtx) = reply {
                     let _ = rtx.send(Ok(()));
@@ -1481,6 +1513,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
 
         if let Err(err_msg) = ensure_loaded(
             &target_spec.id,
+            "API auto-swap",
             &mut active,
             &mut hist_prev,
             #[cfg(feature = "hybrid_runtime")]
@@ -2091,6 +2124,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
 
         let mut df_rounds = 0usize;
         let mut df_commits = 0usize;
+        let mut req_copy_hits = 0usize;
         let mut slot1: Option<Slot1Session> = None;
         let mut c2_extra_tokens: usize = 0;
         if use_df {
@@ -2459,6 +2493,7 @@ Connection: close
                     Some(PendingDraft::Copy { drafts: cd, confs: cc, k }) => {
                         used_copy_draft = true;
                         copy_draft_hits += 1;
+                        req_copy_hits += 1;
                         let mu = (k + 1).min(rem).clamp(2, 8);
                         (cd, cc, 0.0f64, mu)
                     }
@@ -2477,6 +2512,8 @@ Connection: close
                             if let Some((cd, cc, k)) = crate::dflash::copy_draft_suffix(&token_history, rem.saturating_sub(1).min(7)) {
                                 used_copy_draft = true;
                                 copy_draft_hits += 1;
+                                req_copy_hits += 1;
+                        req_copy_hits += 1;
                                 let mu = (k + 1).min(rem).clamp(2, 8);
                                 (cd, cc, 0.0f64, mu)
                             } else {
@@ -2816,6 +2853,7 @@ Connection: close
         let rec = RecentRequest {
             time_hms: format_hms(),
             id: short_id.clone(),
+            model: active_model_id.clone(),
             finish_reason: finish_reason.to_string(),
             endpoint: endpoint_tag.to_string(),
             prompt_tokens: prompt_len,
@@ -2826,6 +2864,7 @@ Connection: close
             prefill_s: pre_s,
             duration_s: dur_s,
             dflash_accept: df_acc_req,
+            copy_hits: req_copy_hits,
             hot_hit_pct: final_hot_pct,
         };
         {
@@ -2838,6 +2877,12 @@ Connection: close
             g.tokens_written += gen_count as u64;
             g.time_generating_s += dec_s;
             if tps > g.best_decode_tps { g.best_decode_tps = tps; }
+            g.dflash.copy_draft_hits += req_copy_hits as u64;
+            if tps > 0.0 {
+                if let Some(last) = g.decode_series.back_mut() {
+                    if *last < tps * 0.5 { *last = (tps * 10.0).round() / 10.0; }
+                }
+            }
             g.last_request = Some(rec.clone());
             if g.recent_requests.len() >= 20 { g.recent_requests.pop_back(); }
             g.recent_requests.push_front(rec);

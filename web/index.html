@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Ferrence — Dual-GPU Hybrid Telemetry</title>
+  <title>Ferrence — GPU Inference Telemetry</title>
+  <link rel="icon" type="image/png" href="/assets/emblem.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600;700&family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -12,86 +13,107 @@
 <body>
   <header class="topbar">
     <div class="brand-left">
-      <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
-        <polygon points="14,2 24,8 24,20 14,26 4,20 4,8" fill="none" stroke="#FF7A3D" stroke-width="1.8"/>
-        <polygon points="14,7.5 19.6,10.75 19.6,17.25 14,20.5 8.4,17.25 8.4,10.75" fill="#FF7A3D" fill-opacity="0.22" stroke="#FF7A3D" stroke-width="1.4"/>
-        <circle cx="14" cy="14" r="2.2" fill="#FF7A3D"/>
-      </svg>
+      <div id="brand-emblem-wrap" class="brand-emblem-wrap">
+        <img src="/assets/emblem.png" alt="Ferrence" class="brand-emblem" width="30" height="30">
+      </div>
       <span class="wordmark">Ferrence</span>
       <span class="slash">/</span>
       <div class="model-picker">
         <select id="model-select" class="model-select" aria-label="Select model"></select>
         <button id="btn-unload" type="button" class="unload-btn" hidden>Unload</button>
       </div>
-      <span id="hdr-mode" class="mode-pill">HYBRID CUDA+HIP</span>
+      <span id="hdr-mode" class="mode-pill">HYBRID</span>
+      <span id="hdr-regime" class="regime-pill" hidden>ALL-HOT</span>
+      <span id="hdr-runtime" class="runtime-pill" hidden>libhrx</span>
     </div>
     <div class="brand-right">
-      <span id="hdr-state" class="state-label idle">Idle</span>
-      <span id="hdr-host" class="host-label">192.168.1.242:8080</span>
+      <span class="state-wrap">
+        <i id="hdr-state-dot" class="state-dot idle"></i>
+        <span id="hdr-state" class="state-label idle">Idle</span>
+      </span>
+      <span id="hdr-host" class="host-label">—</span>
     </div>
   </header>
 
+  <!-- LIVE MODEL-SWITCH / ACTIVITY BANNER (shown during loading, errors, or unloaded state) -->
+  <div id="activity-banner" class="activity-banner" hidden>
+    <div class="activity-inner">
+      <div class="activity-left">
+        <span id="act-spinner" class="act-spinner"></span>
+        <span id="act-badge" class="act-badge">LOADING</span>
+        <span id="act-text" class="act-text">Switching model...</span>
+      </div>
+      <div class="activity-right">
+        <span id="act-timer" class="act-timer">0.0 s</span>
+      </div>
+    </div>
+    <div class="activity-bar"><div id="act-bar-fill" class="activity-bar-fill"></div></div>
+  </div>
+
   <main class="canvas">
-    <!-- HERO BAND: Decode | Prefill | Experts -->
-    <section class="hero-grid" aria-label="Speed and expert residency">
-      <!-- DECODE -->
-      <div class="hero-col">
-        <div class="col-head">
-          <span class="kicker">DECODE</span>
-          <span id="dec-scope" class="kicker-sub">last request</span>
+    <!-- HERO BAND: Decode | Prefill | Experts (with Nano Banana micro-hex atmospheric backdrop) -->
+    <section class="hero-band" aria-label="Speed and expert residency">
+      <div class="hero-bg" aria-hidden="true"></div>
+      <div class="hero-grid">
+        <!-- DECODE -->
+        <div class="hero-col">
+          <div class="col-head">
+            <span class="kicker">DECODE</span>
+            <span id="dec-scope" class="kicker-sub">last request</span>
+          </div>
+          <div class="kpi-row">
+            <span id="dec-kpi" class="kpi-hero">-</span>
+            <span class="kpi-unit">tok/s</span>
+          </div>
+          <div id="dec-sub" class="kpi-sub">1 slot · idle</div>
+          <div class="spark-wrap">
+            <span id="dec-max" class="spark-max">250</span>
+            <svg id="dec-chart" class="spark-svg" viewBox="0 0 420 120" preserveAspectRatio="none"></svg>
+          </div>
         </div>
-        <div class="kpi-row">
-          <span id="dec-kpi" class="kpi-hero">-</span>
-          <span class="kpi-unit">tok/s</span>
-        </div>
-        <div id="dec-sub" class="kpi-sub">1 slot · idle</div>
-        <div class="spark-wrap">
-          <span id="dec-max" class="spark-max">250</span>
-          <svg id="dec-chart" class="spark-svg" viewBox="0 0 420 120" preserveAspectRatio="none"></svg>
-        </div>
-      </div>
 
-      <!-- PREFILL -->
-      <div class="hero-col">
-        <div class="col-head">
-          <span class="kicker">PREFILL</span>
-          <span id="pre-scope" class="kicker-sub"></span>
+        <!-- PREFILL -->
+        <div class="hero-col">
+          <div class="col-head">
+            <span class="kicker">PREFILL</span>
+            <span id="pre-scope" class="kicker-sub">last prompt</span>
+          </div>
+          <div class="kpi-row kpi-row-md">
+            <span id="pre-kpi" class="kpi-md">-</span>
+            <span id="pre-unit" class="kpi-unit" style="display:none">tok/s</span>
+          </div>
+          <div id="pre-sub" class="kpi-sub">no prompts yet</div>
+          <div class="spark-wrap spark-wrap-md">
+            <span id="pre-max" class="spark-max">2k</span>
+            <svg id="pre-chart" class="spark-svg" viewBox="0 0 360 120" preserveAspectRatio="none"></svg>
+          </div>
         </div>
-        <div class="kpi-row kpi-row-md">
-          <span id="pre-kpi" class="kpi-md">-</span>
-          <span id="pre-unit" class="kpi-unit" style="display:none">tok/s</span>
-        </div>
-        <div id="pre-sub" class="kpi-sub">no prompts yet</div>
-        <div class="spark-wrap spark-wrap-md">
-          <span id="pre-max" class="spark-max">2k</span>
-          <svg id="pre-chart" class="spark-svg" viewBox="0 0 360 120" preserveAspectRatio="none"></svg>
-        </div>
-      </div>
 
-      <!-- EXPERTS HONEYCOMB -->
-      <div class="hero-col">
-        <div class="col-head">
-          <span class="kicker">EXPERTS</span>
-          <span id="exp-profile-tag" class="kicker-sub">profiled hotness</span>
-        </div>
-        <div class="exp-tiers">
-          <div class="exp-tier">
-            <span class="tier-label"><i class="dot dot-vram"></i><span id="lbl-tier0">RTX 4080 Hot</span></span>
-            <span id="pct-tier0" class="tier-val">-</span>
+        <!-- EXPERTS HONEYCOMB -->
+        <div class="hero-col">
+          <div class="col-head">
+            <span class="kicker">EXPERTS</span>
+            <span id="exp-profile-tag" class="kicker-sub">profiled hotness</span>
           </div>
-          <div class="exp-tier">
-            <span class="tier-label"><i class="dot dot-cold"></i><span id="lbl-tier1">8060S Cold</span></span>
-            <span id="pct-tier1" class="tier-val">-</span>
+          <div class="exp-tiers">
+            <div class="exp-tier">
+              <span class="tier-label"><i class="dot dot-vram"></i><span id="lbl-tier0">Hot GPU</span></span>
+              <span id="pct-tier0" class="tier-val">-</span>
+            </div>
+            <div class="exp-tier">
+              <span class="tier-label"><i class="dot dot-cold"></i><span id="lbl-tier1">Cold GPU</span></span>
+              <span id="pct-tier1" class="tier-val">-</span>
+            </div>
+            <div class="exp-tier">
+              <span class="tier-label"><i class="dot dot-cpu"></i>CPU · PLE</span>
+              <span id="pct-tier2" class="tier-val">mmap</span>
+            </div>
           </div>
-          <div class="exp-tier">
-            <span class="tier-label"><i class="dot dot-cpu"></i>CPU · RAM</span>
-            <span id="pct-tier2" class="tier-val">0.0%</span>
+          <svg id="hex-grid" class="hex-svg" viewBox="0 0 448 228" aria-label="Expert honeycomb map"></svg>
+          <div class="hex-foot">
+            <span id="hex-count">640 of 10,240 shown</span>
+            <span id="hex-legend">Bright: recent · <span class="hl-blue">Blue: cold</span></span>
           </div>
-        </div>
-        <svg id="hex-grid" class="hex-svg" viewBox="0 0 448 228" aria-label="Expert honeycomb map"></svg>
-        <div class="hex-foot">
-          <span id="hex-count">640 of 10,240 shown</span>
-          <span>Bright: recent · <span class="hl-blue">Blue: 8060S cold</span></span>
         </div>
       </div>
     </section>
@@ -109,7 +131,7 @@
       <div class="req-grid">
         <!-- Col 1: Queue + Recent Requests -->
         <div class="detail-col">
-          <div class="sub-head">QUEUE</div>
+          <div class="sub-head">LIVE ACTIVITY &amp; QUEUE</div>
           <div id="queue-line" class="muted-line">Queue empty · no request is waiting</div>
           <div id="active-slot-box" class="active-box" style="display:none"></div>
 
@@ -119,7 +141,7 @@
               <tr>
                 <th>Time</th>
                 <th>ID</th>
-                <th>Endpoint</th>
+                <th>Model</th>
                 <th class="num">Output</th>
                 <th class="num">Rate</th>
                 <th class="num">Duration</th>
@@ -146,26 +168,27 @@
           </div>
         </div>
 
-        <!-- Col 3: Last Request / Best / Prefix Cache -->
+        <!-- Col 3: Last Request + Best + Prefix Cache -->
         <div class="detail-col">
           <div class="sub-head">LAST REQUEST</div>
           <div class="kv-list">
+            <div class="kv-row"><span>Model</span><span id="last-model">-</span></div>
             <div class="kv-row"><span>Prompt</span><span id="last-prompt">-</span></div>
-            <div class="kv-row"><span>Prefix cache hit</span><span id="last-cache">-</span></div>
+            <div class="kv-row"><span>Cache hit</span><span id="last-cache">-</span></div>
             <div class="kv-row"><span>Decode</span><span id="last-decode">-</span></div>
           </div>
 
-          <div class="sub-head" style="margin-top:20px">BEST SINCE THE SERVER STARTED</div>
+          <div class="sub-head" style="margin-top:20px">BEST SINCE START</div>
           <div class="kv-list">
             <div class="kv-row"><span>Decode</span><span id="best-decode">-</span></div>
             <div class="kv-row"><span>Prefill</span><span id="best-prefill">-</span></div>
           </div>
 
-          <div class="sub-head" style="margin-top:20px">CONVERSATION CACHE</div>
+          <div class="sub-head" style="margin-top:20px">PREFIX CACHE</div>
           <div class="kv-list">
-            <div class="kv-row"><span>Cached</span><span id="pc-cached">0 chats · 0.0 MiB</span></div>
+            <div class="kv-row"><span>Cached</span><span id="pc-cached">0 chats · 0.00 GiB</span></div>
             <div class="kv-row"><span>Hits (live / ckpt / miss)</span><span id="pc-hits">0 / 0 / 0</span></div>
-            <div class="kv-row"><span>Evicted to make room</span><span id="pc-evict">0</span></div>
+            <div class="kv-row"><span>Evicted</span><span id="pc-evict">0</span></div>
           </div>
         </div>
 
@@ -181,7 +204,7 @@
             <div class="kv-row"><span>Time generating</span><span id="tot-gen-t">0 s</span></div>
             <div class="kv-row"><span>Average decode</span><span id="tot-avg-dec">-</span></div>
             <div class="kv-row"><span>Average read</span><span id="tot-avg-pre">-</span></div>
-            <div class="kv-row"><span>Uptime</span><span id="tot-uptime">0.0 m</span></div>
+            <div class="kv-row"><span>Uptime</span><span id="tot-uptime">0.0 s</span></div>
           </div>
         </div>
       </div>
@@ -191,30 +214,32 @@
     <section id="pane-dflash" class="tab-pane">
       <div class="df-grid">
         <div class="detail-col">
-          <div class="sub-head">DFLASH2 BLOCK-DIFFUSION SPECULATIVE DECODER</div>
+          <div class="sub-head">DFLASH2 SPECULATIVE DECODER</div>
           <div class="kv-list">
             <div class="kv-row"><span>Status</span><span id="df-status">-</span></div>
             <div class="kv-row"><span>Verify mode</span><span id="df-mode">-</span></div>
-            <div class="kv-row"><span>Mean accepted tokens / round</span><span id="df-acc">-</span></div>
+            <div class="kv-row"><span>Mean accepted / round</span><span id="df-acc">-</span></div>
             <div class="kv-row"><span>Total verify rounds</span><span id="df-rounds">0</span></div>
-            <div class="kv-row"><span>Last draft graph latency</span><span id="df-draft-ms">-</span></div>
+            <div class="kv-row"><span>Copy-drafter hits (0 ms GPU)</span><span id="df-copy">0</span></div>
+            <div class="kv-row"><span>Last draft latency</span><span id="df-draft-ms">-</span></div>
             <div class="kv-row"><span>Last target verify latency</span><span id="df-verify-ms">-</span></div>
           </div>
         </div>
         <div class="detail-col">
-          <div class="sub-head">ADAPTIVE VERIFY BLOCK SIZE DISTRIBUTION (M2–M8)</div>
+          <div class="sub-head">ADAPTIVE VERIFY BLOCK SIZE (M2–M8)</div>
           <div id="m-hist-bars" class="m-hist"></div>
         </div>
         <div class="detail-col">
-          <div class="sub-head">HYBRID DUAL-VENDOR CO-EXECUTION SPLIT (PER 40 LAYERS)</div>
+          <div id="hyb-head" class="sub-head">HYBRID EXECUTION SPLIT</div>
           <div class="kv-list">
-            <div class="kv-row"><span>Hot experts / layer (RTX 4080)</span><span id="hyb-hot-l">-</span></div>
-            <div class="kv-row"><span>Cold experts / layer (8060S)</span><span id="hyb-cold-l">-</span></div>
-            <div class="kv-row"><span>Live hot-expert activation hit rate</span><span id="hyb-hit">-</span></div>
-            <div class="kv-row"><span>Zero-cold layers (TB5 skipped)</span><span id="hyb-zc">-</span></div>
-            <div class="kv-row"><span>4080 spine + router + TX D2H (ev_tx)</span><span id="hyb-evtx">-</span></div>
-            <div class="kv-row"><span>8060S cold MoE parallel worker (hip_cold)</span><span id="hyb-hip">-</span></div>
-            <div class="kv-row"><span>4080 hot kernel enqueue (cuda_enq)</span><span id="hyb-enq">-</span></div>
+            <div class="kv-row"><span>Active regime</span><span id="hyb-regime">-</span></div>
+            <div class="kv-row"><span id="lbl-hyb-hot">Hot experts / layer</span><span id="hyb-hot-l">-</span></div>
+            <div class="kv-row"><span id="lbl-hyb-cold">Cold experts / layer</span><span id="hyb-cold-l">-</span></div>
+            <div class="kv-row"><span>Live hot-expert hit rate</span><span id="hyb-hit">-</span></div>
+            <div class="kv-row"><span>Zero-cold layers skipped</span><span id="hyb-zc">-</span></div>
+            <div class="kv-row"><span id="lbl-hyb-evtx">Hot spine + TX (ev_tx)</span><span id="hyb-evtx">-</span></div>
+            <div class="kv-row"><span id="lbl-hyb-hip">Cold MoE worker (hip_cold)</span><span id="hyb-hip">-</span></div>
+            <div class="kv-row"><span id="lbl-hyb-enq">Hot enqueue (enq)</span><span id="hyb-enq">-</span></div>
           </div>
         </div>
       </div>
@@ -229,12 +254,17 @@
     <section id="pane-logs" class="tab-pane">
       <div class="log-controls">
         <button id="log-all" class="log-btn active">All</button>
+        <button id="log-models" class="log-btn">Models</button>
         <button id="log-warn" class="log-btn">Warnings</button>
         <button id="log-live" class="log-btn active">Live</button>
+        <span id="log-count-hint" class="log-hint"></span>
       </div>
       <div id="log-list" class="log-list"></div>
     </section>
   </main>
+
+  <!-- LIVE TOAST NOTIFICATIONS (model switch, load complete, unload, errors) -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <footer class="footer">
     <button id="ticker-btn" class="ticker-btn" title="Jump to Logs">
