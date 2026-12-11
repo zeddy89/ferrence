@@ -1,0 +1,37 @@
+{
+  "default_model": "qwen4-35b-a3b",
+  "models": [
+    {
+      "id": "qwen4-35b-a3b",
+      "aliases": ["qwen4-35b-a3b-ud-q4"],
+      "name": "Qwen4-35B-A3B (Unsloth UD-Q4_K_XL)",
+      "model": "/path/to/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "dflash": "/path/to/models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+      "draft_vocab": 98304,
+      "expert_profile": "./qwen4_hot_experts.txt",
+      "adapt_gamma": 1.3,
+      "mmproj": "/path/to/models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf"
+    },
+    {
+      "id": "qwen4-35b-a3b-q8",
+      "aliases": [],
+      "name": "Qwen4-35B-A3B (Q8_0)",
+      "model": "/path/to/models/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+      "dflash": "/path/to/models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+      "draft_vocab": 98304,
+      "expert_profile": "./qwen4_q8_hot_experts.txt",
+      "adapt_gamma": 1.3,
+      "mmproj": "/path/to/models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf"
+    },
+    {
+      "id": "qwen3.8-flash-next",
+      "aliases": [],
+      "name": "Qwen3.8-Flash-Next (177B UD-Q4_K_XL)",
+      "model": "/path/to/models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+      "dflash": "/path/to/models/dflash2/dflash2-Qwen3.8-Flash-Next-Q8_0.gguf",
+      "draft_vocab": 65536,
+      "expert_profile": "./qwen38_flash_next_hot_experts.txt",
+      "adapt_gamma": 1.3
+    }
+  ]
+}
