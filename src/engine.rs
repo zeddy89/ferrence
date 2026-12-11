@@ -271,7 +271,7 @@ pub struct Qwen4Engine {
     pub kv_q8: bool,
     pub verify: Option<VerifyRollbackBufs>,
     c2_slot: Option<C2SlotState>,
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub hybrid: Option<crate::hybrid::HybridBridge>,
 }
 
@@ -284,7 +284,7 @@ impl Drop for Qwen4Engine {
             let _ = fc_set_device(self.s1.dev);
             let _ = fc_stream_sync(self.s1.stream);
             let _ = fc_set_l2_persist(self.s1.dev, self.s1.stream, std::ptr::null_mut(), 0);
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             {
                 let _ = crate::hybrid::fhc_sync();
             }
@@ -320,12 +320,12 @@ impl Qwen4Engine {
         let weights = ModelWeights::load(&gguf, &hp, split_layer, reverse_stages)?;
         Self::new_with_weights(
             gguf, hp, weights, split_layer, max_ctx, max_batch, use_graphs, use_l2_persist, kv_q8,
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             None,
         )
     }
 
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub fn new_hybrid(
         gguf: Arc<GgufModel>,
         hp: Qwen4HParams,
@@ -341,16 +341,24 @@ impl Qwen4Engine {
         let weights = ModelWeights::load_hybrid(
             &gguf, &hp, split_layer, max_ctx, max_batch, kv_q8, hot_experts, profile_path, enable_profile,
         )?;
-        let mut bridge = crate::hybrid::HybridBridge::new(
-            weights.stage0_dev, max_batch, hp.n_embd, hp.n_ff_exp, hp.n_expert_used,
-        );
-        if let Some(pp) = profile_path {
-            bridge.live_profile_path = Some(crate::hybrid::live_profile_path_for(pp));
-        }
-        // Target engine cannot use CUDA Graphs because each layer synchronizes CUDA <-> HIP;
-        // DFlash2 drafter still runs 100% natively on RTX 4080 with its own Draft CUDA Graph!
+        let all_hot = weights.layers.iter().all(|l| l.hybrid_cold.is_none());
+        let (use_graphs, bridge) = if all_hot {
+            println!(
+                "[Hybrid] 100% experts ({}/{}) fit in hot GPU VRAM -> bypassing cross-GPU bridge and enabling GPU Graphs!",
+                hp.n_expert, hp.n_expert
+            );
+            (true, None)
+        } else {
+            let mut br = crate::hybrid::HybridBridge::new(
+                weights.stage0_dev, max_batch, hp.n_embd, hp.n_ff_exp, hp.n_expert_used,
+            );
+            if let Some(pp) = profile_path {
+                br.live_profile_path = Some(crate::hybrid::live_profile_path_for(pp));
+            }
+            (false, Some(br))
+        };
         Self::new_with_weights(
-            gguf, hp, weights, split_layer, max_ctx, max_batch, false, use_l2_persist, kv_q8, Some(bridge),
+            gguf, hp, weights, split_layer, max_ctx, max_batch, use_graphs, use_l2_persist, kv_q8, bridge,
         )
     }
 
@@ -364,7 +372,7 @@ impl Qwen4Engine {
         use_graphs: bool,
         use_l2_persist: bool,
         kv_q8: bool,
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         hybrid: Option<crate::hybrid::HybridBridge>,
     ) -> Result<Self> {
         cuda_check(unsafe { fc_init_scratch(weights.stage0_dev) }, "init_scratch s0");
@@ -509,7 +517,7 @@ impl Qwen4Engine {
             kv_q8,
             verify: None,
             c2_slot: None,
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             hybrid,
         };
 
@@ -549,7 +557,7 @@ impl Qwen4Engine {
             Self::run_layer_inner(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), 1, 0, true, None, skip_in, next_w,
-                #[cfg(feature = "hybrid")] None,
+                #[cfg(feature = "hybrid_runtime")] None,
             );
         }
         let same_dev = self.weights.stage0_dev == self.weights.stage1_dev;
@@ -582,7 +590,7 @@ impl Qwen4Engine {
             Self::run_layer_inner(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, 1, 0, true, None, skip_in, next_w,
-                #[cfg(feature = "hybrid")] None,
+                #[cfg(feature = "hybrid_runtime")] None,
             );
         }
         Self::run_hc_mix(
@@ -876,12 +884,12 @@ impl Qwen4Engine {
         gdn_rec: Option<GdnVerifyRec>,
         skip_attn_norm: bool,
         next_hc_norm: Option<*const f32>,
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
         Self::run_layer_inner_c2(
             s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, None, None,
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             hybrid,
         );
     }
@@ -899,12 +907,12 @@ impl Qwen4Engine {
         skip_attn_norm: bool,
         next_hc_norm: Option<*const f32>,
         rope_override: Option<(c_int, *const i32)>,
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
         Self::run_layer_inner_c2(
             s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, None, rope_override,
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             hybrid,
         );
     }
@@ -923,7 +931,7 @@ impl Qwen4Engine {
         next_hc_norm: Option<*const f32>,
         c2_split: Option<C2Split>,
         rope_override: Option<(c_int, *const i32)>,
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
         let embd = hp.n_embd as c_int;
@@ -1375,7 +1383,7 @@ impl Qwen4Engine {
             && (inter == 512 || inter == 640);
         unsafe {
             let nxt_w = next_hc_norm.unwrap_or(std::ptr::null());
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             if let (Some(ref hc_cold), Some(br)) = (&lw.hybrid_cold, hybrid) {
                 use std::sync::atomic::Ordering;
                 let hist_ptr = hc_cold.expert_hist_cuda.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr as *mut u32);
@@ -1427,10 +1435,15 @@ impl Qwen4Engine {
                         s.block_out.as_f32_mut(), m, top_k, embd, inter, embd, s.stream,
                     ), "hyb_pf_hot");
                 } else {
+                    let hyb_qh_dst = if cfg!(feature = "hip") && m <= 8 && top_k == 8 && inter == 512 && embd == 2048 && (d_dt == 8 || d_dt == 30) {
+                        std::ptr::null_mut()
+                    } else {
+                        s.qh_moe.ptr
+                    };
                     cuda_check(fc_moe_gate_up_swiglu_q8_1(
                         lw.ffn_gate_exps.ptr(), g_dt,
                         lw.ffn_up_exps.ptr(), u_dt,
-                        s.qx_cur.ptr, s.cur.as_f32(), br.hot_ids_dev.as_i32(), s.moe_h.as_f32_mut(), s.qh_moe.ptr,
+                        s.qx_cur.ptr, s.cur.as_f32(), br.hot_ids_dev.as_i32(), s.moe_h.as_f32_mut(), hyb_qh_dst,
                         m, top_k, inter, embd, s.stream,
                     ), "hyb_hot_gu");
                     cuda_check(fc_dense_gate_up_swiglu_q8_1(
@@ -1657,7 +1670,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w, rope_ov,
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
 
@@ -1686,7 +1699,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, None, skip_in, next_w, rope_ov,
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
 
@@ -1878,7 +1891,7 @@ impl Qwen4Engine {
                 Self::run_layer_inner(
                     &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                     self.ple_conv_state.as_ref(), m_i, 0, true, rec, skip_in, next_w,
-                    #[cfg(feature = "hybrid")] None,
+                    #[cfg(feature = "hybrid_runtime")] None,
                 );
                 if self.hp.ple_layer == Some(il) {
                     if let Some(ref psv) = vb.ple_saved_normed {
@@ -1938,7 +1951,7 @@ impl Qwen4Engine {
                 Self::run_layer_inner(
                     &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                     None, m_i, 0, true, rec, skip_in, next_w,
-                    #[cfg(feature = "hybrid")] None,
+                    #[cfg(feature = "hybrid_runtime")] None,
                 );
             }
             Self::run_hc_mix(
@@ -2026,7 +2039,7 @@ impl Qwen4Engine {
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w,
                 Some((0, s0_tyx)),
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
 
@@ -2071,7 +2084,7 @@ impl Qwen4Engine {
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, None, skip_in, next_w,
                 Some((0, s1_tyx)),
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
         unsafe {
@@ -2199,7 +2212,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
             if snapshot_and_record && self.hp.ple_layer == Some(il) {
                 if let Some(ref psv) = vb.ple_saved_normed {
@@ -2255,7 +2268,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
 
@@ -2496,7 +2509,7 @@ impl Qwen4Engine {
         let needed_s0 = n_gdn_s0 * (gdn_bytes_per_layer + conv_bytes);
         let needed_s1 = n_gdn_s1 * (gdn_bytes_per_layer + conv_bytes);
 
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         {
             let mut free_b: usize = 0;
             let mut total_b: usize = 0;
@@ -2752,7 +2765,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_c2(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos0_i, false, rec, skip_in, next_w, Some(sp), None,
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
             if snapshot_and_record && self.hp.ple_layer == Some(il) {
                 if let Some(ref psv) = vb.ple_saved_normed {
@@ -2816,7 +2829,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_c2(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos0_i, false, rec, skip_in, next_w, Some(sp), None,
-                #[cfg(feature = "hybrid")] self.hybrid.as_ref(),
+                #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
 
@@ -2961,7 +2974,7 @@ impl Qwen4Engine {
         }
     }
 
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub fn rebalance_hybrid_experts(&mut self, max_swaps_per_layer: usize) -> (usize, f64) {
         if let Some(ref mut br) = self.hybrid {
             cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "rebal set s0");
@@ -2974,7 +2987,7 @@ impl Qwen4Engine {
         }
     }
 
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub fn save_hybrid_live_profile(&self) -> anyhow::Result<Option<std::path::PathBuf>> {
         if let Some(ref br) = self.hybrid {
             br.save_live_profile(&self.weights.layers)

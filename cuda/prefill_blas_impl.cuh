@@ -61,10 +61,12 @@ static FcPrefillWs g_pf_ws[8];
 
 static inline FcPrefillWs& ensure_pf_ws(int dev, size_t need_w, size_t need_x, size_t need_tmp) {
     FcPrefillWs& ws = g_pf_ws[dev];
+    #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     if (!ws.blas) {
         cudaSetDevice(dev);
         fc_blas_create(&ws.blas);
     }
+#endif
     if (need_w > ws.w_f16_cap) {
         cudaSetDevice(dev);
         if (ws.w_f16) cudaFree(ws.w_f16);
@@ -1358,6 +1360,19 @@ int fc_blas_gemm(
 
     k_pf_f32_to_f16<<<(unsigned)((x_elems + 1023) / 1024), 256, 0, s>>>(x, ws.x_f16, x_elems);
 
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    // Zero-Tensile native GFX11/GFX12 FP16 WMMA GEMM (runs on pure ROCm 10.2 with no hipblaslt/rocblas .dat dependency!)
+    if (K >= 16) {
+        k_hip_wmma_dense_f16<<<dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4), 0, s>>>(
+            w_ptr, ws.x_f16, y, M, N, K
+        );
+    } else {
+        k_hip_gemm_f16_generic<<<dim3((N + 3) / 4, M), dim3(32, 4), 0, s>>>(
+            w_ptr, ws.x_f16, y, M, N, K
+        );
+    }
+    return (int)cudaGetLastError();
+#else
     fc_blas_set_stream(ws.blas, s);
     const float alpha = 1.0f, beta = 0.0f;
     // Row-major Y[M, N] = X[M, K] @ W[N, K]^T  <==>  Col-major Y^T[N, M] = W^T[K, N]^T @ X^T[K, M]
@@ -1372,6 +1387,7 @@ int fc_blas_gemm(
         FC_BLAS_COMP_32F, FC_BLAS_ALGO_DEF
     );
     return (int)st;
+#endif
 }
 
 int fc_blas_hc_up_pre_mix(
@@ -1629,7 +1645,6 @@ int fc_moe_prefill_fused(
 }
 
 
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
 __global__ void k_pf_add_cold_vec(float* __restrict__ dst, const float* __restrict__ src, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
@@ -1671,7 +1686,85 @@ int fc_moe_prefill_hot_only(
     const int nb_i = inter >> 5;
     const size_t drb = pf_rb(down_type, inter);
 
-#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0) {
+        k_hip_pf_moe_gu_bf16_splitk2<<<dim3(512, inter / 2), dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, (const float4*)cur_x,
+            ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter
+        );
+    } else if ((inter & 63) == 0 && (K & 31) == 0) {
+        dim3 g_gu(inter / 64, 512);
+        if (gate_type == FC_TYPE_Q4_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, qx_use, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (gate_type == FC_TYPE_Q5_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q5_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, qx_use, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (gate_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, false><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_gate, grb, qx_use, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else { return -2; }
+        if (up_type == FC_TYPE_Q4_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q4_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_up, urb, qx_use, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (up_type == FC_TYPE_Q5_K) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q5_K, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_up, urb, qx_use, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else if (up_type == FC_TYPE_Q8_0) {
+            k_hip_moe_wmma_proj<FC_TYPE_Q8_0, true><<<g_gu, dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_up, urb, qx_use, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
+            );
+        } else { return -2; }
+    } else {
+        return -2;
+    }
+    {
+        const bool hip_dn_0lds = (inter == 512 && (N & 15) == 0 && down_type == FC_TYPE_BF16);
+        if (!hip_dn_0lds) {
+            k_pf_quantize_q8_1<<<dim3((nb_i + 3) / 4, total_pairs), dim3(32, 4), 0, s>>>(
+                ws.h_sorted, ws.qh_sorted, nb_i
+            );
+        }
+        cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
+        if (hip_dn_0lds) {
+            k_hip_pf_moe_dn_512_bf16_0lds<<<dim3(N / 16, 512), dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W_down, drb, ws.h_sorted,
+                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
+            );
+        } else {
+            dim3 g_dn(N / 64, 512);
+            if (down_type == FC_TYPE_Q5_K) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, ws.qh_sorted,
+                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+                );
+            } else if (down_type == FC_TYPE_Q6_K) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, ws.qh_sorted,
+                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+                );
+            } else if (down_type == FC_TYPE_Q5_1) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, ws.qh_sorted,
+                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+                );
+            } else if (down_type == FC_TYPE_Q8_0) {
+                k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
+                    (const uint8_t*)W_down, drb, ws.qh_sorted,
+                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+                );
+            } else {
+                return -3;
+            }
+        }
+        return (int)cudaGetLastError();
+    }
+#else
     if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
         dim3 g_gu(inter / 64, 512);
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
@@ -1787,7 +1880,6 @@ int fc_pf_add_cold_shexp_hc_combine_norm(
     }
     return (int)cudaGetLastError();
 }
-#endif
 
 } // extern "C"
 

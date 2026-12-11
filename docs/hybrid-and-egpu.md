@@ -1,8 +1,9 @@
-# Dual-Vendor Hybrid Mode & Thunderbolt 5 / Blackwell eGPU Guide
+# Hybrid Mode (CUDA+HIP & Dual-HIP) & eGPU Guide
 
-Ferrence's **Hybrid CUDA + HIP** backend pairs a **16 GB NVIDIA GPU** (RTX 4080, RTX 5070 Ti, RTX 5080 — over native PCIe, OCuLink, or Thunderbolt 5) with an **AMD unified-memory APU** (such as an AMD Strix Halo Ryzen AI Max+ with Radeon 8060S and 128 GB LPDDR5X).
+Ferrence supports **two parallel hybrid backends** that split Mixture-of-Experts (MoE) models across a high-bandwidth discrete GPU and a large-memory secondary AMD GPU or Strix Halo APU:
 
-This lets you run 35B Q8/BF16 and 177B Q4 Mixture-of-Experts models with **256K context** at **160–280 tok/s** — 3×–4× faster than the APU alone, while fitting models far larger than 16 GB VRAM.
+- **Dual-Vendor Hybrid (`--features hybrid`):** Pairs an NVIDIA GPU (RTX 4080, RTX 5070 Ti, RTX 5080 — over native PCIe, OCuLink, or Thunderbolt 5) with an AMD GPU (e.g., Radeon AI PRO R9700 32 GB — up to **`497.2 tok/s`** CLI / **`392.1 tok/s`** live HTTP) or AMD Strix Halo APU (128 GB LPDDR5X — **`165–282 tok/s`**).
+- **Dual-HIP Parallel Hybrid (`--features hip-hybrid`):** Pairs a discrete AMD GPU (**RX 7900 XT/XTX `gfx1100`**, **Radeon AI PRO R9700 / RX 9070 XT `gfx1201`**) with an **AMD Strix Halo APU (`gfx1151`)** on **100% pure ROCm** (zero `hipblas`/Tensile dependency).
 
 ---
 
@@ -25,7 +26,56 @@ Ferrence exploits this across two vendors simultaneously:
 
 ---
 
-## 2. Linux Thunderbolt 5 + Blackwell (RTX 50-Series) eGPU Setup
+## 2. Dual-HIP Parallel Hybrid (Discrete AMD RX 7900 XT / R9700 + Strix Halo)
+
+If you have an **AMD discrete GPU** (such as an **RX 7900 XT 20 GB `gfx1100`**, **RX 7900 XTX 24 GB `gfx1100`**, or **Radeon AI PRO R9700 32 GB `gfx1201`**) connected to a **Strix Halo** system via Thunderbolt 5, USB4, OCuLink, or PCIe, build with `--features hip-hybrid`:
+
+```bash
+CARGO_TARGET_DIR=target-hip-hybrid cargo build --release \
+  --no-default-features --features hip-hybrid
+
+# Verify both AMD GPUs are detected
+./target-hip-hybrid/release/ferrence --probe
+```
+
+### How Dual-HIP works automatically
+1. **Zero-Config Hot/Cold Selection:** Ferrence queries `hipDeviceAttributeIntegrated` on all HIP devices and automatically assigns the **discrete AMD GPU** as **Hot** (spine + KV + DFlash2 + hot experts) and the **integrated Strix Halo 8060S** as **Cold** (overflow experts in 128 GB unified RAM). Override anytime with `FERRENCE_HOT_GPU=<idx>` and `FERRENCE_COLD_GPU=<idx>`.
+2. **Coherent Zero-Copy Ring Buffer:** Allocates a single `hipHostMallocMapped | hipHostMallocCoherent` TX/RX buffer directly accessible by both AMD GPUs so hot experts (discrete GDDR6) and cold experts (Strix Halo LPDDR5X) execute in parallel every layer.
+3. **100% Pure ROCm (Zero `hipblas` / Zero Tensile):** All dense prefill, attention, and MoE kernels use native Wave32 RDNA 3 (`gfx1100`/`gfx1151`) and RDNA 4 (`gfx1201`) WMMA & `__dp4a` intrinsics — no `rocblas`/`hipblaslt` Tensile library files required.
+4. **Automatic 100%-Fit GPU-Graph Fast Path:** If a model fits completely inside your discrete GPU's VRAM (e.g., `UD-Q4_K_XL` `22.5 GiB` on a 32 GB R9700), Ferrence automatically bypasses the cross-GPU bridge, loads `token_embd` in VRAM, and captures full static HIP Graphs (`M=1` and `M=2..8`). Larger models (`Q8_0` 34.5–55 GiB, `177B` 102 GiB, or `UD-Q4_K_XL` on a 20 GB RX 7900 XT) automatically run in parallel Dual-HIP mode with idle-time adaptive expert rebalancing.
+5. **RDNA 4 (`gfx1201`) Performance Tuning Built In:** Automatically works around the `gfx1201` 65,536-thread CP/SPI dispatch cliff (`+1` bounds-checked CTA for `N=2048/4096/6144/8192/10240` grids — `3.6×–8.2×` faster per launch) and packs `Q` as `half2` in FlashDecoding to prevent scratch VGPR spills.
+
+### What to expect on RX 7900 XT (20 GB) & R9700 (32 GB) + Strix Halo
+
+| Discrete AMD GPU | Model / Quant | Hot / Cold Experts | Measured / Expected |
+|---|---|---|---|
+| **Radeon AI PRO R9700 (32 GB, TB5)** | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `256/256` hot (`0` cold, GPU Graphs) | **`101.7–117.1 tok/s`** *(verified, ROCm 10.2)* |
+| **Radeon AI PRO R9700 (32 GB, TB5)** | `Qwen4-35B-A3B` (`Q8_0`, 34.5 GiB) | `196/256` hot + `60/256` cold (`97.8%` hit) | **`80.1–95.4 tok/s`** *(verified, ROCm 10.2)* |
+| **RX 7900 XT (20 GB, `gfx1100`, 800 GB/s)** | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `~185–205/256` hot + `~51–71/256` cold | Compiles natively (`HIP_HOT_ARCH` includes `gfx1100`); `800 GB/s` GDDR6 + `95%+` hot hit after adaptive rebalance |
+| **RX 7900 XT (20 GB, `gfx1100`, 800 GB/s)** | `Qwen4-35B-A3B` (`Q8_0`) | `~110–125/256` hot + `~131–146/256` cold | Parallel streaming across 7900 XT + 8060S |
+
+### Discrete AMD eGPU Linux Tips (TB5 / OCuLink)
+- **Force high DPM clocks on the discrete AMD GPU** (prevents `mclk` from dropping to idle between requests):
+  ```bash
+  for card in /sys/class/drm/card*/device; do
+    dev_id=$(cat "$card/device" 2>/dev/null || true)
+    # Skip Strix Halo iGPU (0x1586); force high DPM on discrete AMD GPUs
+    if [ -n "$dev_id" ] && [ "$dev_id" != "0x1586" ] && [ -w "$card/power_dpm_force_performance_level" ]; then
+      echo high > "$card/power_dpm_force_performance_level"
+    fi
+  done
+  ```
+- **Thunderbolt 5 authorization & port selection:** Authorize your TB5 dock (`echo 1 > /sys/bus/thunderbolt/devices/<port>/authorized`) before starting Ferrence. On some Strix Halo boards (e.g. Minisforum MS-S1 Max), if one rear TB5 port shows `amdgpu: MES(1) SET_HW_RSRC -110` / `DMUB auto-load failed`, switch the dock to the other rear TB5 port (`0-1` vs `0-3`).
+- **Custom single-arch build (faster compile):** If you only have an RX 7900 XT + Strix Halo, you can speed up compilation with:
+  ```bash
+  HIP_HOT_ARCH="gfx1100" HIP_COLD_ARCH="gfx1151" \
+    CARGO_TARGET_DIR=target-hip-hybrid cargo build --release \
+    --no-default-features --features hip-hybrid
+  ```
+
+---
+
+## 3. Linux Thunderbolt 5 + Blackwell (RTX 50-Series) eGPU Setup
 
 Running an **RTX 5070 Ti / 5080 (Blackwell)** over **Thunderbolt 5 (Intel Barlow Ridge)** on an **AMD Strix Halo** Linux host has **three notorious pitfalls** that cause instant hardware resets (`AMD Data Fabric Sync Flood [0x08000800]`) or 35% performance loss if left at defaults.
 

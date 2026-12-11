@@ -908,7 +908,7 @@ fn sync_hybrid_telemetry(
     #[allow(unused_variables)] hist_prev: &mut Vec<u32>,
     sample_hist: bool,
 ) -> f64 {
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     {
         if let Some(ref br) = eng.hybrid {
             use std::sync::atomic::Ordering;
@@ -962,7 +962,9 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
     let listener = TcpListener::bind(addr)?;
     let display_host = detect_display_host(addr);
 
-    let mode_str = if cfg!(feature = "hybrid") {
+    let mode_str = if cfg!(feature = "hip-hybrid") {
+        "DUAL-HIP HYBRID".to_string()
+    } else if cfg!(feature = "hybrid") {
         "HYBRID CUDA+HIP".to_string()
     } else if cfg!(feature = "hip") {
         "HIP".to_string()
@@ -984,7 +986,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
     let init_state = if init_loading.is_some() { "Loading" } else { "Unloaded" };
     let init_catalog = registry.catalog_entries(None, init_loading.as_deref());
     let init_hybrid = HybridTimingSnapshot {
-        is_hybrid: cfg!(feature = "hybrid"),
+        is_hybrid: cfg!(feature = "hybrid_runtime"),
         experts_per_layer: 0,
         hot_per_layer: 0,
         cold_per_layer: 0,
@@ -1190,7 +1192,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
     let mut rng_state: u64 = 0x9E3779B97F4A7C15;
     let mut req_counter: u64 = 0;
     let mut hist_prev: Vec<u32> = Vec::new();
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     let mut tokens_since_rebal: usize = 0;
     let mut runtime_no_rebalance = std::env::var("FERRENCE_NO_REBALANCE").map_or(false, |v| v == "1");
     let mut runtime_adaptive_tms = std::env::var("FERRENCE_STATIC_TMS").map_or(true, |v| v != "1");
@@ -1200,7 +1202,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
     let ensure_loaded = |target_id: &str,
                          active: &mut Option<LoadedModel>,
                          hist_prev: &mut Vec<u32>,
-                         #[cfg(feature = "hybrid")] tokens_since_rebal: &mut usize|
+                         #[cfg(feature = "hybrid_runtime")] tokens_since_rebal: &mut usize|
      -> std::result::Result<(String, f64), String> {
         let Some(spec) = registry.resolve(target_id) else {
             return Err(format!("Unknown model '{target_id}'. Available: {:?}", registry.ids()));
@@ -1220,7 +1222,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
 
         unload_active_model(active);
         hist_prev.clear();
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         {
             *tokens_since_rebal = 0;
         }
@@ -1285,7 +1287,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                     &model_id,
                     &mut active,
                     &mut hist_prev,
-                    #[cfg(feature = "hybrid")]
+                    #[cfg(feature = "hybrid_runtime")]
                     &mut tokens_since_rebal,
                 );
                 if let Some(rtx) = reply {
@@ -1297,7 +1299,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 let prev_id = active.as_ref().map(|m| m.spec.id.clone());
                 unload_active_model(&mut active);
                 hist_prev.clear();
-                #[cfg(feature = "hybrid")]
+                #[cfg(feature = "hybrid_runtime")]
                 {
                     tokens_since_rebal = 0;
                 }
@@ -1329,7 +1331,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                     if let Some(ag) = treq.adapt_gamma {
                         cur.adapt_gamma = ag;
                     }
-                    #[cfg(feature = "hybrid")]
+                    #[cfg(feature = "hybrid_runtime")]
                     if let Some(rz) = treq.rx_zc {
                         if let Some(ref mut br) = cur.eng.hybrid {
                             br.rx_use_dma = !rz;
@@ -1337,9 +1339,9 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                     }
                 }
                 let state = if let Some(ref cur) = active {
-                    #[cfg(feature = "hybrid")]
+                    #[cfg(feature = "hybrid_runtime")]
                     let rx_zc = cur.eng.hybrid.as_ref().map_or(false, |b| !b.rx_use_dma);
-                    #[cfg(not(feature = "hybrid"))]
+                    #[cfg(not(feature = "hybrid_runtime"))]
                     let rx_zc = false;
                     json!({
                         "active_model": cur.spec.id,
@@ -1480,7 +1482,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             &target_spec.id,
             &mut active,
             &mut hist_prev,
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             &mut tokens_since_rebal,
         ) {
             write_json(
@@ -2911,7 +2913,7 @@ Connection: close
 
         // Idle-time lossless adaptive hot/cold expert rebalancer (RTX 4080 <-> Radeon 8060S).
         // Runs strictly AFTER the HTTP response is flushed & closed so client latency = 0 ms.
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         {
             let healthy_for_rebal = !use_df || df_rounds < 8 || (df_commits as f64 / df_rounds.max(1) as f64) > 1.08;
             if healthy_for_rebal {
@@ -2947,7 +2949,7 @@ Connection: close
                     Err(e) => format!(" | save err: {e}"),
                 };
                 let msg = format!(
-                    "Adaptive rebalance: swapped {swaps} experts (4080 <-> 8060S) in {rebal_ms:.1} ms (total={tot_swaps}){saved_note}"
+                    "Adaptive rebalance: swapped {swaps} experts (hot <-> cold) in {rebal_ms:.1} ms (total={tot_swaps}){saved_note}"
                 );
                 tel.push_log("info", "hybrid", msg.clone());
                 println!("[Hybrid] {msg}");

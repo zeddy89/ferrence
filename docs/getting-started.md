@@ -12,6 +12,7 @@ This guide walks you through installing prerequisites, building Ferrence for you
   - **CUDA mode:** NVIDIA Driver + CUDA Toolkit 12.8+ / 13.x (`nvcc`, `libcudart`, `libcublas`)
   - **HIP mode:** AMD ROCm (`hipcc`, `/opt/rocm/lib`) — for AMD Strix Halo APUs, set Linux `ttm.pages_limit` / `ttm.page_pool_size` so ROCm can allocate >50% of unified RAM
   - **Hybrid CUDA + HIP mode:** Both CUDA Toolkit and ROCm installed on the same machine
+  - **Dual-HIP Hybrid mode:** AMD ROCm only (pure `libamdhip64`, zero `hipblas`/`rocblas`/Tensile dependency — tested on ROCm 10.2 with RDNA 3 `gfx1100`, RDNA 4 `gfx1201`, and Strix Halo `gfx1151`)
 - **Vision (optional):** Prebuilt `llama.cpp` shared libraries (`libmtmd.so`, `libllama.so`, `libggml.so`) if you want image/screenshot support (see [Prefix Caching & Vision](prefix-caching-and-vision.md))
 
 ---
@@ -30,17 +31,25 @@ CARGO_TARGET_DIR=target-hip cargo build --release \
   --no-default-features --features hip
 # Output: ./target-hip/release/ferrence
 
-# Option C: Dual-Vendor Hybrid (NVIDIA CUDA GPU + AMD HIP APU)
+# Option C: Dual-Vendor Hybrid (NVIDIA CUDA GPU + AMD HIP GPU/APU)
 CARGO_TARGET_DIR=target-hybrid cargo build --release \
   --no-default-features --features hybrid
 # Output: ./target-hybrid/release/ferrence
+
+# Option D: Dual-HIP Parallel Hybrid (Discrete AMD RX 7900 XT/XTX or R9700 + Strix Halo APU)
+CARGO_TARGET_DIR=target-hip-hybrid cargo build --release \
+  --no-default-features --features hip-hybrid
+# Output: ./target-hip-hybrid/release/ferrence
 ```
 
-### Build environment overrides
+### Build & runtime environment overrides
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HIP_ARCH` | `gfx1151` | Target AMD GPU architecture (`gfx1151` = Strix Halo 8060S, `gfx1100` = RX 7900, `gfx1201` = RDNA 4) |
+| `HIP_ARCH` | `gfx1151` | Solo `hip` build AMD GPU arch (`gfx1151` = Strix Halo, `gfx1100` = RX 7900 XT/XTX, `gfx1201` = R9700 / RX 9070 XT) |
+| `HIP_HOT_ARCH` | `gfx1100,gfx1201,gfx1151` | Multi-arch targets compiled into `hip-hybrid` hot-GPU kernels (comma-separated) |
+| `HIP_COLD_ARCH` | `gfx1151` | Target arch for `cold_moe.hip` in `hybrid` / `hip-hybrid` builds |
+| `FERRENCE_HOT_GPU` / `FERRENCE_COLD_GPU` | *auto* | Override automatic discrete=hot / integrated=cold GPU selection in hybrid modes |
 | `HIPCC` | `/opt/rocm/bin/hipcc` | Path to `hipcc` compiler |
 | `NVCC` | `/usr/local/cuda/bin/nvcc` | Path to `nvcc` compiler |
 

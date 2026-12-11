@@ -8,7 +8,9 @@ build = "build.rs"
 default = ["cuda"]
 cuda = []
 hip = []
-hybrid = ["cuda"]
+hybrid_runtime = []
+hybrid = ["cuda", "hybrid_runtime"]
+hip-hybrid = ["hip", "hybrid_runtime"]
 
 [dependencies]
 memmap2 = "0.9"

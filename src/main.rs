@@ -3,7 +3,7 @@ mod dflash;
 mod engine;
 mod ffi;
 mod gguf;
-#[cfg(feature = "hybrid")]
+#[cfg(feature = "hybrid_runtime")]
 mod hybrid;
 mod models;
 mod ple;
@@ -216,13 +216,13 @@ fn main() -> Result<()> {
         "f16" | "fp16" => false,
         other => anyhow::bail!("Unsupported --kv-quant {other} (expected f16 or q8)"),
     };
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     let mut eng = engine::Qwen4Engine::new_hybrid(
         Arc::clone(&gguf), hp.clone(), split_layer, args.max_ctx, args.max_batch,
         !args.no_l2_persist, kv_q8, args.hot_experts,
         args.expert_profile.as_deref(), true,
     )?;
-    #[cfg(not(feature = "hybrid"))]
+    #[cfg(not(feature = "hybrid_runtime"))]
     let mut eng = engine::Qwen4Engine::new(Arc::clone(&gguf), hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, _reverse_stages, kv_q8)?;
     if args.bench_m8 {
         let block8 = vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561];
@@ -237,7 +237,7 @@ fn main() -> Result<()> {
         times.sort_by(|a, b| a.total_cmp(b));
         println!("M=8 TARGET VERIFY BENCH: median={:.2} ms (min={:.2}, max={:.2}) -> 4.5-tok/step ceiling = {:.1} tok/s!",
             times[times.len()/2], times[0], times[times.len()-1], 4500.0 / times[times.len()/2]);
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         if let Some(ref br) = eng.hybrid { br.print_stats("bench-m8"); }
         return Ok(());
     }
@@ -373,7 +373,7 @@ fn main() -> Result<()> {
                 }
                 println!("Generated IDs ({}): {:?}", generated.len().min(32), &generated[..generated.len().min(32)]);
             }
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             if args.adaptive_rebalance && rep + 1 < args.reps {
                 let (swaps, rms) = eng.rebalance_hybrid_experts(32);
                 if rep == 0 {
@@ -387,7 +387,7 @@ fn main() -> Result<()> {
             sorted.sort_by(|a, b| a.total_cmp(b));
             println!("DFLASH2 BENCH SUMMARY ({} reps): median={:.2} tok/s, min={:.2}, max={:.2}", sorted.len(), sorted[sorted.len()/2], sorted[0], sorted[sorted.len()-1]);
         }
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         {
             if let Some(ref br) = eng.hybrid { br.print_stats("dflash2"); }
             if let Some(ref dp) = args.dump_expert_profile {
@@ -447,7 +447,7 @@ fn main() -> Result<()> {
             dec_toks, dec_s, tps,
             if dec_toks > 0 { (dec_s * 1000.0) / dec_toks as f64 } else { 0.0 },
         );
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         if args.adaptive_rebalance && rep + 1 < args.reps {
             let (swaps, rms) = eng.rebalance_hybrid_experts(32);
             if rep == 0 {
@@ -462,7 +462,7 @@ fn main() -> Result<()> {
         let med = sorted[sorted.len() / 2];
         println!("BENCH SUMMARY ({} reps): median={:.2} tok/s, min={:.2}, max={:.2}", sorted.len(), med, sorted[0], sorted[sorted.len()-1]);
     }
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     {
         if let Some(ref br) = eng.hybrid { br.print_stats("decode"); }
         if let Some(ref dp) = args.dump_expert_profile {

@@ -130,4 +130,43 @@ int fc_graph_exec_destroy(void* graph_exec) {
     return (int)hipGraphExecDestroy((hipGraphExec_t)graph_exec);
 }
 
+
+int fc_device_is_integrated(int dev) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return 0;
+    return prop.integrated ? 1 : 0;
+}
+
+int fc_mem_info(int dev, size_t* free_b, size_t* total_b) {
+    int prev = 0;
+    (void)hipGetDevice(&prev);
+    hipError_t err = hipSetDevice(dev);
+    if (err != hipSuccess) return (int)err;
+    err = hipMemGetInfo(free_b, total_b);
+    (void)hipSetDevice(prev);
+    return (int)err;
+}
+
+int fc_host_register_mapped(void* ptr, size_t bytes) {
+    return (int)hipHostRegister(ptr, bytes, hipHostRegisterPortable | hipHostRegisterMapped);
+}
+
+int fc_host_get_device_pointer(void** out_dev, void* host_ptr) {
+    return (int)hipHostGetDevicePointer(out_dev, host_ptr, 0);
+}
+
+int fc_host_unregister(void* ptr) {
+    return (int)hipHostUnregister(ptr);
+}
+
+int fc_malloc_host_coherent(void** ptr, size_t bytes) {
+    return (int)hipHostMalloc(ptr, bytes, hipHostMallocMapped | hipHostMallocCoherent);
+}
+
+int fc_stream_query(void* stream) {
+    hipError_t e = hipStreamQuery((hipStream_t)stream);
+    if (e == hipSuccess || e == hipErrorNotReady) return 0;
+    return (int)e;
+}
+
 } // extern "C"

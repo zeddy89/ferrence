@@ -476,7 +476,7 @@ pub struct DevBuf {
     pub dev: c_int,
     pub ptr: *mut c_void,
     pub bytes: usize,
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub host_mapped: Option<*mut c_void>,
 }
 
@@ -490,7 +490,7 @@ impl DevBuf {
             dev,
             ptr,
             bytes,
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             host_mapped: None,
         }
     }
@@ -498,7 +498,7 @@ impl DevBuf {
     /// Allocate page-aligned host RAM, copy `data`, and register it as zero-copy mapped
     /// CUDA device memory (`cudaHostRegisterMapped`). Frees RTX 4080 VRAM for hot experts
     /// on cold-lookup tensors like `token_embd.weight` (read 1-8 rows/step over TB5).
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub fn upload_host_mapped(dev: c_int, data: &[u8]) -> Self {
         extern "C" {
             fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
@@ -547,7 +547,7 @@ impl DevBuf {
 
 impl Drop for DevBuf {
     fn drop(&mut self) {
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         if let Some(hp) = self.host_mapped.take() {
             extern "C" { fn free(ptr: *mut c_void); }
             unsafe {

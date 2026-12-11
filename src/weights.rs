@@ -146,7 +146,7 @@ pub struct LayerWeights {
     pub ffn_gate_shexp: GpuTensor,
     pub ffn_up_shexp: GpuTensor,
     pub ffn_down_shexp: GpuTensor,
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub hybrid_cold: Option<crate::hybrid::HybridLayerCold>,
 }
 
@@ -324,7 +324,7 @@ impl ModelWeights {
                 ffn_gate_shexp,
                 ffn_up_shexp,
                 ffn_down_shexp,
-                #[cfg(feature = "hybrid")]
+                #[cfg(feature = "hybrid_runtime")]
                 hybrid_cold: None,
             });
         }
@@ -361,7 +361,7 @@ impl ModelWeights {
         })
     }
 
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     pub fn load_hybrid(
         gguf: &GgufModel,
         hp: &Qwen4HParams,
@@ -374,24 +374,12 @@ impl ModelWeights {
         enable_profile: bool,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let dev: c_int = 0; // RTX 4080 (CUDA GPU 0)
+        let (dev, _cold_dev, hot_label, cold_label) = crate::hybrid::select_hybrid_devices()?;
         let mut cuda_dense_bytes = 0usize;
 
-        let tok_embd_in_vram = std::env::var("FERRENCE_HYB_TOKE_VRAM").map_or(false, |v| v == "1");
-        let tok_embd = if tok_embd_in_vram {
-            let t = GpuTensor::load(gguf, "token_embd.weight", dev)?;
-            cuda_dense_bytes += t.buf.bytes;
-            t
-        } else {
-            let (info, slice) = gguf.tensor_bytes("token_embd.weight")?;
-            let buf = DevBuf::upload_host_mapped(dev, slice);
-            gguf.evict_tensor("token_embd.weight");
-            println!(
-                "[Hybrid] Mapped token_embd.weight ({:.1} MiB) in zero-copy host RAM -> reclaimed for hot experts!",
-                buf.bytes as f64 / 1048576.0
-            );
-            GpuTensor { buf, dtype: info.dtype }
-        };
+        let tok_embd_req_vram = std::env::var("FERRENCE_HYB_TOKE_VRAM").map_or(false, |v| v == "1");
+        let (_, tok_slice_probe) = gguf.tensor_bytes("token_embd.weight")?;
+        let tok_embd_bytes_est = tok_slice_probe.len();
 
         // First load all dense spine + shared experts + output onto RTX 4080
         let mut partial_layers = Vec::with_capacity(hp.n_layer);
@@ -540,7 +528,7 @@ impl ModelWeights {
                 max_batch.saturating_sub(256)
             };
             let reserve = (base_res + extra_mb) * 1024 * 1024;
-            let avail = free_b.saturating_sub(kv_total + reserve);
+            let avail = free_b.saturating_sub(kv_total + reserve + if tok_embd_req_vram { tok_embd_bytes_est } else { 0 });
             let bytes_per_slot = (total_routed_bytes / hp.n_expert).max(1);
             (avail / bytes_per_slot).min(hp.n_expert)
         };
@@ -566,23 +554,57 @@ impl ModelWeights {
             None
         };
 
-        // Initialize HIP cold worker with actual max_batch before uploading cold experts
-        crate::hybrid::hip_check(
-            unsafe { crate::hybrid::fhc_init(max_batch as c_int, hp.n_embd as c_int, hp.n_ff_exp as c_int, hp.n_expert_used as c_int) },
-            "fhc_init weights",
-        );
+        let all_hot = n_hot >= hp.n_expert;
+        let mut tok_fits = false;
+        if all_hot {
+            let mut free_now = 0usize; let mut tot_now = 0usize;
+            if unsafe { crate::hybrid::fc_mem_info(dev, &mut free_now, &mut tot_now) } == 0 {
+                tok_fits = free_now > total_routed_bytes + tok_embd_bytes_est + (1536 * 1024 * 1024);
+            }
+        }
+        let tok_embd = if tok_embd_req_vram || tok_fits {
+            let t = GpuTensor::load(gguf, "token_embd.weight", dev)?;
+            cuda_dense_bytes += t.buf.bytes;
+            t
+        } else {
+            let (info, slice) = gguf.tensor_bytes("token_embd.weight")?;
+            let buf = DevBuf::upload_host_mapped(dev, slice);
+            gguf.evict_tensor("token_embd.weight");
+            println!(
+                "[Hybrid] Mapped token_embd.weight ({:.1} MiB) in zero-copy host RAM -> reclaimed for hot experts!",
+                buf.bytes as f64 / 1048576.0
+            );
+            GpuTensor { buf, dtype: info.dtype }
+        };
+
+        // Initialize HIP cold worker only when cold experts actually exist
+        if !all_hot {
+            crate::hybrid::hip_check(
+                unsafe { crate::hybrid::fhc_init(max_batch as c_int, hp.n_embd as c_int, hp.n_ff_exp as c_int, hp.n_expert_used as c_int) },
+                "fhc_init weights",
+            );
+        }
 
         let mut layers = Vec::with_capacity(hp.n_layer);
         let mut hot_exp_bytes = 0usize;
         let mut cold_exp_bytes = 0usize;
         for (il, part) in partial_layers.into_iter().enumerate() {
-            let order_ref = profile_orders.as_ref().map(|v| v[il].as_slice());
-            let (ffn_gate_exps, ffn_up_exps, ffn_down_exps, cold) =
-                crate::hybrid::split_and_upload_layer_experts(
+            let (ffn_gate_exps, ffn_up_exps, ffn_down_exps, hybrid_cold) = if all_hot {
+                let p = format!("blk.{il}");
+                let g = GpuTensor::load(gguf, &format!("{p}.ffn_gate_exps.weight"), dev)?;
+                let u = GpuTensor::load(gguf, &format!("{p}.ffn_up_exps.weight"), dev)?;
+                let d = GpuTensor::load(gguf, &format!("{p}.ffn_down_exps.weight"), dev)?;
+                hot_exp_bytes += g.buf.bytes + u.buf.bytes + d.buf.bytes;
+                (g, u, d, None)
+            } else {
+                let order_ref = profile_orders.as_ref().map(|v| v[il].as_slice());
+                let (g, u, d, cold) = crate::hybrid::split_and_upload_layer_experts(
                     gguf, il, hp.n_expert, n_hot, order_ref, dev, enable_profile,
                 )?;
-            hot_exp_bytes += ffn_gate_exps.buf.bytes + ffn_up_exps.buf.bytes + ffn_down_exps.buf.bytes;
-            cold_exp_bytes += cold.gate_exps.bytes + cold.up_exps.bytes + cold.down_exps.bytes;
+                hot_exp_bytes += g.buf.bytes + u.buf.bytes + d.buf.bytes;
+                cold_exp_bytes += cold.gate_exps.bytes + cold.up_exps.bytes + cold.down_exps.bytes;
+                (g, u, d, Some(cold))
+            };
             layers.push(LayerWeights {
                 dev,
                 hc_attn_norm: part.0,
@@ -603,7 +625,7 @@ impl ModelWeights {
                 ffn_gate_shexp: part.12,
                 ffn_up_shexp: part.13,
                 ffn_down_shexp: part.14,
-                hybrid_cold: Some(cold),
+                hybrid_cold,
             });
         }
 
@@ -615,12 +637,13 @@ impl ModelWeights {
             );
         }
         println!(
-            "Loaded HYBRID weights in {:.2}s: RTX 4080 (CUDA 0) = {:.2} GiB (spine {:.2} + {}/{} hot exps {:.2}) | Radeon 8060S (HIP 0) = {:.2} GiB ({}/{} cold exps){}",
-            t0.elapsed().as_secs_f64(),
+            "Loaded HYBRID weights in {:.2}s: {} = {:.2} GiB (spine {:.2} + {}/{} hot exps {:.2}) | {} = {:.2} GiB ({}/{} cold exps){}",
+            t0.elapsed().as_secs_f64(), hot_label,
             (cuda_dense_bytes + hot_exp_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
             cuda_dense_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             n_hot, hp.n_expert,
             hot_exp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            cold_label,
             cold_exp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             hp.n_expert - n_hot, hp.n_expert,
             if loaded_live_profile { " [ADAPTIVE LIVE PROFILE]" } else if profile_orders.is_some() { " [PROFILED HOTNESS]" } else { " [CONTIGUOUS 0..N]" },

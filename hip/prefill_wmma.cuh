@@ -2,10 +2,49 @@
 // Native RDNA 3.5 (gfx1151) Wave32 INT8 WMMA quantized dense + grouped MoE prefill kernels.
 // Zero FP16 weight dequant buffer, zero weight LDS, and zero VGPR register spill across ALL kernels!
 
-typedef int    fc_i32x4  __attribute__((ext_vector_type(4)));
-typedef int    fc_i32x8  __attribute__((ext_vector_type(8)));
+#ifdef FERRENCE_FHC_COLD_MOE
+namespace fhc_wmma {
+#endif
+
+typedef int    fc_i32x2   __attribute__((ext_vector_type(2)));
+typedef int    fc_i32x4   __attribute__((ext_vector_type(4)));
+typedef int    fc_i32x8   __attribute__((ext_vector_type(8)));
 typedef __bf16 fc_bf16x16 __attribute__((ext_vector_type(16)));
-typedef float  fc_f32x8  __attribute__((ext_vector_type(8)));
+typedef short  fc_i16x8   __attribute__((ext_vector_type(8)));
+typedef float  fc_f32x8   __attribute__((ext_vector_type(8)));
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define FC_PF_WMMA_GFX12 1
+#define FC_PF_WMMA_C_ROW(k, half) (((half) << 3) + (k))
+#else
+#define FC_PF_WMMA_GFX12 0
+#define FC_PF_WMMA_C_ROW(k, half) (((k) << 1) + (half))
+#endif
+
+static __device__ __forceinline__ fc_i32x8 fc_wmma_iu8(
+    fc_i32x4 a, fc_i32x4 b, fc_i32x8 c, int half
+) {
+#if FC_PF_WMMA_GFX12
+    const fc_i32x2 a2 = (half == 0) ? fc_i32x2{a[0], a[1]} : fc_i32x2{a[2], a[3]};
+    const fc_i32x2 b2 = (half == 0) ? fc_i32x2{b[0], b[1]} : fc_i32x2{b[2], b[3]};
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, c, false);
+#else
+    (void)half;
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#endif
+}
+
+static __device__ __forceinline__ fc_f32x8 fc_wmma_bf16(
+    fc_bf16x16 a, fc_bf16x16 b, fc_f32x8 c, int half
+) {
+#if FC_PF_WMMA_GFX12
+    union { fc_bf16x16 v; fc_i16x8 h[2]; } ua = { a }, ub = { b };
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ua.h[half], ub.h[half], c);
+#else
+    (void)half;
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#endif
+}
 
 static __device__ __forceinline__ fc_i32x4 fc_wmma_load_i32x4(const uint8_t* p) {
     fc_i32x4 r;
@@ -30,6 +69,27 @@ static __device__ __forceinline__ int fc_q6_to_s8x4(uint32_t q) {
     return (int)((q & 0x1F1F1F1Fu) | neg | (neg << 1) | (neg << 2));
 }
 
+
+typedef _Float16 fc_pf_f16x16 __attribute__((ext_vector_type(16)));
+typedef _Float16 fc_pf_f16x8  __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ fc_pf_f16x16 fc_wmma_load_f16x16(const void* p) {
+    fc_pf_f16x16 r;
+    __builtin_memcpy(&r, p, 32);
+    return r;
+}
+
+static __device__ __forceinline__ fc_f32x8 fc_wmma_f16(
+    fc_pf_f16x16 a, fc_pf_f16x16 b, fc_f32x8 c, int half
+) {
+#if FC_PF_WMMA_GFX12
+    union { fc_pf_f16x16 v; fc_pf_f16x8 h[2]; } ua = { a }, ub = { b };
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ua.h[half], ub.h[half], c);
+#else
+    (void)half;
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+}
 // ======================== DENSE Q8_0 x Q8_1 WMMA_I8 GEMM (LARGE N, K=64 2-blk LDS + 128-bit loads) ========================
 __global__ void k_hip_wmma_dense_q8_0(
     const uint8_t* __restrict__ W,
@@ -86,14 +146,14 @@ __global__ void k_hip_wmma_dense_q8_0(
                 const fc_i32x4 wb0 = fc_wmma_load_i32x4(blk + 2);
                 const fc_i32x4 wb1 = fc_wmma_load_i32x4(blk + 18);
                 fc_i32x8 c0 = {0,0,0,0,0,0,0,0}, c1 = {0,0,0,0,0,0,0,0};
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa00, true, wb0, c0, false);
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa01, true, wb1, c0, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa10, true, wb0, c1, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa11, true, wb1, c1, false);
+                c0 = fc_wmma_iu8(xa00, wb0, c0, half);
+                c0 = fc_wmma_iu8(xa01, wb1, c0, half);
+                c1 = fc_wmma_iu8(xa10, wb0, c1, half);
+                c1 = fc_wmma_iu8(xa11, wb1, c1, half);
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    acc00[e] += (float)c0[e] * (wd * sXd[wm + 0  + e * 2 + half][sb]);
-                    acc10[e] += (float)c1[e] * (wd * sXd[wm + 16 + e * 2 + half][sb]);
+                    acc00[e] += (float)c0[e] * (wd * sXd[wm + 0  + FC_PF_WMMA_C_ROW(e, half)][sb]);
+                    acc10[e] += (float)c1[e] * (wd * sXd[wm + 16 + FC_PF_WMMA_C_ROW(e, half)][sb]);
                 }
             }
             {
@@ -102,14 +162,14 @@ __global__ void k_hip_wmma_dense_q8_0(
                 const fc_i32x4 wb0 = fc_wmma_load_i32x4(blk + 2);
                 const fc_i32x4 wb1 = fc_wmma_load_i32x4(blk + 18);
                 fc_i32x8 c0 = {0,0,0,0,0,0,0,0}, c1 = {0,0,0,0,0,0,0,0};
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa00, true, wb0, c0, false);
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa01, true, wb1, c0, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa10, true, wb0, c1, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa11, true, wb1, c1, false);
+                c0 = fc_wmma_iu8(xa00, wb0, c0, half);
+                c0 = fc_wmma_iu8(xa01, wb1, c0, half);
+                c1 = fc_wmma_iu8(xa10, wb0, c1, half);
+                c1 = fc_wmma_iu8(xa11, wb1, c1, half);
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    acc01[e] += (float)c0[e] * (wd * sXd[wm + 0  + e * 2 + half][sb]);
-                    acc11[e] += (float)c1[e] * (wd * sXd[wm + 16 + e * 2 + half][sb]);
+                    acc01[e] += (float)c0[e] * (wd * sXd[wm + 0  + FC_PF_WMMA_C_ROW(e, half)][sb]);
+                    acc11[e] += (float)c1[e] * (wd * sXd[wm + 16 + FC_PF_WMMA_C_ROW(e, half)][sb]);
                 }
             }
         }
@@ -119,8 +179,8 @@ __global__ void k_hip_wmma_dense_q8_0(
     if (n0 < N) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int mr0 = bm + wm + 0  + e * 2 + half;
-            const int mr1 = bm + wm + 16 + e * 2 + half;
+            const int mr0 = bm + wm + 0  + FC_PF_WMMA_C_ROW(e, half);
+            const int mr1 = bm + wm + 16 + FC_PF_WMMA_C_ROW(e, half);
             if (mr0 < M) Y[(size_t)mr0 * N + n0] = acc00[e];
             if (mr1 < M) Y[(size_t)mr1 * N + n0] = acc10[e];
         }
@@ -128,8 +188,8 @@ __global__ void k_hip_wmma_dense_q8_0(
     if (n1 < N) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int mr0 = bm + wm + 0  + e * 2 + half;
-            const int mr1 = bm + wm + 16 + e * 2 + half;
+            const int mr0 = bm + wm + 0  + FC_PF_WMMA_C_ROW(e, half);
+            const int mr1 = bm + wm + 16 + FC_PF_WMMA_C_ROW(e, half);
             if (mr0 < M) Y[(size_t)mr0 * N + n1] = acc01[e];
             if (mr1 < M) Y[(size_t)mr1 * N + n1] = acc11[e];
         }
@@ -180,20 +240,20 @@ __global__ void k_hip_wmma_dense_q8_0_smalln(
         const fc_i32x4 wb1 = fc_wmma_load_i32x4(blk + 18);
 
         fc_i32x8 c = {0,0,0,0,0,0,0,0};
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa0, true, wb0, c, false);
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa1, true, wb1, c, false);
+        c = fc_wmma_iu8(xa0, wb0, c, half);
+        c = fc_wmma_iu8(xa1, wb1, c, half);
         #pragma unroll
-        for (int e = 0; e < 8; ++e) acc[e] += (float)c[e] * (wd * sXd[wid][e * 2 + half]);
+        for (int e = 0; e < 8; ++e) acc[e] += (float)c[e] * (wd * sXd[wid][FC_PF_WMMA_C_ROW(e, half)]);
     }
 
     #pragma unroll
-    for (int e = 0; e < 8; ++e) sOut[wid][e * 2 + half][r] = acc[e];
+    for (int e = 0; e < 8; ++e) sOut[wid][FC_PF_WMMA_C_ROW(e, half)][r] = acc[e];
     __syncthreads();
 
     if (wid == 0 && n0 < N) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int mr = e * 2 + half;
+            const int mr = FC_PF_WMMA_C_ROW(e, half);
             if (bm + mr < M) {
                 Y[(size_t)(bm + mr) * N + n0] = sOut[0][mr][r] + sOut[1][mr][r] + sOut[2][mr][r] + sOut[3][mr][r];
             }
@@ -270,13 +330,13 @@ __global__ void k_hip_wmma_dense_q45k(
                 }
                 const float dg = dm.x * (float)s0, mg = dm.y * (float)m0;
                 fc_i32x8 c0 = {0,0,0,0,0,0,0,0}, c1 = {0,0,0,0,0,0,0,0};
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][0]),     true, wa, c0, false);
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][16]),    true, wb, c0, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][0]),  true, wa, c1, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][16]), true, wb, c1, false);
+                c0 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][0]), wa, c0, half);
+                c0 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][16]), wb, c0, half);
+                c1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][0]), wa, c1, half);
+                c1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][16]), wb, c1, half);
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    const int mr0 = k * 2 + half, mr1 = 16 + mr0;
+                    const int mr0 = FC_PF_WMMA_C_ROW(k, half), mr1 = 16 + mr0;
                     acc0[k] += (float)c0[k] * (dg * sXd[mr0][0]) - mg * sXs[mr0][0];
                     acc1[k] += (float)c1[k] * (dg * sXd[mr1][0]) - mg * sXs[mr1][0];
                 }
@@ -292,13 +352,13 @@ __global__ void k_hip_wmma_dense_q45k(
                 }
                 const float dg = dm.x * (float)s1, mg = dm.y * (float)m1;
                 fc_i32x8 c0 = {0,0,0,0,0,0,0,0}, c1 = {0,0,0,0,0,0,0,0};
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][32]),    true, wa, c0, false);
-                c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][48]),    true, wb, c0, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][32]), true, wa, c1, false);
-                c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][48]), true, wb, c1, false);
+                c0 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][32]), wa, c0, half);
+                c0 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][48]), wb, c0, half);
+                c1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][32]), wa, c1, half);
+                c1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][48]), wb, c1, half);
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    const int mr0 = k * 2 + half, mr1 = 16 + mr0;
+                    const int mr0 = FC_PF_WMMA_C_ROW(k, half), mr1 = 16 + mr0;
                     acc0[k] += (float)c0[k] * (dg * sXd[mr0][1]) - mg * sXs[mr0][1];
                     acc1[k] += (float)c1[k] * (dg * sXd[mr1][1]) - mg * sXs[mr1][1];
                 }
@@ -310,7 +370,7 @@ __global__ void k_hip_wmma_dense_q45k(
     if (row < N) {
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int m0 = bm + k * 2 + half, m1 = bm + 16 + k * 2 + half;
+            const int m0 = bm + FC_PF_WMMA_C_ROW(k, half), m1 = bm + 16 + FC_PF_WMMA_C_ROW(k, half);
             if (m0 < M) Y[(size_t)m0 * N + row] = acc0[k];
             if (m1 < M) Y[(size_t)m1 * N + row] = acc1[k];
         }
@@ -386,16 +446,16 @@ __global__ void k_hip_moe_wmma_proj(
                         const fc_i32x4 wa = fc_wmma_load_i32x4(qb + 2);
                         const fc_i32x4 wb = fc_wmma_load_i32x4(qb + 18);
                         fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][0]),  true, wa, cc, false);
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][16]), true, wb, cc, false);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][0]), wa, cc, half);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][16]), wb, cc, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sXd[mr][0]); }
+                        for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sXd[mr][0]); }
                         if (two_m) {
                             fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][0]),  true, wa, cc1, false);
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][16]), true, wb, cc1, false);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][0]), wa, cc1, half);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][16]), wb, cc1, half);
                             #pragma unroll
-                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sXd[mr][0]); }
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sXd[mr][0]); }
                         }
                     }
                     {
@@ -404,16 +464,16 @@ __global__ void k_hip_moe_wmma_proj(
                         const fc_i32x4 wa = fc_wmma_load_i32x4(qb + 2);
                         const fc_i32x4 wb = fc_wmma_load_i32x4(qb + 18);
                         fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][32]), true, wa, cc, false);
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][48]), true, wb, cc, false);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][32]), wa, cc, half);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][48]), wb, cc, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sXd[mr][1]); }
+                        for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sXd[mr][1]); }
                         if (two_m) {
                             fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][32]), true, wa, cc1, false);
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][48]), true, wb, cc1, false);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][32]), wa, cc1, half);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][48]), wb, cc1, half);
                             #pragma unroll
-                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sXd[mr][1]); }
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sXd[mr][1]); }
                         }
                     }
                     __syncthreads();
@@ -443,16 +503,16 @@ __global__ void k_hip_moe_wmma_proj(
                     }
                     const float dw = dm.x * (float)s0, mw = dm.y * (float)m0;
                     fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][0]),  true, wa, cc, false);
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][16]), true, wb, cc, false);
+                    cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][0]), wa, cc, half);
+                    cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][16]), wb, cc, half);
                     #pragma unroll
-                    for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sXd[mr][0]) - mw * sXs[mr][0]; }
+                    for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sXd[mr][0]) - mw * sXs[mr][0]; }
                     if (two_m) {
                         fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][0]),  true, wa, cc1, false);
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][16]), true, wb, cc1, false);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][0]), wa, cc1, half);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][16]), wb, cc1, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sXd[mr][0]) - mw * sXs[mr][0]; }
+                        for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sXd[mr][0]) - mw * sXs[mr][0]; }
                     }
                 }
                 {
@@ -466,16 +526,16 @@ __global__ void k_hip_moe_wmma_proj(
                     }
                     const float dw = dm.x * (float)s1, mw = dm.y * (float)m1;
                     fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][32]), true, wa, cc, false);
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[r][48]), true, wb, cc, false);
+                    cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][32]), wa, cc, half);
+                    cc = fc_wmma_iu8(*(const fc_i32x4*)(&sX[r][48]), wb, cc, half);
                     #pragma unroll
-                    for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sXd[mr][1]) - mw * sXs[mr][1]; }
+                    for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sXd[mr][1]) - mw * sXs[mr][1]; }
                     if (two_m) {
                         fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][32]), true, wa, cc1, false);
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][48]), true, wb, cc1, false);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][32]), wa, cc1, half);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][48]), wb, cc1, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sXd[mr][1]) - mw * sXs[mr][1]; }
+                        for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sXd[mr][1]) - mw * sXs[mr][1]; }
                     }
                 }
                 __syncthreads();
@@ -484,7 +544,7 @@ __global__ void k_hip_moe_wmma_proj(
 
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int mr = k * 2 + half;
+            const int mr = FC_PF_WMMA_C_ROW(k, half);
             if (mr < n_t) {
                 float* dst = &h_sorted[(size_t)(off + p0 + mr) * inter + row];
                 if constexpr (!IS_UP) *dst = fc_silu(a0[k]);
@@ -494,7 +554,7 @@ __global__ void k_hip_moe_wmma_proj(
         if (two_m) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const int mr = 16 + k * 2 + half;
+                const int mr = 16 + FC_PF_WMMA_C_ROW(k, half);
                 if (mr < n_t) {
                     float* dst = &h_sorted[(size_t)(off + p0 + mr) * inter + row];
                     if constexpr (!IS_UP) *dst = fc_silu(a1[k]);
@@ -595,16 +655,16 @@ __global__ void k_hip_moe_wmma_dn(
                         };
                         const int ko = sub * 32;
                         fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][ko + 0]),  true, wa, cc, false);
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][ko + 16]), true, wb, cc, false);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][ko + 0]), wa, cc, half);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][ko + 16]), wb, cc, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dm.x * sHd[mr][sub]) + dm.y * sHs[mr][sub]; }
+                        for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dm.x * sHd[mr][sub]) + dm.y * sHs[mr][sub]; }
                         if (two_m) {
                             fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][ko + 0]),  true, wa, cc1, false);
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][ko + 16]), true, wb, cc1, false);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][ko + 0]), wa, cc1, half);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][ko + 16]), wb, cc1, half);
                             #pragma unroll
-                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dm.x * sHd[mr][sub]) + dm.y * sHs[mr][sub]; }
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dm.x * sHd[mr][sub]) + dm.y * sHs[mr][sub]; }
                         }
                     }
                     __syncthreads();
@@ -634,16 +694,16 @@ __global__ void k_hip_moe_wmma_dn(
                         const fc_i32x4 wa = fc_wmma_load_i32x4(qb + 2);
                         const fc_i32x4 wb = fc_wmma_load_i32x4(qb + 18);
                         fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][0]),  true, wa, cc, false);
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][16]), true, wb, cc, false);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][0]), wa, cc, half);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][16]), wb, cc, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sHd[mr][0]); }
+                        for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sHd[mr][0]); }
                         if (two_m) {
                             fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][0]),  true, wa, cc1, false);
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][16]), true, wb, cc1, false);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][0]), wa, cc1, half);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][16]), wb, cc1, half);
                             #pragma unroll
-                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][0]); }
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sHd[mr][0]); }
                         }
                     }
                     if (b * 8 + 2 * c + 1 < nb_q8) {
@@ -652,16 +712,16 @@ __global__ void k_hip_moe_wmma_dn(
                         const fc_i32x4 wa = fc_wmma_load_i32x4(qb + 2);
                         const fc_i32x4 wb = fc_wmma_load_i32x4(qb + 18);
                         fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][32]), true, wa, cc, false);
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][48]), true, wb, cc, false);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][32]), wa, cc, half);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][48]), wb, cc, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sHd[mr][1]); }
+                        for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sHd[mr][1]); }
                         if (two_m) {
                             fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][32]), true, wa, cc1, false);
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][48]), true, wb, cc1, false);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][32]), wa, cc1, half);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][48]), wb, cc1, half);
                             #pragma unroll
-                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][1]); }
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sHd[mr][1]); }
                         }
                     }
                     __syncthreads();
@@ -710,16 +770,16 @@ __global__ void k_hip_moe_wmma_dn(
                         };
                         const float dw = dm.x * (float)s0, mw = dm.y * (float)m0;
                         fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][0]),  true, wa, cc, false);
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][16]), true, wb, cc, false);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][0]), wa, cc, half);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][16]), wb, cc, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sHd[mr][0]) - mw * sHs[mr][0]; }
+                        for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sHd[mr][0]) - mw * sHs[mr][0]; }
                         if (two_m) {
                             fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][0]),  true, wa, cc1, false);
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][16]), true, wb, cc1, false);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][0]), wa, cc1, half);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][16]), wb, cc1, half);
                             #pragma unroll
-                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][0]) - mw * sHs[mr][0]; }
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sHd[mr][0]) - mw * sHs[mr][0]; }
                         }
                     }
                     {
@@ -737,16 +797,16 @@ __global__ void k_hip_moe_wmma_dn(
                         };
                         const float dw = dm.x * (float)s1, mw = dm.y * (float)m1;
                         fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][32]), true, wa, cc, false);
-                        cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][48]), true, wb, cc, false);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][32]), wa, cc, half);
+                        cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][48]), wb, cc, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sHd[mr][1]) - mw * sHs[mr][1]; }
+                        for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sHd[mr][1]) - mw * sHs[mr][1]; }
                         if (two_m) {
                             fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][32]), true, wa, cc1, false);
-                            cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][48]), true, wb, cc1, false);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][32]), wa, cc1, half);
+                            cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][48]), wb, cc1, half);
                             #pragma unroll
-                            for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][1]) - mw * sHs[mr][1]; }
+                            for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sHd[mr][1]) - mw * sHs[mr][1]; }
                         }
                     }
                     __syncthreads();
@@ -796,14 +856,14 @@ __global__ void k_hip_moe_wmma_dn(
                                 const float dw = d_blk * (float)sch[2 * chunk + is];
                                 const int ko = sb * 32 + is * 16;
                                 fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                                cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[r][ko]), true, w16, cc, false);
+                                cc = fc_wmma_iu8(*(const fc_i32x4*)(&sH[r][ko]), w16, cc, half);
                                 #pragma unroll
-                                for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; a0[k] += (float)cc[k] * (dw * sHd[mr][sb]); }
+                                for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); a0[k] += (float)cc[k] * (dw * sHd[mr][sb]); }
                                 if (two_m) {
                                     fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                                    cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sH[16+r][ko]), true, w16, cc1, false);
+                                    cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sH[16+r][ko]), w16, cc1, half);
                                     #pragma unroll
-                                    for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; a1[k] += (float)cc1[k] * (dw * sHd[mr][sb]); }
+                                    for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); a1[k] += (float)cc1[k] * (dw * sHd[mr][sb]); }
                                 }
                             }
                         }
@@ -815,13 +875,13 @@ __global__ void k_hip_moe_wmma_dn(
 
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int mr = k * 2 + half;
+            const int mr = FC_PF_WMMA_C_ROW(k, half);
             if (mr < n_t) atomicAdd(&block_out[(size_t)s_tok[mr] * N + row], s_wt[mr] * a0[k]);
         }
         if (two_m) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const int mr = 16 + k * 2 + half;
+                const int mr = 16 + FC_PF_WMMA_C_ROW(k, half);
                 if (mr < n_t) atomicAdd(&block_out[(size_t)s_tok[mr] * N + row], s_wt[mr] * a1[k]);
             }
         }
@@ -1213,20 +1273,20 @@ __global__ void k_hip_wmma_dense_bf16(
             const fc_bf16x16 xa1 = fc_wmma_load_bf16x16(&sX[wm + 16 + r][0]);
             const fc_bf16x16 wb0 = fc_wmma_load_bf16x16(w0_row + k0);
             const fc_bf16x16 wb1 = fc_wmma_load_bf16x16(w1_row + k0);
-            acc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa0, wb0, acc00);
-            acc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa1, wb0, acc10);
-            acc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa0, wb1, acc01);
-            acc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa1, wb1, acc11);
+            acc00 = fc_wmma_bf16(xa0, wb0, acc00, half);
+            acc10 = fc_wmma_bf16(xa1, wb0, acc10, half);
+            acc01 = fc_wmma_bf16(xa0, wb1, acc01, half);
+            acc11 = fc_wmma_bf16(xa1, wb1, acc11, half);
         }
         if (has_k1) {
             const fc_bf16x16 xa0 = fc_wmma_load_bf16x16(&sX[wm + 0  + r][16]);
             const fc_bf16x16 xa1 = fc_wmma_load_bf16x16(&sX[wm + 16 + r][16]);
             const fc_bf16x16 wb0 = fc_wmma_load_bf16x16(w0_row + k0 + 16);
             const fc_bf16x16 wb1 = fc_wmma_load_bf16x16(w1_row + k0 + 16);
-            acc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa0, wb0, acc00);
-            acc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa1, wb0, acc10);
-            acc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa0, wb1, acc01);
-            acc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa1, wb1, acc11);
+            acc00 = fc_wmma_bf16(xa0, wb0, acc00, half);
+            acc10 = fc_wmma_bf16(xa1, wb0, acc10, half);
+            acc01 = fc_wmma_bf16(xa0, wb1, acc01, half);
+            acc11 = fc_wmma_bf16(xa1, wb1, acc11, half);
         }
         __syncthreads();
     }
@@ -1234,8 +1294,8 @@ __global__ void k_hip_wmma_dense_bf16(
     if (n0 < N) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int mr0 = bm + wm + 0  + e * 2 + half;
-            const int mr1 = bm + wm + 16 + e * 2 + half;
+            const int mr0 = bm + wm + 0  + FC_PF_WMMA_C_ROW(e, half);
+            const int mr1 = bm + wm + 16 + FC_PF_WMMA_C_ROW(e, half);
             if (mr0 < M) Y[(size_t)mr0 * N + n0] = acc00[e];
             if (mr1 < M) Y[(size_t)mr1 * N + n0] = acc10[e];
         }
@@ -1243,8 +1303,8 @@ __global__ void k_hip_wmma_dense_bf16(
     if (n1 < N) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int mr0 = bm + wm + 0  + e * 2 + half;
-            const int mr1 = bm + wm + 16 + e * 2 + half;
+            const int mr0 = bm + wm + 0  + FC_PF_WMMA_C_ROW(e, half);
+            const int mr1 = bm + wm + 16 + FC_PF_WMMA_C_ROW(e, half);
             if (mr0 < M) Y[(size_t)mr0 * N + n1] = acc01[e];
             if (mr1 < M) Y[(size_t)mr1 * N + n1] = acc11[e];
         }
@@ -1293,17 +1353,17 @@ __global__ void k_hip_wmma_dense_bf16_smalln(
 
         const fc_bf16x16 xa = fc_wmma_load_bf16x16(&sX[wid][r][0]);
         const fc_bf16x16 wb = fc_wmma_load_bf16x16(w_row + (size_t)b * 16);
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa, wb, acc);
+        acc = fc_wmma_bf16(xa, wb, acc, half);
     }
 
     #pragma unroll
-    for (int e = 0; e < 8; ++e) sOut[wid][e * 2 + half][r] = acc[e];
+    for (int e = 0; e < 8; ++e) sOut[wid][FC_PF_WMMA_C_ROW(e, half)][r] = acc[e];
     __syncthreads();
 
     if (wid == 0 && n0 < N) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int mr = e * 2 + half;
+            const int mr = FC_PF_WMMA_C_ROW(e, half);
             if (bm + mr < M) {
                 Y[(size_t)(bm + mr) * N + n0] = sOut[0][mr][r] + sOut[1][mr][r] + sOut[2][mr][r] + sOut[3][mr][r];
             }
@@ -1378,16 +1438,16 @@ __global__ void k_hip_moe_wmma_gu_q8_0(
                     const fc_i32x4 wa = fc_wmma_load_i32x4(qb + 2);
                     const fc_i32x4 wb = fc_wmma_load_i32x4(qb + 18);
                     fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa0, true, wa, cc, false);
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa1, true, wb, cc, false);
+                    cc = fc_wmma_iu8(xa0, wa, cc, half);
+                    cc = fc_wmma_iu8(xa1, wb, cc, half);
                     #pragma unroll
-                    for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; g0[k] += (float)cc[k] * (dw * sXd[mr][sb]); }
+                    for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); g0[k] += (float)cc[k] * (dw * sXd[mr][sb]); }
                     if (two_m) {
                         fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][sb * 32 + 0]),  true, wa, cc1, false);
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][sb * 32 + 16]), true, wb, cc1, false);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][sb * 32 + 0]), wa, cc1, half);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][sb * 32 + 16]), wb, cc1, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; g1[k] += (float)cc1[k] * (dw * sXd[mr][sb]); }
+                        for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); g1[k] += (float)cc1[k] * (dw * sXd[mr][sb]); }
                     }
                 }
                 // Up block
@@ -1397,16 +1457,16 @@ __global__ void k_hip_moe_wmma_gu_q8_0(
                     const fc_i32x4 wa = fc_wmma_load_i32x4(qb + 2);
                     const fc_i32x4 wb = fc_wmma_load_i32x4(qb + 18);
                     fc_i32x8 cc = {0,0,0,0,0,0,0,0};
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa0, true, wa, cc, false);
-                    cc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, xa1, true, wb, cc, false);
+                    cc = fc_wmma_iu8(xa0, wa, cc, half);
+                    cc = fc_wmma_iu8(xa1, wb, cc, half);
                     #pragma unroll
-                    for (int k = 0; k < 8; ++k) { const int mr = k * 2 + half; u0[k] += (float)cc[k] * (dw * sXd[mr][sb]); }
+                    for (int k = 0; k < 8; ++k) { const int mr = FC_PF_WMMA_C_ROW(k, half); u0[k] += (float)cc[k] * (dw * sXd[mr][sb]); }
                     if (two_m) {
                         fc_i32x8 cc1 = {0,0,0,0,0,0,0,0};
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][sb * 32 + 0]),  true, wa, cc1, false);
-                        cc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const fc_i32x4*)(&sX[16+r][sb * 32 + 16]), true, wb, cc1, false);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][sb * 32 + 0]), wa, cc1, half);
+                        cc1 = fc_wmma_iu8(*(const fc_i32x4*)(&sX[16+r][sb * 32 + 16]), wb, cc1, half);
                         #pragma unroll
-                        for (int k = 0; k < 8; ++k) { const int mr = 16 + k * 2 + half; u1[k] += (float)cc1[k] * (dw * sXd[mr][sb]); }
+                        for (int k = 0; k < 8; ++k) { const int mr = 16 + FC_PF_WMMA_C_ROW(k, half); u1[k] += (float)cc1[k] * (dw * sXd[mr][sb]); }
                     }
                 }
             }
@@ -1415,16 +1475,108 @@ __global__ void k_hip_moe_wmma_gu_q8_0(
 
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int mr = k * 2 + half;
+            const int mr = FC_PF_WMMA_C_ROW(k, half);
             if (mr < n_t) h_sorted[(size_t)(off + p0 + mr) * inter + row] = fc_silu(g0[k]) * u0[k];
         }
         if (two_m) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const int mr = 16 + k * 2 + half;
+                const int mr = 16 + FC_PF_WMMA_C_ROW(k, half);
                 if (mr < n_t) h_sorted[(size_t)(off + p0 + mr) * inter + row] = fc_silu(g1[k]) * u1[k];
             }
         }
         __syncthreads();
     }
 }
+
+
+// ======================== ZERO-TENSILE NATIVE GFX11/GFX12 FP16 DENSE WMMA GEMM ========================
+// Y[M, N] (FP32) = X[M, K] (FP16) @ W[N, K]^T (FP16)
+// Grid: ((N + 15) / 16, (M + 15) / 16), Block: (32, 4) — Split-K=4 across 4 warps!
+__global__ void k_hip_wmma_dense_f16(
+    const __half* __restrict__ W,
+    const __half* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int N, int K
+) {
+    __shared__ _Float16 sX[16][64 + 8];
+    __shared__ float    sOut[4][16][16 + 2];
+
+    const int bn = blockIdx.x * 16;
+    const int bm = blockIdx.y * 16;
+    const int wid = threadIdx.y, lane = threadIdx.x, tid = wid * 32 + lane;
+    const int r = lane & 15, half = lane >> 4;
+    const int n0 = bn + r;
+    const _Float16* w_row = (n0 < N) ? ((const _Float16*)W + (size_t)n0 * K) : (const _Float16*)W;
+    const _Float16* x_base = (const _Float16*)X;
+
+    fc_f32x8 acc = {0,0,0,0,0,0,0,0};
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        // 128 threads load 16 x 64 = 1024 halfs (8 halfs = 16 bytes per thread)
+        const int mr = tid >> 3;           // 0..15
+        const int kc = (tid & 7) << 3;     // 0, 8, 16, ..., 56
+        const bool valid_m = (bm + mr < M);
+        const bool valid_k = (k0 + kc + 7 < K);
+        if (valid_m && valid_k) {
+            *(uint4*)(&sX[mr][kc]) = *(const uint4*)(x_base + (size_t)(bm + mr) * K + k0 + kc);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sX[mr][kc + i] = (valid_m && (k0 + kc + i < K)) ? x_base[(size_t)(bm + mr) * K + k0 + kc + i] : (_Float16)0.0f;
+            }
+        }
+        __syncthreads();
+
+        const int kw = k0 + wid * 16;
+        if (kw < K) {
+            const fc_pf_f16x16 xa = fc_wmma_load_f16x16(&sX[r][wid * 16]);
+            fc_pf_f16x16 wb;
+            if (kw + 15 < K) {
+                wb = fc_wmma_load_f16x16(w_row + kw);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) wb[i] = (kw + i < K) ? w_row[kw + i] : (_Float16)0.0f;
+            }
+            acc = fc_wmma_f16(xa, wb, acc, half);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) sOut[wid][FC_PF_WMMA_C_ROW(e, half)][r] = acc[e];
+    __syncthreads();
+
+    if (wid == 0 && n0 < N) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int mr = FC_PF_WMMA_C_ROW(e, half);
+            if (bm + mr < M) {
+                Y[(size_t)(bm + mr) * N + n0] = sOut[0][mr][r] + sOut[1][mr][r] + sOut[2][mr][r] + sOut[3][mr][r];
+            }
+        }
+    }
+}
+
+__global__ void k_hip_gemm_f16_generic(
+    const __half* __restrict__ W,
+    const __half* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int N, int K
+) {
+    const int n = blockIdx.x * blockDim.y + threadIdx.y;
+    const int m = blockIdx.y;
+    if (n >= N || m >= M) return;
+    const int lane = threadIdx.x;
+    const __half* wr = W + (size_t)n * K;
+    const __half* xr = X + (size_t)m * K;
+    float acc = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+        acc += __half2float(wr[k]) * __half2float(xr[k]);
+    }
+    acc = fc_warp_sum(acc);
+    if (lane == 0) Y[(size_t)m * N + n] = acc;
+}
+
+#ifdef FERRENCE_FHC_COLD_MOE
+} // namespace fhc_wmma
+#endif

@@ -371,7 +371,13 @@ __global__ void k_attn_gqa_splitk_p1(
     const int t_end   = (t_begin + chunk < total_k) ? (t_begin + chunk) : total_k;
 
     const float scale = 0.0625f; // 1.0 / sqrt(256)
+#if defined(__HIPCC__)
+    // Pack scaled Q as half2 on HIP to halve register pressure (saves 32 VGPRs at TM=8,
+    // eliminating the 48-VGPR scratch spill on RDNA 4 gfx1201!)
+    __half2 q_reg_h2[TM][4];
+#else
     float q_reg[TM][8];
+#endif
     float acc[TM][8];
     float m_max[TM];
     float l_sum[TM];
@@ -381,10 +387,17 @@ __global__ void k_attn_gqa_splitk_p1(
         const float* qp = q + ((size_t)tm * n_head + h) * 256 + lane * 8;
         const float4 q0 = *(const float4*)(qp);
         const float4 q1 = *(const float4*)(qp + 4);
+#if defined(__HIPCC__)
+        q_reg_h2[tm][0] = __floats2half2_rn(q0.x * scale, q0.y * scale);
+        q_reg_h2[tm][1] = __floats2half2_rn(q0.z * scale, q0.w * scale);
+        q_reg_h2[tm][2] = __floats2half2_rn(q1.x * scale, q1.y * scale);
+        q_reg_h2[tm][3] = __floats2half2_rn(q1.z * scale, q1.w * scale);
+#else
         q_reg[tm][0] = q0.x * scale; q_reg[tm][1] = q0.y * scale;
         q_reg[tm][2] = q0.z * scale; q_reg[tm][3] = q0.w * scale;
         q_reg[tm][4] = q1.x * scale; q_reg[tm][5] = q1.y * scale;
         q_reg[tm][6] = q1.z * scale; q_reg[tm][7] = q1.w * scale;
+#endif
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[tm][j] = 0.0f;
         m_max[tm] = -FLT_MAX;
@@ -427,6 +440,56 @@ __global__ void k_attn_gqa_splitk_p1(
 
         const int n_valid = (t_base + BK <= prefix_end) ? BK : (prefix_end - t_base);
         for (int r = 0; r < n_valid; ++r) {
+#if defined(__HIPCC__)
+            float scores[TM];
+            {
+                float kf[8];
+                if (!KV_Q8) {
+                    const uint4 k4 = s_k_f16[r][lane];
+                    fc_unpack_f16x2(k4.x, kf);     fc_unpack_f16x2(k4.y, kf + 2);
+                    fc_unpack_f16x2(k4.z, kf + 4); fc_unpack_f16x2(k4.w, kf + 6);
+                } else {
+                    const uint4 kv4 = s_k_f16[r][lane];
+                    const float kd = s_kd[r][lane >> 2];
+                    fc_unpack_i8x4(kv4.x, kd, kf); fc_unpack_i8x4(kv4.y, kd, kf + 4);
+                }
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    const float2 q01 = __half22float2(q_reg_h2[tm][0]);
+                    const float2 q23 = __half22float2(q_reg_h2[tm][1]);
+                    const float2 q45 = __half22float2(q_reg_h2[tm][2]);
+                    const float2 q67 = __half22float2(q_reg_h2[tm][3]);
+                    float dot = q01.x * kf[0] + q01.y * kf[1] + q23.x * kf[2] + q23.y * kf[3]
+                              + q45.x * kf[4] + q45.y * kf[5] + q67.x * kf[6] + q67.y * kf[7];
+                    scores[tm] = fc_warp_sum(dot);
+                }
+            }
+            {
+                float vf[8];
+                if (!KV_Q8) {
+                    const uint4 v4 = s_v_f16[r][lane];
+                    fc_unpack_f16x2(v4.x, vf);     fc_unpack_f16x2(v4.y, vf + 2);
+                    fc_unpack_f16x2(v4.z, vf + 4); fc_unpack_f16x2(v4.w, vf + 6);
+                } else {
+                    const uint4 kv4 = s_k_f16[r][lane];
+                    const float vd = s_vd[r][lane >> 2];
+                    fc_unpack_i8x4(kv4.z, vd, vf); fc_unpack_i8x4(kv4.w, vd, vf + 4);
+                }
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    const float score   = scores[tm];
+                    const float new_max = fmaxf(m_max[tm], score);
+                    const float alpha   = (l_sum[tm] == 0.0f) ? 0.0f : expf(m_max[tm] - new_max);
+                    const float p_wt    = expf(score - new_max);
+                    l_sum[tm] = l_sum[tm] * alpha + p_wt;
+                    m_max[tm] = new_max;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        acc[tm][j] = acc[tm][j] * alpha + p_wt * vf[j];
+                    }
+                }
+            }
+#else
             float kf[8], vf[8];
             if (!KV_Q8) {
                 const uint4 k4 = s_k_f16[r][lane];
@@ -460,6 +523,7 @@ __global__ void k_attn_gqa_splitk_p1(
                     acc[tm][j] = acc[tm][j] * alpha + p_wt * vf[j];
                 }
             }
+#endif
         }
         __syncthreads();
     }
@@ -491,6 +555,60 @@ __global__ void k_attn_gqa_splitk_p1(
 
         for (int r = 0; r < n_tail; ++r) {
             const int t_cur = tail_start + r;
+#if defined(__HIPCC__)
+            float scores[TM];
+            {
+                float kf[8];
+                if (!KV_Q8) {
+                    const uint4 k4 = s_k_f16[r][lane];
+                    fc_unpack_f16x2(k4.x, kf);     fc_unpack_f16x2(k4.y, kf + 2);
+                    fc_unpack_f16x2(k4.z, kf + 4); fc_unpack_f16x2(k4.w, kf + 6);
+                } else {
+                    const uint4 kv4 = s_k_f16[r][lane];
+                    const float kd = s_kd[r][lane >> 2];
+                    fc_unpack_i8x4(kv4.x, kd, kf); fc_unpack_i8x4(kv4.y, kd, kf + 4);
+                }
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    if (t_cur <= pos_start + tm) {
+                        const float2 q01 = __half22float2(q_reg_h2[tm][0]);
+                        const float2 q23 = __half22float2(q_reg_h2[tm][1]);
+                        const float2 q45 = __half22float2(q_reg_h2[tm][2]);
+                        const float2 q67 = __half22float2(q_reg_h2[tm][3]);
+                        float dot = q01.x * kf[0] + q01.y * kf[1] + q23.x * kf[2] + q23.y * kf[3]
+                                  + q45.x * kf[4] + q45.y * kf[5] + q67.x * kf[6] + q67.y * kf[7];
+                        scores[tm] = fc_warp_sum(dot);
+                    }
+                }
+            }
+            {
+                float vf[8];
+                if (!KV_Q8) {
+                    const uint4 v4 = s_v_f16[r][lane];
+                    fc_unpack_f16x2(v4.x, vf);     fc_unpack_f16x2(v4.y, vf + 2);
+                    fc_unpack_f16x2(v4.z, vf + 4); fc_unpack_f16x2(v4.w, vf + 6);
+                } else {
+                    const uint4 kv4 = s_k_f16[r][lane];
+                    const float vd = s_vd[r][lane >> 2];
+                    fc_unpack_i8x4(kv4.z, vd, vf); fc_unpack_i8x4(kv4.w, vd, vf + 4);
+                }
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    if (t_cur <= pos_start + tm) {
+                        const float score   = scores[tm];
+                        const float new_max = fmaxf(m_max[tm], score);
+                        const float alpha   = (l_sum[tm] == 0.0f) ? 0.0f : expf(m_max[tm] - new_max);
+                        const float p_wt    = expf(score - new_max);
+                        l_sum[tm] = l_sum[tm] * alpha + p_wt;
+                        m_max[tm] = new_max;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            acc[tm][j] = acc[tm][j] * alpha + p_wt * vf[j];
+                        }
+                    }
+                }
+            }
+#else
             float kf[8], vf[8];
             if (!KV_Q8) {
                 const uint4 k4 = s_k_f16[r][lane];
@@ -526,6 +644,7 @@ __global__ void k_attn_gqa_splitk_p1(
                     }
                 }
             }
+#endif
         }
     }
 

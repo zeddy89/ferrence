@@ -692,11 +692,11 @@ impl Drop for DFlash2Drafter {
 /// Confidence-gated adaptive verify block size M in {2..=8} maximizing E[accepted_tokens(M)] / T(M).
 /// T(M) = measured Strix Halo (gfx1151) draft + verify_M round latency (ms) at draft_vocab=65536.
 pub fn default_verify_t_ms() -> [f64; 9] {
-    #[cfg(feature = "hybrid")]
+    #[cfg(feature = "hybrid_runtime")]
     {
         [0.0, 0.0, 12.0, 12.7, 13.6, 14.4, 15.2, 16.0, 16.8]
     }
-    #[cfg(not(feature = "hybrid"))]
+    #[cfg(not(feature = "hybrid_runtime"))]
     {
         [0.0, 0.0, 24.1, 26.1, 28.1, 29.7, 31.4, 33.1, 34.7]
     }

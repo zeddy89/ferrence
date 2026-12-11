@@ -6,7 +6,16 @@
 #include <stdint.h>
 
 typedef _Float16 fc_f16x16 __attribute__((ext_vector_type(16)));
+typedef _Float16 fc_f16x8  __attribute__((ext_vector_type(8)));
 typedef float    fc_f32x8  __attribute__((ext_vector_type(8)));
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define FC_ATTN_WMMA_GFX12 1
+#define FC_ATTN_WMMA_C_ROW(k, half) (((half) << 3) + (k))
+#else
+#define FC_ATTN_WMMA_GFX12 0
+#define FC_ATTN_WMMA_C_ROW(k, half) (((k) << 1) + (half))
+#endif
 
 static _Float16* g_attn_q_f16[8] = { nullptr };
 
@@ -53,6 +62,20 @@ static __device__ __forceinline__ fc_f16x16 fc_load_f16x16_u4(const _Float16* p)
     return cvt.v;
 }
 
+static __device__ __forceinline__ fc_f16x8 fc_load_f16x8(const _Float16* p) {
+    union { uint4 u; fc_f16x8 v; } cvt;
+    cvt.u = *(const uint4*)(p);
+    return cvt.v;
+}
+
+static __device__ __forceinline__ fc_f16x8 fc_load_f16x8_u4(const _Float16* p) {
+    union { uint32_t u[4]; fc_f16x8 v; } cvt;
+    const uint32_t* up = (const uint32_t*)p;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) cvt.u[i] = up[i];
+    return cvt.v;
+}
+
 static __device__ __forceinline__ void fc_unpack_q8_to_f16x8(
     uint32_t w0, uint32_t w1, float scale, _Float16 dst[8]
 ) {
@@ -79,16 +102,22 @@ static __device__ __forceinline__ void fc_wmma_attn_tile_step(
     fc_f32x8 s_acc = {0,0,0,0,0,0,0,0};
     #pragma unroll 2
     for (int db = 0; db < 16; ++db) {
+#if FC_ATTN_WMMA_GFX12
+        const fc_f16x8 a_k = fc_load_f16x8(&s_k[r][db * 16 + half * 8]);
+        const fc_f16x8 b_q = fc_load_f16x8(q_row_ptr + db * 16 + half * 8);
+        s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_k, b_q, s_acc);
+#else
         const fc_f16x16 a_k = fc_load_f16x16(&s_k[r][db * 16]);
         const fc_f16x16 b_q = fc_load_f16x16(q_row_ptr + db * 16);
         s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_k, b_q, s_acc);
+#endif
     }
 
     // 2. Mask + Online Softmax ONCE per 16 KV tokens (skip 128-FMA rescale on ~99% of tiles when m_tile <= m_max!)
     float m_loc = -1e30f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const int tk = k * 2 + half;
+        const int tk = FC_ATTN_WMMA_C_ROW(k, half);
         if (CHECK_MASK) {
             if (tk >= n_valid || (t_base + tk) > pos_q_limit) s_acc[k] = -1e30f;
         }
@@ -120,7 +149,7 @@ static __device__ __forceinline__ void fc_wmma_attn_tile_step(
     const float neg_m_log2e = -new_max * 1.44269504089f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        const int tk = k * 2 + half;
+        const int tk = FC_ATTN_WMMA_C_ROW(k, half);
         float pv = 0.0f;
         if (has_valid && (!CHECK_MASK || (tk < n_valid && (t_base + tk) <= pos_q_limit))) {
             pv = exp2f(fmaf(s_acc[k], 1.44269504089f, neg_m_log2e));
@@ -132,6 +161,25 @@ static __device__ __forceinline__ void fc_wmma_attn_tile_step(
     l_sum = l_sum * alpha + l_tile;
     m_max = new_max;
 
+#if FC_ATTN_WMMA_GFX12
+    (void)p_other;
+    fc_f16x8 b_p;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) b_p[k] = p_mine.h[k];
+
+    // 3. O^T[256x16] += V^T[256x16] @ P^T[16x16] (RDNA 4 native 8-elem WMMA, zero cross-half shuffle!)
+#define FC_WMMA_PV_4(B0) do { \
+    const fc_f16x8 a0 = fc_load_f16x8_u4(&s_vt[((B0) + 0) * 16 + r][half * 8]); \
+    const fc_f16x8 a1 = fc_load_f16x8_u4(&s_vt[((B0) + 1) * 16 + r][half * 8]); \
+    o_acc[(B0) + 0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b_p, o_acc[(B0) + 0]); \
+    const fc_f16x8 a2 = fc_load_f16x8_u4(&s_vt[((B0) + 2) * 16 + r][half * 8]); \
+    o_acc[(B0) + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b_p, o_acc[(B0) + 1]); \
+    const fc_f16x8 a3 = fc_load_f16x8_u4(&s_vt[((B0) + 3) * 16 + r][half * 8]); \
+    o_acc[(B0) + 2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a2, b_p, o_acc[(B0) + 2]); \
+    o_acc[(B0) + 3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a3, b_p, o_acc[(B0) + 3]); \
+    asm volatile("" ::: "memory"); \
+} while (0)
+#else
 #pragma unroll
     for (int u = 0; u < 4; ++u) p_other.u[u] = __shfl_xor(p_mine.u[u], 16);
 
@@ -156,6 +204,7 @@ static __device__ __forceinline__ void fc_wmma_attn_tile_step(
     o_acc[(B0) + 3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b_p, o_acc[(B0) + 3]); \
     asm volatile("" ::: "memory"); \
 } while (0)
+#endif
     FC_WMMA_PV_4(0);
     FC_WMMA_PV_4(4);
     FC_WMMA_PV_4(8);
@@ -313,7 +362,7 @@ __global__ void k_attn_wmma_flash_p1(
             for (int db = 0; db < 16; ++db) {
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    const int d = db * 16 + k * 2 + half;
+                    const int d = db * 16 + FC_ATTN_WMMA_C_ROW(k, half);
                     op[d] = (o_acc[db][k] * inv_l) * fc_sigmoid(gp[d]);
                 }
             }
@@ -328,7 +377,7 @@ __global__ void k_attn_wmma_flash_p1(
                     const int db = blk * 2 + sub;
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
-                        const int d = db * 16 + k * 2 + half;
+                        const int d = db * 16 + FC_ATTN_WMMA_C_ROW(k, half);
                         float v = (o_acc[db][k] * inv_l) * fc_sigmoid(gp[d]);
                         vals[sub * 8 + k] = v;
                         amax = fmaxf(amax, fabsf(v));
@@ -343,7 +392,7 @@ __global__ void k_attn_wmma_flash_p1(
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
                         int qi = __float2int_rn(vals[sub * 8 + k] * inv);
-                        qd[blk].qs[sub * 16 + k * 2 + half] = (int8_t)qi;
+                        qd[blk].qs[sub * 16 + FC_ATTN_WMMA_C_ROW(k, half)] = (int8_t)qi;
                         sf += (float)qi;
                     }
                 }
@@ -362,7 +411,7 @@ __global__ void k_attn_wmma_flash_p1(
         for (int db = 0; db < 16; ++db) {
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                po[db * 16 + k * 2 + half] = o_acc[db][k];
+                po[db * 16 + FC_ATTN_WMMA_C_ROW(k, half)] = o_acc[db][k];
             }
         }
     }

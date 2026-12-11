@@ -2,7 +2,9 @@
 // Exports ONLY uniquely prefixed `fhc_*` C symbols so it links cleanly alongside NVIDIA `libcudart` + `libcublas`!
 #include "hip_compat.h"
 #include "quant_common.cuh"
+#define FERRENCE_FHC_COLD_MOE 1
 #include "prefill_wmma.cuh"
+using namespace fhc_wmma;
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -2153,16 +2155,55 @@ struct State {
 };
 
 static State g_st;
+static int g_cold_dev = 0;
+
+struct ScopedColdDev {
+    int prev = 0;
+    hipError_t err = hipSuccess;
+    ScopedColdDev() {
+        (void)hipGetDevice(&prev);
+        if (prev != g_cold_dev) {
+            err = hipSetDevice(g_cold_dev);
+        }
+    }
+    ~ScopedColdDev() {
+        if (prev != g_cold_dev) {
+            (void)hipSetDevice(prev);
+        }
+    }
+};
 
 } // namespace fhc
 
 extern "C" {
 
+int fhc_release_scratch();
+
+int fhc_set_device(int dev) {
+    if (dev < 0) return (int)hipErrorInvalidDevice;
+    if (fhc::g_cold_dev != dev) {
+        (void)fhc_release_scratch();
+        if (fhc::g_st.stream) {
+            fhc::ScopedColdDev _g;
+            (void)hipStreamSynchronize(fhc::g_st.stream);
+            (void)hipStreamDestroy(fhc::g_st.stream);
+            fhc::g_st.stream = nullptr;
+        }
+        fhc::g_cold_dev = dev;
+    }
+    return 0;
+}
+
+int fhc_get_device() {
+    return fhc::g_cold_dev;
+}
+
 int fhc_init(int max_batch, int embd, int inter, int top_k) {
     if (fhc::g_st.ready && fhc::g_st.max_batch >= max_batch && fhc::g_st.embd >= embd && fhc::g_st.inter >= inter && fhc::g_st.top_k >= top_k) return 0;
+    fhc::ScopedColdDev _dev_guard;
+    if (_dev_guard.err != hipSuccess) return (int)_dev_guard.err;
     (void)hipSetDeviceFlags(hipDeviceScheduleSpin);
-    hipError_t e = hipSetDevice(0);
-    if (e != hipSuccess) return (int)e;
+    hipError_t e = hipSuccess;
     if (fhc::g_st.ready) {
         hipStreamSynchronize(fhc::g_st.stream);
         if (fhc::g_st.grp) hipFree(fhc::g_st.grp);
@@ -2314,8 +2355,9 @@ static hipError_t fhc_staged_d2h(void* dst, const void* src, size_t bytes) {
 }
 
 int fhc_alloc_upload(void** out_ptr, const void* host_src, size_t bytes) {
-    hipError_t e = hipSetDevice(0);
-    if (e != hipSuccess) return (int)e;
+    fhc::ScopedColdDev _dev_guard;
+    if (_dev_guard.err != hipSuccess) return (int)_dev_guard.err;
+    hipError_t e = hipSuccess;
     void* p = nullptr;
     if (bytes == 0) { *out_ptr = nullptr; return 0; }
     e = hipMalloc(&p, bytes);
@@ -2328,13 +2370,14 @@ int fhc_alloc_upload(void** out_ptr, const void* host_src, size_t bytes) {
 
 int fhc_free(void* ptr) {
     if (!ptr) return 0;
-    hipSetDevice(0);
+    fhc::ScopedColdDev _dev_guard;
     return (int)hipFree(ptr);
 }
 
 int fhc_register_shared(void* host_ptr, size_t bytes, void** out_hip_dev_ptr) {
-    hipError_t e = hipSetDevice(0);
-    if (e != hipSuccess) return (int)e;
+    fhc::ScopedColdDev _dev_guard;
+    if (_dev_guard.err != hipSuccess) return (int)_dev_guard.err;
+    hipError_t e = hipSuccess;
     e = hipHostRegister(host_ptr, bytes, hipHostRegisterMapped);
     if (e != hipSuccess) return (int)e;
     return (int)hipHostGetDevicePointer(out_hip_dev_ptr, host_ptr, 0);
@@ -2342,7 +2385,7 @@ int fhc_register_shared(void* host_ptr, size_t bytes, void** out_hip_dev_ptr) {
 
 int fhc_unregister_shared(void* host_ptr) {
     if (!host_ptr) return 0;
-    hipSetDevice(0);
+    fhc::ScopedColdDev _dev_guard;
     return (int)hipHostUnregister(host_ptr);
 }
 
@@ -2436,6 +2479,8 @@ int fhc_moe_cold_run_async(
     float* out_hip,
     int M, int top_k, int n_cold, int N, int inter, int K
 ) {
+    fhc::ScopedColdDev _dev_guard;
+    if (_dev_guard.err != hipSuccess) return (int)_dev_guard.err;
     hipStream_t s = fhc::g_st.stream;
     const size_t grb = fhc::row_bytes(gate_type, K);
     const size_t urb = fhc::row_bytes(up_type, K);
@@ -2701,18 +2746,22 @@ int fhc_moe_cold_run_async(
 
 int fhc_sync() {
     if (!fhc::g_st.ready) return 0;
+    fhc::ScopedColdDev _dev_guard;
     return (int)hipStreamSynchronize(fhc::g_st.stream);
 }
 
 int fhc_memcpy_d2h(void* host_dst, const void* hip_src, size_t bytes) {
+    fhc::ScopedColdDev _dev_guard;
     return (int)fhc_staged_d2h(host_dst, hip_src, bytes);
 }
 
 int fhc_memcpy_h2d(void* hip_dst, const void* host_src, size_t bytes) {
+    fhc::ScopedColdDev _dev_guard;
     return (int)fhc_staged_h2d(hip_dst, host_src, bytes);
 }
 
 int fhc_release_scratch() {
+    fhc::ScopedColdDev _dev_guard;
     if (fhc::g_st.ready) {
         if (fhc::g_st.stream) (void)hipStreamSynchronize(fhc::g_st.stream);
         if (fhc::g_st.grp) { hipFree(fhc::g_st.grp); fhc::g_st.grp = nullptr; }

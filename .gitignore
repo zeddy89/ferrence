@@ -10,3 +10,4 @@ scripts/ref_trace
 /opt_bf16
 /opt_q8
 /models.json
+/target-hip-hybrid

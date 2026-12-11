@@ -327,7 +327,7 @@ impl LoadedModel {
             (cfg_split, cfg_rev)
         };
 
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         let mut eng = Qwen4Engine::new_hybrid(
             Arc::clone(&gguf),
             hp.clone(),
@@ -340,7 +340,7 @@ impl LoadedModel {
             spec.expert_profile.as_deref(),
             true,
         )?;
-        #[cfg(not(feature = "hybrid"))]
+        #[cfg(not(feature = "hybrid_runtime"))]
         let mut eng = {
             let _ = hot_experts;
             Qwen4Engine::new(
@@ -435,7 +435,7 @@ impl LoadedModel {
             profiled: false,
         };
 
-        #[cfg(feature = "hybrid")]
+        #[cfg(feature = "hybrid_runtime")]
         if let Some(ref hc0) = self.eng.weights.layers.first().and_then(|l| l.hybrid_cold.as_ref()) {
             let nh = hc0.n_hot;
             let nc = hc0.n_cold;
@@ -483,7 +483,7 @@ pub fn unload_active_model(active: &mut Option<LoadedModel>) {
                 let _ = fc_release_prefill_scratch(d);
             }
             let _ = fc_device_sync();
-            #[cfg(feature = "hybrid")]
+            #[cfg(feature = "hybrid_runtime")]
             {
                 let _ = crate::hybrid::fhc_release_scratch();
             }
