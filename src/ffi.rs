@@ -308,6 +308,14 @@ extern "C" {
         qlo: *const c_void, xn: *const f32, mixed: *mut f32,
         m: c_int, embd: c_int, hc: c_int, lr: c_int, stream: *mut c_void,
     ) -> c_int;
+    #[cfg(feature = "hip")]
+    pub fn fc_hc_mix_fused_q8_1(
+        w_up: *const c_void, up_type: c_int,
+        lo_inject: *const f32, xn: *const f32,
+        inject_out: *mut f32, cur_out: *mut f32, qx_cur_out: *mut c_void,
+        m: c_int, embd: c_int, hc: c_int, lr: c_int, has_inject: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     pub fn fc_moe_down_combine_hc_norm_q8_1(
         w_down: *const c_void, down_type: c_int,
         qh_in: *const c_void, h_fb: *const f32,

@@ -389,6 +389,7 @@ __global__ void k_hip_moe_wmma_proj(
     int inter, int K
 ) {
     const int e = blockIdx.y;
+    if (e >= 512) return;
     const int cnt = exp_cnt[e];
     if (cnt == 0) return;
 
@@ -579,6 +580,7 @@ __global__ void k_hip_moe_wmma_dn(
     int N, int inter = 512
 ) {
     const int e = blockIdx.y;
+    if (e >= 512) return;
     const int cnt = exp_cnt[e];
     if (cnt == 0) return;
 
@@ -942,6 +944,7 @@ __global__ void k_hip_pf_moe_gu_q8_0_splitk2(
     int inter
 ) {
     const int e   = blockIdx.x;
+    if (e >= 512) return;
     const int cnt = exp_cnt[e];
     if (cnt <= 0) return;
 
@@ -1032,6 +1035,7 @@ __global__ void k_hip_pf_moe_dn_512_q8_0_0lds(
     int N
 ) {
     const int e   = blockIdx.y;
+    if (e >= 512) return;
     const int cnt = exp_cnt[e];
     if (cnt <= 0) return;
 
@@ -1089,6 +1093,7 @@ __global__ void k_hip_pf_moe_gu_bf16_splitk2(
     int inter
 ) {
     const int e   = blockIdx.x;
+    if (e >= 512) return;
     const int cnt = exp_cnt[e];
     if (cnt <= 0) return;
 
@@ -1169,6 +1174,7 @@ __global__ void k_hip_pf_moe_dn_512_bf16_0lds(
     int N
 ) {
     const int e   = blockIdx.y;
+    if (e >= 512) return;
     const int cnt = exp_cnt[e];
     if (cnt <= 0) return;
 
@@ -1384,6 +1390,7 @@ __global__ void k_hip_moe_wmma_gu_q8_0(
     int inter, int K
 ) {
     const int e = blockIdx.y;
+    if (e >= 512) return;
     const int cnt = exp_cnt[e];
     if (cnt == 0) return;
 

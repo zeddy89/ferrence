@@ -1273,6 +1273,22 @@ __global__ void k_pf_shexp_hc_combine_norm(
 
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #include "../hip/prefill_wmma.cuh"
+
+template <int AXIS = 0>
+static inline dim3 pf_gfx12_safe_grid_axis(dim3 g, dim3 b) {
+    unsigned long long blk = (unsigned long long)b.x * b.y * b.z;
+    unsigned long long tot = (unsigned long long)g.x * g.y * g.z * blk;
+    if (tot >= 64000ULL && blk > 0ULL) {
+        unsigned long long rem = tot & 65535ULL;
+        if (rem == 0ULL || rem >= (65536ULL - 4ULL * blk)) {
+            if constexpr (AXIS == 0) g.x += 1;
+            else                     g.y += 1;
+        }
+    }
+    return g;
+}
+static inline dim3 pf_gfx12_safe_grid(dim3 g, dim3 b)   { return pf_gfx12_safe_grid_axis<0>(g, b); }
+static inline dim3 pf_gfx12_safe_grid_y(dim3 g, dim3 b) { return pf_gfx12_safe_grid_axis<1>(g, b); }
 #endif
 
 // ======================== EXTERN "C" PREFILL BLAS + MoE API ========================
@@ -1289,8 +1305,9 @@ int fc_blas_gemm(
     cudaStream_t s = (cudaStream_t)stream;
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (ggml_type == FC_TYPE_BF16 && (K & 15) == 0) {
-        if (N <= 512) {
-            k_hip_wmma_dense_bf16_smalln<<<dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4), 0, s>>>(
+        if (N <= 512 || M <= 16) {
+            dim3 g_sn = pf_gfx12_safe_grid(dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4));
+            k_hip_wmma_dense_bf16_smalln<<<g_sn, dim3(32, 4), 0, s>>>(
                 (const uint16_t*)W, x, y, M, N, K
             );
         } else {
@@ -1304,8 +1321,9 @@ int fc_blas_gemm(
         const int nb_k = K >> 5;
         FcBlockQ8_1* qx = ensure_pf_qx(dev, (size_t)M * nb_k);
         k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(x, qx, nb_k);
-        if (N <= 512) {
-            k_hip_wmma_dense_q8_0_smalln<<<dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4), 0, s>>>(
+        if (N <= 512 || M <= 16) {
+            dim3 g_sn = pf_gfx12_safe_grid(dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4));
+            k_hip_wmma_dense_q8_0_smalln<<<g_sn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W, qx, y, M, N, K
             );
         } else {
@@ -1466,12 +1484,12 @@ int fc_moe_prefill_fused(
     const size_t drb = pf_rb(down_type, inter);
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0) {
-        k_hip_pf_moe_gu_bf16_splitk2<<<dim3(512, inter / 2), dim3(32, 4), 0, s>>>(
+        k_hip_pf_moe_gu_bf16_splitk2<<<pf_gfx12_safe_grid(dim3(512, inter / 2), dim3(32, 4)), dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, (const float4*)cur_x,
             ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter
         );
     } else {
-        dim3 g_gu(inter / 64, 512);
+        dim3 g_gu = pf_gfx12_safe_grid_y(dim3(inter / 64, 512), dim3(32, 4));
         if (gate_type == FC_TYPE_Q4_K) {
             k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
@@ -1507,17 +1525,17 @@ int fc_moe_prefill_fused(
     }
     cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
     if (hip_dn_0lds && down_type == FC_TYPE_Q8_0) {
-        k_hip_pf_moe_dn_512_q8_0_0lds<<<dim3(N / 16, 512), dim3(32, 4), 0, s>>>(
+        k_hip_pf_moe_dn_512_q8_0_0lds<<<pf_gfx12_safe_grid_y(dim3(N / 16, 512), dim3(32, 4)), dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.h_sorted,
             ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
         );
     } else if (hip_dn_0lds && down_type == FC_TYPE_BF16) {
-        k_hip_pf_moe_dn_512_bf16_0lds<<<dim3(N / 16, 512), dim3(32, 4), 0, s>>>(
+        k_hip_pf_moe_dn_512_bf16_0lds<<<pf_gfx12_safe_grid_y(dim3(N / 16, 512), dim3(32, 4)), dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.h_sorted,
             ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
         );
     } else {
-        dim3 g_dn(N / 64, 512);
+        dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
         if (down_type == FC_TYPE_Q5_K) {
             k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
@@ -1544,7 +1562,7 @@ int fc_moe_prefill_fused(
     }
 #else
     if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
-        dim3 g_gu(inter / 64, 512);
+        dim3 g_gu = pf_gfx12_safe_grid_y(dim3(inter / 64, 512), dim3(32, 4));
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
             k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, ws.qx_pf,
@@ -1567,7 +1585,7 @@ int fc_moe_prefill_fused(
             ws.h_sorted, ws.qh_sorted, nb_i
         );
         cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-        dim3 g_dn(N / 64, 512);
+        dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
         if (down_type == FC_TYPE_Q5_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,
@@ -1688,12 +1706,12 @@ int fc_moe_prefill_hot_only(
 
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0) {
-        k_hip_pf_moe_gu_bf16_splitk2<<<dim3(512, inter / 2), dim3(32, 4), 0, s>>>(
+        k_hip_pf_moe_gu_bf16_splitk2<<<pf_gfx12_safe_grid(dim3(512, inter / 2), dim3(32, 4)), dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, (const float4*)cur_x,
             ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter
         );
     } else if ((inter & 63) == 0 && (K & 31) == 0) {
-        dim3 g_gu(inter / 64, 512);
+        dim3 g_gu = pf_gfx12_safe_grid_y(dim3(inter / 64, 512), dim3(32, 4));
         if (gate_type == FC_TYPE_Q4_K) {
             k_hip_moe_wmma_proj<FC_TYPE_Q4_K, false><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, qx_use, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted, inter, K
@@ -1732,12 +1750,12 @@ int fc_moe_prefill_hot_only(
         }
         cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
         if (hip_dn_0lds) {
-            k_hip_pf_moe_dn_512_bf16_0lds<<<dim3(N / 16, 512), dim3(32, 4), 0, s>>>(
+            k_hip_pf_moe_dn_512_bf16_0lds<<<pf_gfx12_safe_grid_y(dim3(N / 16, 512), dim3(32, 4)), dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.h_sorted,
                 ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
             );
         } else {
-            dim3 g_dn(N / 64, 512);
+            dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
             if (down_type == FC_TYPE_Q5_K) {
                 k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                     (const uint8_t*)W_down, drb, ws.qh_sorted,
@@ -1766,7 +1784,7 @@ int fc_moe_prefill_hot_only(
     }
 #else
     if ((inter & 63) == 0 && (N & 63) == 0 && (K & 255) == 0 && ((inter & 255) == 0 || down_type == FC_TYPE_Q5_1 || down_type == FC_TYPE_Q8_0)) {
-        dim3 g_gu(inter / 64, 512);
+        dim3 g_gu = pf_gfx12_safe_grid_y(dim3(inter / 64, 512), dim3(32, 4));
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
             k_pf_moe_gu_mma<FC_TYPE_Q4_K><<<g_gu, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, qx_use,
@@ -1789,7 +1807,7 @@ int fc_moe_prefill_hot_only(
             ws.h_sorted, ws.qh_sorted, nb_i
         );
         cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
-        dim3 g_dn(N / 64, 512);
+        dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
         if (down_type == FC_TYPE_Q5_K) {
             k_pf_moe_dn_mma<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W_down, drb, ws.qh_sorted,

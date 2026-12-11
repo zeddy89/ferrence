@@ -2518,6 +2518,7 @@ int fhc_moe_cold_run_async(
 
         int max_u = (n_cold > 0) ? n_cold : (M * top_k);
         if (max_u > 128) max_u = 128;
+        max_u |= 1; // Dodge gfx1201 65,536-thread cliff when n_cold%4==0 or even (kernels guard u>=n_unique)
         dim3 b_gu(32, 4);
         dim3 g_gu((inter + 3) / 4, max_u);
         if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {

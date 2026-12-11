@@ -596,8 +596,7 @@ impl Qwen4Engine {
         Self::run_hc_mix(
             &self.s1, &self.hp,
             &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
-            false, self.s1.res_hc.as_f32(), 1, true,
-        );
+            false, self.s1.res_hc.as_f32(), 1, true, std::ptr::null_mut());
         let logits_buf = self.s1.logits.as_ref().unwrap();
         let argmax_buf = self.s1.argmax_out.as_ref().unwrap();
         unsafe {
@@ -815,7 +814,8 @@ impl Qwen4Engine {
         res_hc_ptr: *const f32,
         m: c_int,
         skip_norm: bool,
-    ) {
+        qx_cur_out: *mut c_void,
+    ) -> bool {
         let embd = hp.n_embd as c_int;
         let hc = hp.hc as c_int;
         let hc_dim = embd * hc;
@@ -846,7 +846,24 @@ impl Qwen4Engine {
                     cuda_check(fc_hc_norm_q8_1(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), s.qx_xn.ptr, m, embd, hc, hp.rms_eps, s.stream), "hc_norm_q8_1");
                 }
                 cuda_check(fc_gemv_q8_1(w_down_inject.ptr(), w_down_inject.dt(), s.qx_xn.ptr, s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "hc_down");
-                if w_up.dt() == 8 && (lr % 32) == 0 {
+                let mut cur_quantized = false;
+                #[cfg(feature = "hip")]
+                let use_fused_hc = w_up.dt() == 8 && lr == 256 && hc == 4 && (embd % 32) == 0 && (1..=8).contains(&m);
+                #[cfg(not(feature = "hip"))]
+                let use_fused_hc = false;
+                if use_fused_hc {
+                    #[cfg(feature = "hip")]
+                    {
+                        cuda_check(fc_hc_mix_fused_q8_1(
+                            w_up.ptr(), w_up.dt(),
+                            s.lo_inject.as_f32(), s.xn.as_f32(),
+                            if merged_inject { s.inject.as_f32_mut() } else { std::ptr::null_mut() },
+                            s.cur.as_f32_mut(), qx_cur_out,
+                            m, embd, hc, lr, if merged_inject { 1 } else { 0 }, s.stream,
+                        ), "hc_mix_fused_q8_1");
+                        cur_quantized = !qx_cur_out.is_null();
+                    }
+                } else if w_up.dt() == 8 && (lr % 32) == 0 {
                     cuda_check(fc_hc_scale_silu_split_q8_1(
                         s.lo_inject.as_f32(),
                         s.lo.ptr,
@@ -868,8 +885,10 @@ impl Qwen4Engine {
                         cuda_check(fc_gemv(w_inj.ptr(), w_inj.dt(), s.xn.as_f32(), s.inject.as_f32_mut(), m, hc, hc_dim, s.stream), "hc_inj");
                     }
                 }
+                return cur_quantized;
             }
         }
+        false
     }
 
     fn run_layer_inner(
@@ -980,7 +999,7 @@ impl Qwen4Engine {
             }
         }
 
-        Self::run_hc_mix(s, hp, &lw.hc_attn_norm, &lw.hc_attn_down_inject, lw.hc_attn_inject.as_ref(), &lw.hc_attn_up, true, s.res_hc.as_f32(), m, skip_attn_norm);
+        let cur_q_attn = Self::run_hc_mix(s, hp, &lw.hc_attn_norm, &lw.hc_attn_down_inject, lw.hc_attn_inject.as_ref(), &lw.hc_attn_up, true, s.res_hc.as_f32(), m, skip_attn_norm, s.qx_cur.ptr);
 
         match (&lw.mixer, st) {
             (MixerWeights::Gdn(gw), LayerState::Gdn { conv_state, ssm_ptr }) => {
@@ -1000,7 +1019,7 @@ impl Qwen4Engine {
                         cuda_check(fc_blas_gemm(gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), s.cur.as_f32(), qkv_z_p, m, total_qkvz, embd, s.stream), "blas_gdn_qkvz");
                         cuda_check(fc_blas_gemm(gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.cur.as_f32(), s.ba.as_f32_mut(), m, 2 * n_v, embd, s.stream), "blas_gdn_ba");
                     } else {
-                        cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_gdn");
+                        if !cur_q_attn { cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_gdn"); }
                         cuda_check(fc_gemv_q8_1_dual(
                             gw.attn_qkv_gate.ptr(), gw.attn_qkv_gate.dt(), qkv_z_p, total_qkvz,
                             gw.ssm_beta_alpha.ptr(), gw.ssm_beta_alpha.dt(), s.ba.as_f32_mut(), 2 * n_v,
@@ -1071,7 +1090,7 @@ impl Qwen4Engine {
                         cuda_check(fc_blas_gemm(aw.attn_k.ptr(), aw.attn_k.dt(), s.cur.as_f32(), s.k_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "blas_attn_k");
                         cuda_check(fc_blas_gemm(aw.attn_v.ptr(), aw.attn_v.dt(), s.cur.as_f32(), s.v_tmp.as_f32_mut(), m, nkv * hd, embd, s.stream), "blas_attn_v");
                     } else {
-                        cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_attn");
+                        if !cur_q_attn { cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_attn"); }
                         cuda_check(fc_gemv_q8_1_triple(
                             aw.attn_q.ptr(), aw.attn_q.dt(), s.q_full.as_f32_mut(), nh * 2 * hd,
                             aw.attn_k.ptr(), aw.attn_k.dt(), s.k_tmp.as_f32_mut(), nkv * hd,
@@ -1365,7 +1384,7 @@ impl Qwen4Engine {
             ), "hc_combine_norm_ffn");
         }
 
-        Self::run_hc_mix(s, hp, &lw.hc_ffn_norm, &lw.hc_ffn_down_inject, lw.hc_ffn_inject.as_ref(), &lw.hc_ffn_up, true, s.res_hc.as_f32(), m, true);
+        let cur_q_ffn = Self::run_hc_mix(s, hp, &lw.hc_ffn_norm, &lw.hc_ffn_down_inject, lw.hc_ffn_inject.as_ref(), &lw.hc_ffn_up, true, s.res_hc.as_f32(), m, true, s.qx_cur.ptr);
 
         let n_exp = hp.n_expert as c_int;
         let top_k = hp.n_expert_used as c_int;
@@ -1393,7 +1412,7 @@ impl Qwen4Engine {
                     cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "hyb_pf_topk");
                 } else {
                     cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "hyb_router");
-                    cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "hyb_q_cur");
+                    if !cur_q_ffn { cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "hyb_q_cur"); }
                     cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "hyb_topk");
                 }
                 let use_zc = m <= 8;
@@ -1550,7 +1569,7 @@ impl Qwen4Engine {
                 ), "moe_prefill_fused");
             } else {
                 cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "moe_router_mm");
-                cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_moe");
+                if !cur_q_ffn { cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "q_cur_moe"); }
                 cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "moe_router_topk");
                 let qh_dst = if cfg!(feature = "hip") && m <= 8 && top_k == 8 && inter == 512 && embd == 2048 && (d_dt == 8 || d_dt == 30) {
                     std::ptr::null_mut()
@@ -1715,8 +1734,7 @@ impl Qwen4Engine {
         Self::run_hc_mix(
             &self.s1, &self.hp,
             &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
-            false, last_res_ptr, 1, m == 1,
-        );
+            false, last_res_ptr, 1, m == 1, std::ptr::null_mut());
 
         let logits_buf = self.s1.logits.as_ref().unwrap();
         let argmax_buf = self.s1.argmax_out.as_ref().unwrap();
@@ -1957,8 +1975,7 @@ impl Qwen4Engine {
             Self::run_hc_mix(
                 &self.s1, &self.hp,
                 &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
-                false, self.s1.res_hc.as_f32(), m_i, true,
-            );
+                false, self.s1.res_hc.as_f32(), m_i, true, std::ptr::null_mut());
             unsafe {
                 cuda_check(fc_gemv(
                     self.weights.output.ptr(), self.weights.output.dt(),
@@ -2278,8 +2295,7 @@ impl Qwen4Engine {
             Self::run_hc_mix(
                 &self.s1, &self.hp,
                 &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
-                false, self.s1.res_hc.as_f32(), m_i, true,
-            );
+                false, self.s1.res_hc.as_f32(), m_i, true, std::ptr::null_mut());
             unsafe {
                 cuda_check(fc_gemv(
                     self.weights.output.ptr(), self.weights.output.dt(),
@@ -2300,8 +2316,7 @@ impl Qwen4Engine {
             Self::run_hc_mix(
                 &self.s1, &self.hp,
                 &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
-                false, last_res_ptr, 1, m == 1,
-            );
+                false, last_res_ptr, 1, m == 1, std::ptr::null_mut());
             let logits_buf = self.s1.logits.as_ref().unwrap();
             let argmax_buf = self.s1.argmax_out.as_ref().unwrap();
             unsafe {
@@ -2838,8 +2853,7 @@ impl Qwen4Engine {
             Self::run_hc_mix(
                 &self.s1, &self.hp,
                 &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
-                false, self.s1.res_hc.as_f32(), m_i, true,
-            );
+                false, self.s1.res_hc.as_f32(), m_i, true, std::ptr::null_mut());
             unsafe {
                 cuda_check(fc_gemv(
                     self.weights.output.ptr(), self.weights.output.dt(),
@@ -2860,8 +2874,7 @@ impl Qwen4Engine {
             Self::run_hc_mix(
                 &self.s1, &self.hp,
                 &self.weights.output_hc_norm, &self.weights.output_hc_down, None, &self.weights.output_hc_up,
-                false, last_res_ptr, 1, m == 1,
-            );
+                false, last_res_ptr, 1, m == 1, std::ptr::null_mut());
             let logits_buf = self.s1.logits.as_ref().unwrap();
             let argmax_buf = self.s1.argmax_out.as_ref().unwrap();
             unsafe {

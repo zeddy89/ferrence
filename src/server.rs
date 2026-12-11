@@ -1037,6 +1037,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
             let Ok(mut stream) = incoming else { continue };
+            let _ = stream.set_nodelay(true);
             let tx_c = tx.clone();
             let tel_c = tel_http.clone();
             let reg_c = std::sync::Arc::clone(&reg_http);
@@ -2109,6 +2110,21 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 &mut client_disconnected,
             );
             let half_ctx = eng.c2_max_ctx();
+            let no_copy_draft = std::env::var("FERRENCE_NO_COPY_DRAFT").map_or(false, |v| v == "1");
+            let no_async_draft = std::env::var("FERRENCE_NO_ASYNC_DRAFT").map_or(false, |v| v == "1");
+            let log_host_gap = std::env::var("FERRENCE_LOG_HOST_GAP").map_or(false, |v| v == "1");
+            let mut token_history: Vec<i32> = Vec::with_capacity(prompt_ids.len() + req.max_tokens.min(4096));
+            token_history.extend_from_slice(&prompt_ids);
+            token_history.push(next_tok);
+            enum PendingDraft {
+                Copy { drafts: [i32; 7], confs: [f32; 7], k: usize },
+                GpuAsync { t_launch: Instant },
+            }
+            let mut pending_draft: Option<PendingDraft> = None;
+            let mut last_vf_end: Option<Instant> = None;
+            let mut host_gap_sum_ms = 0.0f64;
+            let mut host_gap_cnt = 0usize;
+            let mut copy_draft_hits = 0usize;
             while alive && gen_count < req.max_tokens && eng.pos + 8 <= if slot1.is_some() { half_ctx } else { eng.max_ctx } {
                 // Continuous 2-slot batching (C2): opportunistically admit a queued same-model request into Slot 1!
                 if slot1.is_none()
@@ -2137,6 +2153,10 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                                                 let mut g = tel.inner.lock().unwrap();
                                                 g.queue_depth = g.queue_depth.saturating_sub(1);
                                             }
+                                            if let Some(PendingDraft::GpuAsync { .. }) = pending_draft.take() {
+                                                let _ = df.finish_draft_block_async(s1_stream);
+                                            }
+                                            pending_draft = None;
                                             df.ensure_c2_slot1(lm_ptr, lm_dt, s1_stream);
                                             eng.reset_slot1();
                                             df.reset_slot(1);
@@ -2377,6 +2397,7 @@ Connection: close
                         }
                     }
                     next_tok = emitted0[nc0 - 1];
+                    token_history.extend_from_slice(&emitted0);
 
                     for &tok_out in &emitted1 {
                         if s1.gen_count >= s1.req.max_tokens { s1.alive = false; break; }
@@ -2428,15 +2449,59 @@ Connection: close
                 }
 
                 let pos0 = eng.pos;
-                let t_dr0 = Instant::now();
-                let (drafts, confs) =
-                    df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
-                let dr_ms = t_dr0.elapsed().as_secs_f64() * 1000.0;
                 let rem = req.max_tokens - gen_count;
-                let m_use = if runtime_adaptive_tms {
-                    crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &confs, rem, verify_t_ms)
-                } else {
-                    crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &confs, rem)
+                if let Some(t_ve) = last_vf_end.take() {
+                    host_gap_sum_ms += t_ve.elapsed().as_secs_f64() * 1000.0;
+                    host_gap_cnt += 1;
+                }
+                let mut used_copy_draft = false;
+                let (drafts, _confs, dr_ms, m_use) = match pending_draft.take() {
+                    Some(PendingDraft::Copy { drafts: cd, confs: cc, k }) => {
+                        used_copy_draft = true;
+                        copy_draft_hits += 1;
+                        let mu = (k + 1).min(rem).clamp(2, 8);
+                        (cd, cc, 0.0f64, mu)
+                    }
+                    Some(PendingDraft::GpuAsync { t_launch }) => {
+                        let (d, c) = df.finish_draft_block_async(s1_stream);
+                        let d_ms = t_launch.elapsed().as_secs_f64() * 1000.0;
+                        let mu = if runtime_adaptive_tms {
+                            crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &c, rem, verify_t_ms)
+                        } else {
+                            crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &c, rem)
+                        };
+                        (d, c, d_ms, mu)
+                    }
+                    None => {
+                        if !no_copy_draft {
+                            if let Some((cd, cc, k)) = crate::dflash::copy_draft_suffix(&token_history, rem.saturating_sub(1).min(7)) {
+                                used_copy_draft = true;
+                                copy_draft_hits += 1;
+                                let mu = (k + 1).min(rem).clamp(2, 8);
+                                (cd, cc, 0.0f64, mu)
+                            } else {
+                                let t_dr0 = Instant::now();
+                                let (d, c) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                                let d_ms = t_dr0.elapsed().as_secs_f64() * 1000.0;
+                                let mu = if runtime_adaptive_tms {
+                                    crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &c, rem, verify_t_ms)
+                                } else {
+                                    crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &c, rem)
+                                };
+                                (d, c, d_ms, mu)
+                            }
+                        } else {
+                            let t_dr0 = Instant::now();
+                            let (d, c) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
+                            let d_ms = t_dr0.elapsed().as_secs_f64() * 1000.0;
+                            let mu = if runtime_adaptive_tms {
+                                crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &c, rem, verify_t_ms)
+                            } else {
+                                crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &c, rem)
+                            };
+                            (d, c, d_ms, mu)
+                        }
+                    }
                 };
                 let mut block = [0i32; 8];
                 block[0] = next_tok;
@@ -2447,7 +2512,7 @@ Connection: close
                     Err(_) => break,
                 };
                 let vf_ms = t_vf0.elapsed().as_secs_f64() * 1000.0;
-                if runtime_adaptive_tms && (2..=8).contains(&m_use) && (dr_ms + vf_ms) < 200.0 {
+                if !used_copy_draft && runtime_adaptive_tms && (2..=8).contains(&m_use) && (dr_ms + vf_ms) < 200.0 {
                     let obs = dr_ms + vf_ms;
                     let base_ref = crate::dflash::default_verify_t_ms();
                     // Cross-M plausibility check: find the fastest (warmest) scale already observed
@@ -2546,6 +2611,25 @@ Connection: close
                 df_commits += n_commit;
                 eng.rollback_verify(m_use, n_commit);
                 df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
+                next_tok = emitted[n_commit - 1];
+                token_history.extend_from_slice(&emitted);
+                let next_rem = req.max_tokens.saturating_sub(gen_count + n_commit);
+                let will_continue = next_rem > 0
+                    && eng.pos + 8 <= eng.max_ctx
+                    && !emitted.iter().any(|&t| t == eos_id || t == 151645 || t == 151643);
+                if will_continue {
+                    if !no_copy_draft {
+                        if let Some((cd, cc, k)) = crate::dflash::copy_draft_suffix(&token_history, next_rem.saturating_sub(1).min(7)) {
+                            pending_draft = Some(PendingDraft::Copy { drafts: cd, confs: cc, k });
+                        }
+                    }
+                    if pending_draft.is_none() && !no_async_draft && slot1.is_none() {
+                        if df.launch_draft_block_async(0, next_tok, eng.pos, s1_stream) {
+                            pending_draft = Some(PendingDraft::GpuAsync { t_launch: Instant::now() });
+                        }
+                    }
+                }
+                last_vf_end = Some(Instant::now());
                 for &tok_out in &emitted {
                     if gen_count >= req.max_tokens {
                         alive = false;
@@ -2566,7 +2650,6 @@ Connection: close
                         break;
                     }
                 }
-                next_tok = emitted[n_commit - 1];
                 let do_hist = last_hist_sample.elapsed().as_millis() >= 450;
                 if do_hist { last_hist_sample = Instant::now(); }
                 let hot_pct_now = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, do_hist);
@@ -2599,6 +2682,15 @@ Connection: close
                         format_hms(), short_id, gen_count, req.max_tokens, live_tps, acc_now, hot_pct_now
                     );
                 }
+            }
+            if let Some(PendingDraft::GpuAsync { .. }) = pending_draft.take() {
+                let _ = df.finish_draft_block_async(s1_stream);
+            }
+            if log_host_gap && host_gap_cnt > 0 {
+                println!(
+                    "[HostGap] {} rounds={} avg_gap={:.3}ms copy_hits={}",
+                    short_id, host_gap_cnt, host_gap_sum_ms / (host_gap_cnt as f64), copy_draft_hits
+                );
             }
         } else {
             for step in 0..req.max_tokens {

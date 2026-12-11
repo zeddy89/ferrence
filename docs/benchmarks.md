@@ -35,24 +35,26 @@ Apples-to-apples live HTTP server A/B (`--verify-m auto --adapt-gamma 1.30 --kv-
 
 ### Regime A — All-Hot R9700 (`UD-Q4_K_XL`: 256/256 hot, 0 Halo calls, GPU Graphs ON)
 
-| Prompt / Metric | ROCm 10.2 | **`libhrx`** (`ROCm/hrx-system`) | Speedup |
+| Prompt / Metric (`T=0.0`, 3-rep median) | ROCm 10.2 | `libhrx` (Base) | **`libhrx` + RDNA 4 Kernels** |
 |---|---:|---:|---:|
-| C++ Binary Search | `117.14 tok/s` (`108.1 ms` prefill) | **`199.90 tok/s`** (`65.5 ms` prefill) | **+70.6%** |
-| Rust Levenshtein | `101.74 tok/s` (`282.4 ms` prefill) | **`149.35 tok/s`** (`118.0 ms` prefill) | **+46.8%** |
-| Python LRU Cache | `113.83 tok/s` (`197.2 ms` prefill) | **`170.92 tok/s`** (`117.2 ms` prefill) | **+50.2%** |
-| Step-by-step Math (`acc=4.72`) | — | **`188.29 tok/s`** (`176.8 ms` prefill) | — |
-| Live `verify_ms` / `draft_ms` | `23.37 ms / 3.42 ms` | **`13.88 ms / 2.80 ms`** | **1.68× verify** |
-| CLI `--bench-m8` steady-state | `19.98 ms` | **`19.19 ms`** | +4.1% |
+| C++20 Binary Search | `117.14 tok/s` | `120.55 tok/s` | **`152.29 tok/s`** *(peak `159.4`)* |
+| Rust Levenshtein | `101.74 tok/s` | `147.28 tok/s` | **`168.91 tok/s`** *(peak `172.8`)* |
+| Python LRU Cache | `113.83 tok/s` | `165.35 tok/s` | **`191.03 tok/s`** *(peak `201.3`)* |
+| Step-by-step Math | — | `226.47 tok/s` | **`251.55 tok/s`** *(peak `267.8`)* |
+| Code-Edit Refactor *(lossless copy drafter)* | — | — | **`356.30 tok/s`** *(`acc=5.67/8`)* |
+| Graphed `M=8` verify / `draft_ms` | `23.37 / 3.42 ms` | `18.35 / 2.81 ms` | **`15.63 / 2.37 ms`** |
+| CLI `--bench-m8` eager steady-state | `19.98 ms` | `19.24 ms` | **`17.47 ms`** |
 
 ### Regime B — Dual-HIP Overflow (`Q8_0`: R9700 hot + Strix Halo 8060S cold)
 
-| Prompt / Metric | ROCm 10.2 (`196 hot / 60 cold`) | **`libhrx`** (`200 hot / 56 cold`) | Speedup |
+| Prompt / Metric (`T=0.0`, 3-rep median) | ROCm 10.2 (`196/60`) | `libhrx` Base (`200/56`) | **`libhrx` + RDNA 4 Kernels (`200/56`)** |
 |---|---:|---:|---:|
-| C++ Binary Search | `95.37 tok/s` (`148.6 ms` prefill) | **`118.04 tok/s`** (`95.4 ms` prefill) | **+23.8%** |
-| Rust Levenshtein | `80.08 tok/s` (`269.4 ms` prefill) | **`103.27 tok/s`** (`143.5 ms` prefill) | **+29.0%** |
-| Python LRU Cache | `92.57 tok/s` (`224.9 ms` prefill) | **`116.99 tok/s`** (`142.3 ms` prefill) | **+26.4%** |
-| Step-by-step Math (`acc=5.10`) | — | **`145.39 tok/s`** (`207.4 ms` prefill) | — |
-| Hot Hit / Cold Latency (`hip_cold_ms`) | `97.8%` / `1.47 ms` | **`99.2%`** / **`1.08 ms`** | **-27% cold** |
+| C++20 Binary Search | `95.37 tok/s` | `82.39 tok/s` | **`94.84 tok/s`** *(peak `97.7`)* |
+| Rust Levenshtein | `80.08 tok/s` | `102.42 tok/s` | **`110.75 tok/s`** *(peak `118.2`)* |
+| Python LRU Cache | `92.57 tok/s` | `96.05 tok/s` | **`109.10 tok/s`** *(peak `119.3`)* |
+| Step-by-step Math | — | `120.28 tok/s` | **`163.43 tok/s`** *(peak `173.2`)* |
+| Code-Edit Refactor *(lossless copy drafter)* | — | — | **`208.45 tok/s`** *(`dr=0.00 ms`, `acc=5.67/8`)* |
+| Hot Hit / Cold Latency (`hip_cold_ms`) | `97.8%` / `1.47 ms` | `99.2%` / `1.08 ms` | **`98.6–99.2%`** / **`~1.08 ms`** |
 
 > **Why `libhrx` is so much faster:** Microbenchmarks on R9700 show 600 graphed no-op launches drop from `2.79 ms` (`4.65 µs`/node) on stock ROCm 10.2 to **`0.26 ms`** (`0.43 µs`/node, **10.7×**) on `libhrx`, and 40× TB5 zero-copy ping-pong drops from `2.76 ms → 1.89 ms` (**32% faster**).
 

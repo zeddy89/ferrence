@@ -22,8 +22,8 @@ Single-user greedy (`T=0.0`, DFlash2 ON). See **[docs/benchmarks.md](docs/benchm
 | **RTX 5080 (16 GB) + R9700 (32 GB)** *(PCIe)*¹ | `hybrid` | `35B-A3B` `UD-Q4_K_XL` *(33.8 → 22.5 GiB)* | Hybrid overflow | **`497.2`** CLI / **`392.1`** HTTP |
 | **RTX 5070 Ti (16 GB, TB5) + Strix Halo 8060S** | `hybrid` | `35B-A3B` `UD-Q4_K_XL` *(33.8 → 22.5 GiB)* | Hybrid overflow | **`183–282 tok/s`** |
 | **RTX 5070 Ti (16 GB, TB5) + Strix Halo 8060S** | `hybrid` | `35B-A3B` `Q8_0` *(55.3 → 34.5 GiB)* | Hybrid overflow | **`165–203 tok/s`** |
-| **R9700 (32 GB, TB5) + Strix Halo 8060S**² | `hip-hybrid` | `35B-A3B` `UD-Q4_K_XL` *(33.8 → 22.5 GiB)* | **All-Hot R9700** *(256/256, 0 Halo calls)* | **`149–200 tok/s`** *(`102–117` ROCm)* |
-| **R9700 (32 GB, TB5) + Strix Halo 8060S**² | `hip-hybrid` | `35B-A3B` `Q8_0` *(55.3 → 34.5 GiB)* | **Dual-HIP overflow** *(200 hot / 56 Halo)* | **`103–145 tok/s`** *(`80–95` ROCm)* |
+| **R9700 (32 GB, TB5) + Strix Halo 8060S**² | `hip-hybrid` | `35B-A3B` `UD-Q4_K_XL` *(33.8 → 22.5 GiB)* | **All-Hot R9700** *(256/256, 0 Halo calls)* | **`152–252 tok/s`** *(up to **`356`** code-edit; `102–117` ROCm)* |
+| **R9700 (32 GB, TB5) + Strix Halo 8060S**² | `hip-hybrid` | `35B-A3B` `Q8_0` *(55.3 → 34.5 GiB)* | **Dual-HIP overflow** *(200 hot / 56 Halo)* | **`95–163 tok/s`** *(up to **`208`** code-edit; `80–95` ROCm)* |
 | **RTX 4080 (16 GB, TB5) + Strix Halo 8060S** | `hybrid` | `177B` `UD-Q4_K_XL` *(103.7 → 76.8 GiB)* | Hybrid overflow | `103–115 tok/s` |
 | **Strix Halo 8060S Solo** *(128 GB)* | `hip` | `35B-A3B` `Q8_0` *(55.3 → 34.5 GiB)* | Single APU | `46–68 tok/s` |
 

@@ -539,6 +539,47 @@ impl DFlash2Drafter {
         self.draft_block_with_conf_slot(0, anchor_tok, pos_start, target_lm_head_ptr, target_lm_head_dt, stream)
     }
 
+    /// Non-blocking launch of the captured static DFlash2 draft graph on `stream`.
+    /// Returns true if launched asynchronously (caller must later call `finish_draft_block_async`),
+    /// or false if no static graph is captured yet (caller falls back to synchronous draft).
+    pub fn launch_draft_block_async(
+        &mut self,
+        slot: usize,
+        anchor_tok: i32,
+        pos_start: usize,
+        stream: *mut c_void,
+    ) -> bool {
+        let cur_ctx_len = if slot == 0 { self.ctx_len } else { self.slot1_ctx_len };
+        let g = if slot == 0 { self.graph_draft } else { self.graph_draft_slot1 };
+        if g.is_null() {
+            return false;
+        }
+        unsafe {
+            let hp = self.blk_toks_host.ptr as *mut i32;
+            *hp = anchor_tok;
+            for i in 1..self.block_size { *hp.add(i) = self.mask_token_id; }
+            let mp = self.meta_host.ptr as *mut i32;
+            *mp.add(0) = pos_start as i32;
+            *mp.add(1) = cur_ctx_len as i32;
+            *mp.add(2) = anchor_tok;
+            cuda_check(fc_set_device(self.dev), "df async set_dev");
+            cuda_check(fc_graph_launch(g, stream), "df async launch");
+        }
+        true
+    }
+
+    /// Synchronize an in-flight async DFlash2 draft graph and read the 7 drafted tokens + confidences.
+    pub fn finish_draft_block_async(&self, stream: *mut c_void) -> ([i32; 7], [f32; 7]) {
+        unsafe {
+            cuda_check(fc_stream_sync(stream), "df async sync");
+            let mut res = [0i32; 7];
+            let mut conf = [0.0f32; 7];
+            std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
+            std::ptr::copy_nonoverlapping((self.draft_out_host.ptr as *const f32).add(7), conf.as_mut_ptr(), 7);
+            (res, conf)
+        }
+    }
+
     pub fn draft_block_with_conf_slot(
         &mut self,
         slot: usize,
@@ -741,4 +782,83 @@ pub fn choose_verify_m_with_table(
 
 pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> usize {
     choose_verify_m_with_table(mode, gamma, confs, rem, &default_verify_t_ms())
+}
+
+/// Lossless suffix/copy drafter over prompt + generated token history (0 GPU time!).
+/// Scans backwards over the last 16K tokens for the longest suffix match (>= 5 tokens)
+/// that has at least 2 continuation tokens, preferring the most recent longest match.
+/// Returns `Some((drafts, confs, k))` where `k` is the number of valid continuation tokens (2..=7).
+pub fn copy_draft_suffix(history: &[i32], max_draft: usize) -> Option<([i32; 7], [f32; 7], usize)> {
+    const MIN_MATCH: usize = 5;
+    const MAX_MATCH: usize = 12;
+    const MAX_WINDOW: usize = 16384;
+
+    let n = history.len();
+    let max_k = max_draft.min(7);
+    if n < MIN_MATCH + 2 || max_k < 2 {
+        return None;
+    }
+
+    let last0 = history[n - 1];
+    let last1 = history[n - 2];
+    let win_start = n.saturating_sub(MAX_WINDOW);
+    // Candidate match end index `end_pos` (exclusive) must satisfy:
+    //   end_pos >= MIN_MATCH  and  end_pos + 2 <= n  (at least 2 continuation tokens before current tail)
+    let mut best_len = 0usize;
+    let mut best_end = 0usize;
+
+    let mut end_pos = n - 2;
+    while end_pos >= win_start + MIN_MATCH {
+        if history[end_pos - 1] == last0 && history[end_pos - 2] == last1 {
+            let max_check = MAX_MATCH.min(end_pos - win_start).min(n - 2);
+            let mut mlen = 2usize;
+            while mlen < max_check && history[end_pos - 1 - mlen] == history[n - 1 - mlen] {
+                mlen += 1;
+            }
+            if mlen >= MIN_MATCH && mlen > best_len {
+                best_len = mlen;
+                best_end = end_pos;
+                if best_len == MAX_MATCH {
+                    break;
+                }
+            }
+        }
+        end_pos -= 1;
+    }
+
+    if best_len < MIN_MATCH {
+        return None;
+    }
+    let avail = (n - best_end).min(max_k);
+    if avail < 2 {
+        return None;
+    }
+    let mut drafts = [0i32; 7];
+    let mut confs = [0.0f32; 7];
+    for i in 0..avail {
+        drafts[i] = history[best_end + i];
+        confs[i] = 0.96;
+    }
+    Some((drafts, confs, avail))
+}
+
+#[cfg(test)]
+mod copy_draft_tests {
+    use super::copy_draft_suffix;
+
+    #[test]
+    fn test_copy_draft_suffix_longest_and_recent() {
+        // Older match of len 5 -> [100, 101, 102]; newer match of len 6 -> [200, 201, 202, 203]
+        let mut h = vec![1, 2, 3, 4, 5, 100, 101, 102, 99, 0, 1, 2, 3, 4, 5, 200, 201, 202, 203, 77];
+        // Current suffix matches [0, 1, 2, 3, 4, 5] (len 6)
+        h.extend_from_slice(&[0, 1, 2, 3, 4, 5]);
+        let (d, c, k) = copy_draft_suffix(&h, 7).expect("should match len 6");
+        assert_eq!(k, 7); // copies [200, 201, 202, 203, 77, 0, 1]
+        assert_eq!(&d[..4], &[200, 201, 202, 203]);
+        assert!(c[0] > 0.9);
+
+        // Short history (< MIN_MATCH) returns None
+        let short = vec![1, 2, 3, 4, 9, 1, 2, 3, 4];
+        assert!(copy_draft_suffix(&short, 7).is_none());
+    }
 }

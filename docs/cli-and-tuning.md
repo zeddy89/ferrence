@@ -52,6 +52,9 @@
 | `FERRENCE_STATIC_TMS=1` | `0` | Use static verify timing table instead of live EMA calibration |
 | `FERRENCE_HYB_TOKE_VRAM=1` | `0` | Force `token_embd.weight` into hot GPU VRAM even in overflow hybrid mode |
 | `FERRENCE_RX_ZC=1` | `0` | Use zero-copy RX reads instead of coalesced DMA burst for cold MoE results |
+| `FERRENCE_WMMA_M` | `2` (`gfx12*`) / `16` (`gfx11*`) | Minimum `M` threshold for native small-M INT8 WMMA Q8_0 dense GEMM (`99` disables) |
+| `FERRENCE_NO_COPY_DRAFT=1` | `0` | Disable lossless suffix/copy drafter before DFlash2 |
+| `FERRENCE_NO_ASYNC_DRAFT=1` | `0` | Disable overlapping GPU DFlash2 draft launch with SSE emission |
 
 ---
 

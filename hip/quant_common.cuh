@@ -25,12 +25,63 @@ __device__ __constant__ int8_t FC_KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+static __device__ __forceinline__ float fc_warp_sum8(float v) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1,  0xf, 0xf, true)); // XOR 1
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e,  0xf, 0xf, true)); // XOR 2
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x141, 0xf, 0xf, true)); // row_half_mirror (0..3 <-> 4..7)
+    return v;
+#else
+    v += __shfl_xor_sync(0xffffffff, v, 4);
+    v += __shfl_xor_sync(0xffffffff, v, 2);
+    v += __shfl_xor_sync(0xffffffff, v, 1);
+    return v;
+#endif
+}
+
+static __device__ __forceinline__ float fc_warp_sum16(float v) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    v = fc_warp_sum8(v);
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x140, 0xf, 0xf, true)); // row_mirror (0..7 <-> 8..15)
+    return v;
+#else
+    v += __shfl_xor_sync(0xffffffff, v, 8);
+    v += __shfl_xor_sync(0xffffffff, v, 4);
+    v += __shfl_xor_sync(0xffffffff, v, 2);
+    v += __shfl_xor_sync(0xffffffff, v, 1);
+    return v;
+#endif
+}
+
 static __device__ __forceinline__ float fc_warp_sum(float v) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    v = fc_warp_sum16(v);
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, true, false)); // XOR 16
+    return v;
+#else
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_xor_sync(0xffffffff, v, offset);
     }
     return v;
+#endif
+}
+
+static __device__ __forceinline__ float fc_warp_max(float v) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1,  0xf, 0xf, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e,  0xf, 0xf, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x141, 0xf, 0xf, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x140, 0xf, 0xf, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, true, false)));
+    return v;
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, offset));
+    }
+    return v;
+#endif
 }
 
 static __device__ __forceinline__ float fc_silu(float x) {
@@ -42,18 +93,21 @@ static __device__ __forceinline__ float fc_sigmoid(float x) {
 }
 
 static __device__ __forceinline__ float fc_load_f16_unaligned(const uint8_t* p) {
-    uint16_t bits = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    uint16_t bits;
+    __builtin_memcpy(&bits, p, 2);
     return __half2float(__ushort_as_half(bits));
 }
 
 static __device__ __forceinline__ float fc_load_bf16_unaligned(const uint8_t* p) {
-    uint32_t bits = ((uint32_t)p[0] | ((uint32_t)p[1] << 8)) << 16;
-    return __uint_as_float(bits);
+    uint16_t bits;
+    __builtin_memcpy(&bits, p, 2);
+    return __uint_as_float(((uint32_t)bits) << 16);
 }
 
 static __device__ __forceinline__ int fc_load_i32_from_u16(const uint8_t* p) {
-    const uint16_t* p16 = (const uint16_t*)p;
-    return (int)((uint32_t)p16[0] | ((uint32_t)p16[1] << 16));
+    int v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
 }
 
 static __device__ __forceinline__ void fc_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {

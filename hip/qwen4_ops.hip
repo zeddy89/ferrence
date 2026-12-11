@@ -341,6 +341,60 @@ __global__ void k_gdn_conv_silu_io(
     st_out[0] = s0; st_out[1] = s1; st_out[2] = s2;
 }
 
+// Fused Step 1a+1b: Conv1D + SiLU + in-place Q/K L2-norm (head_dim=128 -> 2 heads per 256-thread CTA!)
+__global__ void k_gdn_conv_silu_l2_128_io(
+    const float* __restrict__ qkv_z,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state_in,
+    float* __restrict__ conv_state_out,
+    float* __restrict__ qkv_out,
+    int M, int qkv_dim, int total_qkvz_dim, int qk_dim, float eps
+) {
+    const int ch = blockIdx.x * 256 + threadIdx.x;
+    const int h_local = threadIdx.x >> 7;
+    const int w_in_h  = (threadIdx.x >> 5) & 3;
+    const int lane    = threadIdx.x & 31;
+    const bool is_qk  = (blockIdx.x * 256 < qk_dim);
+
+    __shared__ float s_wsum[2][4];
+
+    float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+    if (ch < qkv_dim) {
+        w0 = conv_w[ch * 4 + 0];
+        w1 = conv_w[ch * 4 + 1];
+        w2 = conv_w[ch * 4 + 2];
+        w3 = conv_w[ch * 4 + 3];
+        const float* st_in = conv_state_in + (size_t)ch * 3;
+        s0 = st_in[0]; s1 = st_in[1]; s2 = st_in[2];
+    }
+
+    for (int t = 0; t < M; ++t) {
+        float v = 0.0f;
+        if (ch < qkv_dim) {
+            float x = qkv_z[(size_t)t * total_qkvz_dim + ch];
+            float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+            v = fc_silu(y);
+            s0 = s1; s1 = s2; s2 = x;
+        }
+        if (is_qk) {
+            float w_ss = fc_warp_sum(v * v);
+            if (lane == 0) s_wsum[h_local][w_in_h] = w_ss;
+            __syncthreads();
+            float head_ss = s_wsum[h_local][0] + s_wsum[h_local][1] + s_wsum[h_local][2] + s_wsum[h_local][3];
+            v *= rsqrtf(head_ss + eps);
+            __syncthreads();
+        }
+        if (ch < qkv_dim) {
+            qkv_out[(size_t)t * qkv_dim + ch] = v;
+        }
+    }
+    if (ch < qkv_dim) {
+        float* st_out = conv_state_out + (size_t)ch * 3;
+        st_out[0] = s0; st_out[1] = s1; st_out[2] = s2;
+    }
+}
+
 // Step 1b: L2-norm Q (16 heads x 128) and K (16 heads x 128) in-place inside qkv_out
 // Grid: (2 * n_k_heads, M), Block: (32)
 __global__ void k_gdn_l2_norm_qk(
@@ -1598,6 +1652,13 @@ int fc_gdn_conv_silu_l2(
     const float* qkv_z, const float* conv_w, float* conv_state, float* qkv_out,
     int M, int qkv_dim, int total_qkvz_dim, int n_k_heads, int head_dim, float eps, void* stream
 ) {
+    const int qk_dim = 2 * n_k_heads * head_dim;
+    if (head_dim == 128 && (qk_dim & 255) == 0 && qk_dim <= qkv_dim) {
+        k_gdn_conv_silu_l2_128_io<<<(qkv_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+            qkv_z, conv_w, conv_state, conv_state, qkv_out, M, qkv_dim, total_qkvz_dim, qk_dim, eps
+        );
+        return (int)cudaGetLastError();
+    }
     k_gdn_conv_silu_io<<<(qkv_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         qkv_z, conv_w, conv_state, conv_state, qkv_out, M, qkv_dim, total_qkvz_dim
     );
@@ -1610,6 +1671,13 @@ int fc_gdn_conv_silu_l2_split(
     const float* qkv_z, const float* conv_w, const float* conv_state_in, float* conv_state_out, float* qkv_out,
     int M, int qkv_dim, int total_qkvz_dim, int n_k_heads, int head_dim, float eps, void* stream
 ) {
+    const int qk_dim = 2 * n_k_heads * head_dim;
+    if (head_dim == 128 && (qk_dim & 255) == 0 && qk_dim <= qkv_dim) {
+        k_gdn_conv_silu_l2_128_io<<<(qkv_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+            qkv_z, conv_w, conv_state_in, conv_state_out, qkv_out, M, qkv_dim, total_qkvz_dim, qk_dim, eps
+        );
+        return (int)cudaGetLastError();
+    }
     k_gdn_conv_silu_io<<<(qkv_dim + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         qkv_z, conv_w, conv_state_in, conv_state_out, qkv_out, M, qkv_dim, total_qkvz_dim
     );
