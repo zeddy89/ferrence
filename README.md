@@ -61,6 +61,10 @@ cp models.example.json models.json
 | **[API, Clients & Dashboard](docs/api-and-dashboard.md)** | OpenAI endpoints, streaming, tool calling, vision requests, live model hot-swapping, and OpenCode/Pi setup |
 | **[CLI, Tuning, Prefix Cache & Vision](docs/cli-and-tuning.md)** | CLI flags, environment variables, 3-tier multimodal prefix caching, building `ferrence-vision`, and running tests |
 
+## Acknowledgments
+
+Dashboard design inspired by **Basalt**. I appreciated its approach to visualizing inference performance and expert placement, so I adapted the design for Ferrence's heterogeneous inference architecture.
+
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE). Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
