@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a crash, numerical/output bug, or hardware compatibility issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include your GPU/backend details and logs so we can reproduce it quickly.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend / Component
+      options:
+        - CUDA (--features cuda)
+        - ROCm / HIP (--features hip)
+        - Hybrid CUDA + HIP (--features hybrid)
+        - Vision encoder (ferrence-vision)
+        - HTTP API / Tool Calling / Prefix Cache
+        - Web Dashboard
+        - Build / Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware & Software Environment
+      description: Please fill in your setup details.
+      placeholder: |
+        - GPU(s) / APU: e.g. RTX 5070 Ti (TB5 eGPU) + AMD Strix Halo Radeon 8060S
+        - OS & Kernel: e.g. Fedora 45, kernel 7.3.6
+        - Driver / Toolkit: e.g. nvidia-open 620.73.04, CUDA 12.8, ROCm 10.2
+        - Commit SHA: output of `git rev-parse --short HEAD`
+    validations:
+      required: true
+
+  - type: textarea
+    id: model_and_cmd
+    attributes:
+      label: Model, Quantization & Launch Command
+      description: Include the GGUF/DFlash2 files used and the exact CLI command or models.json entry.
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Error Output
+      description: Paste relevant server logs, panic backtrace, or curl response.
+      render: text

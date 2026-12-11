@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Hardware Guides
+    url: https://github.com/zeddy89/ferrence/tree/master/docs
+    about: Check Getting Started, Hybrid/TB5 eGPU setup, API reference, and CLI flags first.

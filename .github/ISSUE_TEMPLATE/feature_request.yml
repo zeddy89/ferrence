@@ -1,0 +1,36 @@
+name: Feature Request
+description: Suggest a new capability, model/quant support, or kernel optimization
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe your use case or current limitation.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How would you like this to work (CLI flags, API, backend behavior, etc.)?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: backends
+    attributes:
+      label: Relevant Backends
+      options:
+        - label: CUDA
+        - label: ROCm / HIP
+        - label: Hybrid CUDA + HIP
+        - label: API / Server / Dashboard
+        - label: Vision / Multimodal
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Links to papers, Hugging Face repos, benchmarks, or related issues.
