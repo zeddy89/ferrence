@@ -258,10 +258,37 @@ fn main() -> Result<()> {
     if args.bench_replay {
         let tap_layers = vec![7usize, 15, 23, 31, 39].into_iter().filter(|&l| l < hp.n_layer).collect();
         eng.enable_dflash_verify(tap_layers);
-        let seed_toks = [760i32, 6511, 314, 9338, 369, 11751, 13, 561, 1492, 220, 17, 15, 3847, 821, 510, 2941];
+        // Use a realistic natural-language + Rust/Python technical corpus (or custom --prompt)
+        // so expert routing hit rates match real LLM workloads instead of synthetic IDs.
+        let corpus_text = if args.prompt != "The capital of France is" && args.prompt.len() >= 64 {
+            args.prompt.clone()
+        } else {
+            concat!(
+                "In modern mixture-of-experts transformer inference, autoregressive decoding is primarily bounded by memory bandwidth ",
+                "because each forward pass must stream active expert weights and dense spine projections across DRAM or HBM. ",
+                "When running hybrid dual-GPU execution across a discrete GPU and a unified-memory APU, hot experts reside in high-bandwidth VRAM ",
+                "while cold experts execute concurrently on the secondary device over zero-copy PCIe or Thunderbolt buffers. ",
+                "fn binary_search<T: Ord>(slice: &[T], target: &T) -> Option<usize> { let (mut lo, mut hi) = (0usize, slice.len()); ",
+                "while lo < hi { let mid = lo + (hi - lo) / 2; match slice[mid].cmp(target) { std::cmp::Ordering::Equal => return Some(mid), ",
+                "std::cmp::Ordering::Less => lo = mid + 1, std::cmp::Ordering::Greater => hi = mid } } None } ",
+                "class LruCache: def __init__(self, capacity: int): self.cap = capacity; self.data = {}; self.order = [] ",
+                "def get(self, key): return self.data.get(key, -1) ",
+                "Speculative decoding with DFlash2 drafts up to seven candidate tokens in parallel and verifies all eight positions in one batched pass, ",
+                "amortizing spine bandwidth and host-device synchronization across multiple accepted tokens per round. ",
+                "To achieve optimal throughput on heterogeneous systems, the hot-expert placement should match the empirical routing distribution ",
+                "so that both devices finish their respective expert projections at nearly the same wall-clock time without idle bubbles.
+"
+            ).to_string()
+        };
+        let real_stream = tok.encode(&corpus_text);
+        let stream_toks = if real_stream.len() >= 32 {
+            real_stream
+        } else {
+            vec![760i32, 6511, 314, 9338, 369, 11751, 13, 561, 1492, 220, 17, 15, 3847, 821, 510, 2941]
+        };
         let mut ctx_toks = Vec::with_capacity(args.replay_ctx);
         for i in 0..args.replay_ctx {
-            ctx_toks.push(seed_toks[i % seed_toks.len()] + ((i / seed_toks.len()) % 7) as i32);
+            ctx_toks.push(stream_toks[i % stream_toks.len()]);
         }
         let mut off = 0usize;
         while off < ctx_toks.len() {
@@ -271,11 +298,15 @@ fn main() -> Result<()> {
         }
         let mut vf_ms = Vec::with_capacity(args.replay_rounds);
         let mut rb_ms = Vec::with_capacity(args.replay_rounds);
-        // 4 warmup rounds (captures graphs & warms clocks)
+        // 4 warmup rounds (captures graphs & warms clocks), then reset hybrid stats for clean M=8 numbers
         for r in 0..(args.replay_rounds + 4) {
+            if r == 4 {
+                #[cfg(feature = "hybrid_runtime")]
+                if let Some(ref br) = eng.hybrid { br.reset_stats(); }
+            }
             let mut blk = [0i32; 8];
             for j in 0..8 {
-                blk[j] = seed_toks[(r * 4 + j) % seed_toks.len()];
+                blk[j] = stream_toks[(r * 4 + j) % stream_toks.len()];
             }
             let t0 = Instant::now();
             let _ = eng.forward_dflash_step(&blk, true, true)?;
@@ -299,13 +330,19 @@ fn main() -> Result<()> {
             v_med, vf_ms[0], v_p90, r_med, v_med + r_med,
             4000.0 / (v_med + r_med), 4500.0 / (v_med + r_med)
         );
+        #[cfg(feature = "hybrid_runtime")]
+        if let Some(ref br) = eng.hybrid { br.print_stats("bench-replay-m8"); }
+        // Optional skip-sweep knob for crisp single-M profiling (e.g. rocprofv3)
+        if std::env::var("FERRENCE_REPLAY_M8_ONLY").map_or(false, |v| v == "1") {
+            return Ok(());
+        }
         // Also measure graphed T(M) for M=2..8 at this context
         let mut tm = Vec::new();
         for m_try in 2..=8usize {
             let mut ts = Vec::new();
             for r in 0..8 {
                 let mut blk = [0i32; 8];
-                for j in 0..m_try { blk[j] = seed_toks[(r + j) % seed_toks.len()]; }
+                for j in 0..m_try { blk[j] = stream_toks[(r * 4 + j) % stream_toks.len()]; }
                 let t0 = Instant::now();
                 let _ = eng.forward_dflash_step(&blk[..m_try], true, true)?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -319,7 +356,7 @@ fn main() -> Result<()> {
             let mut ts16 = Vec::new();
             for r in 0..8 {
                 let mut blk16 = [0i32; 16];
-                for j in 0..16 { blk16[j] = seed_toks[(r + j) % seed_toks.len()]; }
+                for j in 0..16 { blk16[j] = stream_toks[(r * 4 + j) % stream_toks.len()]; }
                 let t0 = Instant::now();
                 let _ = eng.forward_dflash_step(&blk16, true, true)?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -330,8 +367,6 @@ fn main() -> Result<()> {
             tm.push(format!("M16={:.2}", ts16[ts16.len() / 2]));
         }
         println!("REPLAY T(M) ms: {}", tm.join("  "));
-        #[cfg(feature = "hybrid_runtime")]
-        if let Some(ref br) = eng.hybrid { br.print_stats("bench-replay"); }
         return Ok(());
     }
     if let Some(ref lens_str) = args.bench_prefill {

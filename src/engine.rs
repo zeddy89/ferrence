@@ -393,6 +393,7 @@ impl Qwen4Engine {
             let mut br = crate::hybrid::HybridBridge::new(
                 weights.stage0_dev, max_batch, hp.n_embd, hp.n_ff_exp, hp.n_expert_used,
             );
+            br.n_layers = hp.n_layer;
             if let Some(pp) = profile_path {
                 br.live_profile_path = Some(crate::hybrid::live_profile_path_for(pp));
             }
@@ -1577,25 +1578,41 @@ impl Qwen4Engine {
                 };
                 br.ns_ev_tx.fetch_add(t_ev0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 let total_slots = (m as usize) * (top_k as usize);
-                br.cold_hits.fetch_add(n_cold as u64, Ordering::Relaxed);
-                br.hot_hits.fetch_add(total_slots.saturating_sub(n_cold) as u64, Ordering::Relaxed);
-                br.total_layers.fetch_add(1, Ordering::Relaxed);
+                let l_idx = (br.total_layers.load(Ordering::Relaxed) as usize) % br.n_layers.max(1); br.record_layer_hits(l_idx, total_slots.saturating_sub(n_cold), n_cold);
 
                 let cold_ptr = if n_cold > 0 {
                     let t_h0 = std::time::Instant::now();
                     let (off_cids, off_cwts, off_qx) = crate::hybrid::HybridBridge::tx_offsets(m as usize, top_k as usize);
                     let base = br.tx_hip_dev as *const u8;
-                    crate::hybrid::hip_check(crate::hybrid::fhc_moe_cold_run_async(
-                        hc_cold.gate_exps.ptr, g_dt,
-                        hc_cold.up_exps.ptr, u_dt,
-                        hc_cold.down_exps.ptr, d_dt,
-                        base.add(off_qx) as *const c_void,
-                        base.add(off_cids) as *const i32,
-                        base.add(off_cwts) as *const f32,
-                        br.rx_hip_dev as *mut f32,
-                        m, top_k, n_cold as c_int, embd, inter, embd,
-                    ), "fhc_moe_cold_run_async");
-                    crate::hybrid::hip_check(crate::hybrid::fhc_sync(), "fhc_sync");
+                    if m <= 8 && br.rx_use_spin {
+                        let rsv = br.rx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        crate::hybrid::hip_check(crate::hybrid::fhc_moe_cold_run_async_seq(
+                            hc_cold.gate_exps.ptr, g_dt,
+                            hc_cold.up_exps.ptr, u_dt,
+                            hc_cold.down_exps.ptr, d_dt,
+                            base.add(off_qx) as *const c_void,
+                            base.add(off_cids) as *const i32,
+                            base.add(off_cwts) as *const f32,
+                            br.rx_hip_dev as *mut f32,
+                            br.rx_seq_hip,
+                            m, top_k, n_cold as c_int, embd, inter, embd,
+                        ), "fhc_moe_cold_run_async_seq");
+                        while std::ptr::read_volatile(br.rx_seq_host) < rsv {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        crate::hybrid::hip_check(crate::hybrid::fhc_moe_cold_run_async(
+                            hc_cold.gate_exps.ptr, g_dt,
+                            hc_cold.up_exps.ptr, u_dt,
+                            hc_cold.down_exps.ptr, d_dt,
+                            base.add(off_qx) as *const c_void,
+                            base.add(off_cids) as *const i32,
+                            base.add(off_cwts) as *const f32,
+                            br.rx_hip_dev as *mut f32,
+                            m, top_k, n_cold as c_int, embd, inter, embd,
+                        ), "fhc_moe_cold_run_async");
+                        crate::hybrid::hip_check(crate::hybrid::fhc_sync(), "fhc_sync");
+                    }
                     br.ns_hip_cold.fetch_add(t_h0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     if use_zc && !br.rx_use_dma {
                         br.rx_cuda_dev as *const f32
@@ -2339,25 +2356,41 @@ impl Qwen4Engine {
                 (packed & 0xFFFF_FFFF) as usize
             };
             br.ns_ev_tx.fetch_add(t_ev0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            br.cold_hits.fetch_add(n_cold as u64, Ordering::Relaxed);
-            br.hot_hits.fetch_add(total_slots.saturating_sub(n_cold) as u64, Ordering::Relaxed);
-            br.total_layers.fetch_add(1, Ordering::Relaxed);
+            br.record_layer_hits(il, total_slots.saturating_sub(n_cold), n_cold);
             if n_cold > 0 {
                 let t_h0 = std::time::Instant::now();
                 let (off_cids, off_cwts, off_qx) = crate::hybrid::HybridBridge::tx_offsets(m, top_k as usize);
                 let base = br.tx_hip_dev as *const u8;
                 unsafe {
-                    crate::hybrid::hip_check(crate::hybrid::fhc_moe_cold_run_async(
-                        hc_cold.gate_exps.ptr, lw.ffn_gate_exps.dt(),
-                        hc_cold.up_exps.ptr, lw.ffn_up_exps.dt(),
-                        hc_cold.down_exps.ptr, lw.ffn_down_exps.dt(),
-                        base.add(off_qx) as *const c_void,
-                        base.add(off_cids) as *const i32,
-                        base.add(off_cwts) as *const f32,
-                        br.rx_hip_dev as *mut f32,
-                        m_i, top_k, n_cold as c_int, embd, inter, embd,
-                    ), "hybg_cold_run");
-                    crate::hybrid::hip_check(crate::hybrid::fhc_sync(), "hybg_cold_sync");
+                    if br.rx_use_spin {
+                        let rsv = br.rx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        crate::hybrid::hip_check(crate::hybrid::fhc_moe_cold_run_async_seq(
+                            hc_cold.gate_exps.ptr, lw.ffn_gate_exps.dt(),
+                            hc_cold.up_exps.ptr, lw.ffn_up_exps.dt(),
+                            hc_cold.down_exps.ptr, lw.ffn_down_exps.dt(),
+                            base.add(off_qx) as *const c_void,
+                            base.add(off_cids) as *const i32,
+                            base.add(off_cwts) as *const f32,
+                            br.rx_hip_dev as *mut f32,
+                            br.rx_seq_hip,
+                            m_i, top_k, n_cold as c_int, embd, inter, embd,
+                        ), "hybg_cold_run_seq");
+                        while std::ptr::read_volatile(br.rx_seq_host) < rsv {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        crate::hybrid::hip_check(crate::hybrid::fhc_moe_cold_run_async(
+                            hc_cold.gate_exps.ptr, lw.ffn_gate_exps.dt(),
+                            hc_cold.up_exps.ptr, lw.ffn_up_exps.dt(),
+                            hc_cold.down_exps.ptr, lw.ffn_down_exps.dt(),
+                            base.add(off_qx) as *const c_void,
+                            base.add(off_cids) as *const i32,
+                            base.add(off_cwts) as *const f32,
+                            br.rx_hip_dev as *mut f32,
+                            m_i, top_k, n_cold as c_int, embd, inter, embd,
+                        ), "hybg_cold_run");
+                        crate::hybrid::hip_check(crate::hybrid::fhc_sync(), "hybg_cold_sync");
+                    }
                 }
                 br.ns_hip_cold.fetch_add(t_h0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 if br.rx_use_dma {
@@ -4325,6 +4358,45 @@ mod hip_moe_tests {
                 }
                 eprintln!("[HIP WMMA test] {label} ({m}x{n}x{k}): max_err={max_err:.6}");
                 assert!(max_err < 0.03, "{label} err={max_err}");
+            }
+
+            // FP16 64x64 dense WMMA (used by Q6_K/Q5_K/Q4_K/F16 prefill projections!)
+            for &(m, n, k, label) in &[(70usize, 130usize, 256usize, "F16_64x64_tail"), (128, 512, 512, "F16_64x64_full")] {
+                let mut w_f = vec![0f32; n * k];
+                let mut w_h = vec![0u16; n * k];
+                let mut w_ref = vec![0f32; n * k];
+                for i in 0..w_f.len() {
+                    let v = rand_f32(&mut seed, 0.25);
+                    let h = half::f16::from_f32(v);
+                    w_h[i] = h.to_bits();
+                    w_ref[i] = h.to_f32();
+                }
+                let mut x_h = vec![0f32; m * k];
+                let mut x_ref = vec![0f32; m * k];
+                for i in 0..x_h.len() {
+                    let v = rand_f32(&mut seed, 0.5);
+                    x_h[i] = v;
+                    x_ref[i] = half::f16::from_f32(v).to_f32();
+                }
+                let d_w = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(w_h.as_ptr() as *const u8, w_h.len() * 2) });
+                let d_x = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 4) });
+                let d_y = DevBuf::alloc_zero(dev, m * n * 4);
+                unsafe {
+                    cuda_check(fc_blas_gemm(d_w.ptr, 1, d_x.as_f32(), d_y.as_f32_mut(), m as c_int, n as c_int, k as c_int, stream), "t_wmma_f16_64x64");
+                    cuda_check(fc_stream_sync(stream), "t_wmma_f16_64x64_sync");
+                }
+                let mut y_g = vec![0f32; m * n];
+                unsafe { cuda_check(fc_memcpy_d2h(y_g.as_mut_ptr() as *mut c_void, d_y.ptr, y_g.len() * 4), "d2h_f16_wmma"); }
+                let mut max_err = 0.0f32;
+                for t in 0..m {
+                    for r in 0..n {
+                        let mut acc = 0.0f64;
+                        for kk in 0..k { acc += w_ref[r * k + kk] as f64 * x_ref[t * k + kk] as f64; }
+                        max_err = max_err.max((y_g[t * n + r] - acc as f32).abs());
+                    }
+                }
+                eprintln!("[HIP WMMA test] {label} ({m}x{n}x{k}): max_err={max_err:.6}");
+                assert!(max_err < 5e-3, "{label} err={max_err}");
             }
 
             // Q8_0 dense WMMA (2-block K=64 largeN & 128-bit smalln)

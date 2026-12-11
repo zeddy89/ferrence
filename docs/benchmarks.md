@@ -64,10 +64,10 @@ All three regimes below ran the exact same 4-prompt coding/math suite + verbatim
 
 | Model (All-Hot R9700) | Prompt Length | `--max-batch 256` | `--max-batch 512` | `--max-batch 1024` | Gain (`256 → 1024`) |
 |---|---:|---:|---:|---:|---:|
-| **`UD-Q4_K_XL`** | `4,096 tok` | `1,493 tok/s` (`2.74 s`) | `1,707 tok/s` (`2.40 s`) | **`1,830 tok/s`** (`2.24 s`) | **`+22.6%`** |
-| **`UD-Q4_K_XL`** | `27,000 tok` | `1,359 tok/s` (`19.87 s`) | `1,551 tok/s` (`17.41 s`) | **`1,646 tok/s`** (`16.40 s`) | **`+21.1%`** |
-| **`UD-Q5_K_M`** | `4,096 tok` | `994 tok/s` (`4.12 s`) | `1,099 tok/s` (`3.73 s`) | **`1,160 tok/s`** (`3.53 s`) | **`+16.7%`** |
-| **`UD-Q5_K_M`** | `27,000 tok` | `935 tok/s` (`28.89 s`) | `1,033 tok/s` (`26.14 s`) | **`1,087 tok/s`** (`24.85 s`) | **`+16.3%`** |
+| **`UD-Q4_K_XL`** | `4,096 tok` | `1,493 tok/s` (`2.74 s`) | `1,707 tok/s` (`2.40 s`) | **`1,882 tok/s`** (`2.18 s`) | **`+26.1%`** |
+| **`UD-Q4_K_XL`** | `27,000 tok` | `1,359 tok/s` (`19.87 s`) | `1,551 tok/s` (`17.41 s`) | **`1,688 tok/s`** (`15.99 s`) | **`+24.2%`** |
+| **`UD-Q5_K_M`** | `4,096 tok` | `994 tok/s` (`4.12 s`) | **`1,727 tok/s`** (`2.37 s`) | **`1,878 tok/s`** (`2.18 s`) | **`+88.9%`** *(0-scratch 64×64 FP16 WMMA)* |
+| **`UD-Q5_K_M`** | `27,000 tok` | `935 tok/s` (`28.89 s`) | **`1,568 tok/s`** (`17.22 s`) | **`1,685 tok/s`** (`16.02 s`) | **`+80.2%`** *(0-scratch 64×64 FP16 WMMA)* |
 
 > Per-model `max_batch` in `models.json` keeps `Q8_0` overflow at `256` (zero hot experts evicted) while running `UD-Q5_K_M` at `512` and `UD-Q4_K_XL` at `1024`.
 
@@ -78,7 +78,8 @@ Teacher-forced `--bench-replay --split-layer 6 --replay-ctx 512 --replay-rounds 
 | Build | Replay `M=8` med *(min / p90)* | `T(M)` `M=2 .. M=8` | Live Prompt `verify` *(~70% hot)* | Notes |
 |---|---:|---:|---:|---|
 | Pre-177B kernels (`25e9078`) | `48.03 ms` *(`44.58 / 51.29`)* | `29.11 .. 47.74 ms` | `35.89 ms` *(`ev_tx=17.48 ms`)* | Ungrouped `Q5_1`/`Q8_0` hot down, unfused `lr=320` HC-mix, 2-pass `embd=2560` norm |
-| **177B HIP kernels** | **`47.28 ms`** *(`43.36 / 49.48`)* | **`28.04 .. 46.23 ms`** | **`32.19 ms`** *(`ev_tx=16.18 ms`, **`-10.3%`**)* | Grouped pipelined `Q5_1`/`Q8_0` hot down, fused `lr=320` HC-mix, single-pass `embd=2560` norm |
+| 177B HIP kernels (`c74944a`, synthetic trace) | `47.28 ms` *(`43.36 / 49.48`)* | `28.04 .. 46.23 ms` | `32.19 ms` *(`ev_tx=16.18 ms`)* | Grouped pipelined `Q5_1`/`Q8_0` hot down, fused `lr=320` HC-mix, single-pass `embd=2560` norm |
+| **177B + Cold HIP Graphs + ZC RX + `rx_seq` spin** *(real-text replay, 56.0% hot)* | **`42.92 ms`** *(`40.09 / 45.86`)* | **`25.81 .. 41.52 ms`** | — | Default zero-copy RX (`-0.5` to `-3.1 ms`), per-layer cold HIP graphs, zero-ioctl `rx_seq` spin-poll, `n_layers`-accurate bridge stats |
 
 ---
 

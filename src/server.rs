@@ -935,9 +935,9 @@ fn sync_hybrid_telemetry(
             let n_layers_f = eng.weights.layers.len().max(1) as f64;
             let steps = (tl as f64 / n_layers_f).max(1.0);
             let hot_pct = if tot > 0 { 100.0 * (h as f64) / (tot as f64) } else {
-                let nh = eng.weights.layers.first().and_then(|l| l.hybrid_cold.as_ref()).map_or(0, |x| x.n_hot);
-                let n_exp_f = eng.hp.n_expert.max(1) as f64;
-                100.0 * (nh as f64) / n_exp_f
+                let nh_sum: usize = eng.weights.layers.iter().filter_map(|l| l.hybrid_cold.as_ref()).map(|x| x.n_hot).sum();
+                let n_exp_tot = (eng.weights.layers.len() * eng.hp.n_expert).max(1) as f64;
+                100.0 * (nh_sum as f64) / n_exp_tot
             };
             let cold_pct = (100.0 - hot_pct).max(0.0);
             let zc_pct = if tl > 0 { 100.0 * (zl as f64) / (tl as f64) } else { 0.0 };
@@ -2044,6 +2044,34 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         let mut client_disconnected = false;
         let pre_s = pre_ms / 1000.0;
         let pre_tps = if prefilled_n > 0 && pre_s > 1e-4 { prefilled_n as f64 / pre_s } else { 0.0 };
+        #[cfg(feature = "hybrid_runtime")]
+        if cached_len == 0 && prefilled_n >= 64 && !runtime_no_rebalance && eng.hybrid.is_some() {
+            let (swaps, rebal_ms) = eng.rebalance_hybrid_experts(12);
+            if swaps > 0 {
+                let tot_swaps = eng.hybrid.as_ref().map_or(0, |b| b.rebal.total_swaps);
+                let nl = eng.weights.layers.len().min(40);
+                let hex_stride = (eng.hp.n_expert / 16).max(1);
+                let mut new_tiers = [0u8; HEX_COUNT];
+                for il in 0..nl {
+                    if let Some(ref hc) = eng.weights.layers[il].hybrid_cold {
+                        for b in 0..16 {
+                            let eid = b * hex_stride + ((il * 5 + b * 3) % hex_stride);
+                            let is_hot = hc.expert_map_host.get(eid).copied().unwrap_or(-1) >= 0;
+                            new_tiers[il * 16 + b] = if is_hot { 0 } else { 1 };
+                        }
+                    }
+                }
+                {
+                    let mut g = tel.inner.lock().unwrap();
+                    g.hex_tiers = new_tiers;
+                }
+                let msg = format!(
+                    "Post-prefill rebalance: swapped {swaps} experts (hot <-> cold) in {rebal_ms:.1} ms (total={tot_swaps})"
+                );
+                tel.push_log("info", "hybrid", msg.clone());
+                println!("[Hybrid] {msg}");
+            }
+        }
         let _ = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, true);
         {
             let mut g = tel.inner.lock().unwrap();

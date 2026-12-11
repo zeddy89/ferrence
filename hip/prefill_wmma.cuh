@@ -38,8 +38,17 @@ static __device__ __forceinline__ fc_f32x8 fc_wmma_bf16(
     fc_bf16x16 a, fc_bf16x16 b, fc_f32x8 c, int half
 ) {
 #if FC_PF_WMMA_GFX12
-    union { fc_bf16x16 v; fc_i16x8 h[2]; } ua = { a }, ub = { b };
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ua.h[half], ub.h[half], c);
+    typedef short fc_i16x16 __attribute__((ext_vector_type(16)));
+    fc_i16x16 ia, ib;
+    __builtin_memcpy(&ia, &a, 32);
+    __builtin_memcpy(&ib, &b, 32);
+    const fc_i16x8 ah = (half == 0)
+        ? fc_i16x8{ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], ia[6], ia[7]}
+        : fc_i16x8{ia[8], ia[9], ia[10], ia[11], ia[12], ia[13], ia[14], ia[15]};
+    const fc_i16x8 bh = (half == 0)
+        ? fc_i16x8{ib[0], ib[1], ib[2], ib[3], ib[4], ib[5], ib[6], ib[7]}
+        : fc_i16x8{ib[8], ib[9], ib[10], ib[11], ib[12], ib[13], ib[14], ib[15]};
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ah, bh, c);
 #else
     (void)half;
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
@@ -83,8 +92,13 @@ static __device__ __forceinline__ fc_f32x8 fc_wmma_f16(
     fc_pf_f16x16 a, fc_pf_f16x16 b, fc_f32x8 c, int half
 ) {
 #if FC_PF_WMMA_GFX12
-    union { fc_pf_f16x16 v; fc_pf_f16x8 h[2]; } ua = { a }, ub = { b };
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ua.h[half], ub.h[half], c);
+    const fc_pf_f16x8 ah = (half == 0)
+        ? fc_pf_f16x8{a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]}
+        : fc_pf_f16x8{a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]};
+    const fc_pf_f16x8 bh = (half == 0)
+        ? fc_pf_f16x8{b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]}
+        : fc_pf_f16x8{b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]};
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, bh, c);
 #else
     (void)half;
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
@@ -1500,6 +1514,115 @@ __global__ void k_hip_moe_wmma_gu_q8_0(
 // ======================== ZERO-TENSILE NATIVE GFX11/GFX12 FP16 DENSE WMMA GEMM ========================
 // Y[M, N] (FP32) = X[M, K] (FP16) @ W[N, K]^T (FP16)
 // Grid: ((N + 15) / 16, (M + 15) / 16), Block: (32, 4) — Split-K=4 across 4 warps!
+// ======================== DENSE F16 x F16 WMMA_F16 GEMM (64x64 TILE, 4x WMMA/WARP, ZERO K-SPLIT!) ========================
+// Grid: (ceil(M/64), ceil(N/64)), Block: (32, 4) -> 4 warps = 2x2 sub-tiles of 32x32.
+// Eliminates the 16x16 weight re-read bottleneck (4x fewer W loads + 4x WMMA utilization) on Q6_K/Q5_K/Q4_K/F16 dense projections!
+__global__ void k_hip_wmma_dense_f16_64x64(
+    const __half* __restrict__ W,
+    const __half* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int N, int K
+) {
+    // Stage BOTH X[64x32] and W[64x32] in LDS with 100% coalesced 128-bit loads (4 lanes/row -> 64B/row contiguous!)
+    __shared__ _Float16 sX[64][32 + 8];
+    __shared__ _Float16 sW[64][32 + 8];
+
+    const int bm = blockIdx.x * 64;
+    const int bn = blockIdx.y * 64;
+    const int wid = threadIdx.y, lane = threadIdx.x, tid = wid * 32 + lane;
+    const int wm = (wid >> 1) * 32;
+    const int wn = (wid & 1) * 32;
+    const int r = lane & 15, half = lane >> 4;
+
+    const int n0 = bn + wn + 0  + r;
+    const int n1 = bn + wn + 16 + r;
+    const _Float16* w_base = (const _Float16*)W;
+    const _Float16* x_base = (const _Float16*)X;
+    const bool k_aligned8 = ((K & 7) == 0);
+
+    fc_f32x8 acc00 = {0,0,0,0,0,0,0,0};
+    fc_f32x8 acc01 = {0,0,0,0,0,0,0,0};
+    fc_f32x8 acc10 = {0,0,0,0,0,0,0,0};
+    fc_f32x8 acc11 = {0,0,0,0,0,0,0,0};
+
+    // 4 lanes per row x 8 halfs (16B) = 64B coalesced per row; 128 threads cover 32 rows per pass -> 2 passes = 64 rows!
+    const int r_in_p = tid >> 2;       // 0..31
+    const int kc     = (tid & 3) << 3; // 0, 8, 16, 24
+
+    #pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const bool full_k = k_aligned8 && (k0 + kc + 7 < K);
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int row = pass * 32 + r_in_p;
+            if (full_k && (bm + row < M)) {
+                *(uint4*)(&sX[row][kc]) = *(const uint4*)(x_base + (size_t)(bm + row) * K + k0 + kc);
+            } else {
+                const bool vm = (bm + row < M);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sX[row][kc + i] = (vm && (k0 + kc + i < K)) ? x_base[(size_t)(bm + row) * K + k0 + kc + i] : (_Float16)0.0f;
+                }
+            }
+            if (full_k && (bn + row < N)) {
+                *(uint4*)(&sW[row][kc]) = *(const uint4*)(w_base + (size_t)(bn + row) * K + k0 + kc);
+            } else {
+                const bool vn = (bn + row < N);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sW[row][kc + i] = (vn && (k0 + kc + i < K)) ? w_base[(size_t)(bn + row) * K + k0 + kc + i] : (_Float16)0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int sk = 0; sk < 2; ++sk) {
+            if (k0 + sk * 16 >= K) break;
+#if FC_PF_WMMA_GFX12
+            fc_pf_f16x8 xa0, xa1, wb0, wb1;
+            __builtin_memcpy(&xa0, &sX[wm + 0  + r][sk * 16 + half * 8], 16);
+            __builtin_memcpy(&xa1, &sX[wm + 16 + r][sk * 16 + half * 8], 16);
+            __builtin_memcpy(&wb0, &sW[wn + 0  + r][sk * 16 + half * 8], 16);
+            __builtin_memcpy(&wb1, &sW[wn + 16 + r][sk * 16 + half * 8], 16);
+            acc00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa0, wb0, acc00);
+            acc10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa1, wb0, acc10);
+            acc01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa0, wb1, acc01);
+            acc11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa1, wb1, acc11);
+#else
+            const fc_pf_f16x16 xa0 = fc_wmma_load_f16x16(&sX[wm + 0  + r][sk * 16]);
+            const fc_pf_f16x16 xa1 = fc_wmma_load_f16x16(&sX[wm + 16 + r][sk * 16]);
+            const fc_pf_f16x16 wb0 = fc_wmma_load_f16x16(&sW[wn + 0  + r][sk * 16]);
+            const fc_pf_f16x16 wb1 = fc_wmma_load_f16x16(&sW[wn + 16 + r][sk * 16]);
+            acc00 = fc_wmma_f16(xa0, wb0, acc00, half);
+            acc10 = fc_wmma_f16(xa1, wb0, acc10, half);
+            acc01 = fc_wmma_f16(xa0, wb1, acc01, half);
+            acc11 = fc_wmma_f16(xa1, wb1, acc11, half);
+#endif
+        }
+        __syncthreads();
+    }
+
+    if (n0 < N) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int mr0 = bm + wm + 0  + FC_PF_WMMA_C_ROW(e, half);
+            const int mr1 = bm + wm + 16 + FC_PF_WMMA_C_ROW(e, half);
+            if (mr0 < M) Y[(size_t)mr0 * N + n0] = acc00[e];
+            if (mr1 < M) Y[(size_t)mr1 * N + n0] = acc10[e];
+        }
+    }
+    if (n1 < N) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int mr0 = bm + wm + 0  + FC_PF_WMMA_C_ROW(e, half);
+            const int mr1 = bm + wm + 16 + FC_PF_WMMA_C_ROW(e, half);
+            if (mr0 < M) Y[(size_t)mr0 * N + n1] = acc01[e];
+            if (mr1 < M) Y[(size_t)mr1 * N + n1] = acc11[e];
+        }
+    }
+}
+
 __global__ void k_hip_wmma_dense_f16(
     const __half* __restrict__ W,
     const __half* __restrict__ X,

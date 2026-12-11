@@ -155,6 +155,25 @@ extern "C" {
         inter: c_int,
         k: c_int,
     ) -> c_int;
+    pub fn fhc_moe_cold_run_async_seq(
+        w_gate: *const c_void,
+        gate_type: c_int,
+        w_up: *const c_void,
+        up_type: c_int,
+        w_down: *const c_void,
+        down_type: c_int,
+        qx_hip: *const c_void,
+        cold_ids_hip: *const i32,
+        cold_wts_hip: *const f32,
+        out_hip: *mut f32,
+        rx_seq_hip: *mut u64,
+        m: c_int,
+        top_k: c_int,
+        n_cold: c_int,
+        n: c_int,
+        inter: c_int,
+        k: c_int,
+    ) -> c_int;
     pub fn fhc_sync() -> c_int;
     pub fn fhc_memcpy_d2h(host_dst: *mut c_void, hip_src: *const c_void, bytes: usize) -> c_int;
     pub fn fhc_memcpy_h2d(hip_dst: *mut c_void, host_src: *const c_void, bytes: usize) -> c_int;
@@ -360,13 +379,20 @@ pub struct HybridBridge {
     pub rx_bytes: usize,
     pub tx_seq: AtomicU64,
     pub tx_seq_dev: DevBuf,
+    pub rx_seq: AtomicU64,
+    pub rx_seq_host: *mut u64,
+    pub rx_seq_hip: *mut u64,
+    pub rx_use_spin: bool,
     pub rx_use_dma: bool,
     pub hot_ids_dev: DevBuf,   // [max_batch * top_k] i32 on CUDA
     pub tx_dev: DevBuf,        // [tx_bytes] on CUDA
     pub cold_out_dev: DevBuf,  // [max_batch * embd] f32 on CUDA
     pub ev_tx: *mut c_void,    // CUDA event for D2H completion
+    pub n_layers: usize,
     pub hot_hits: AtomicU64,
     pub cold_hits: AtomicU64,
+    pub layer_hot_hits: Vec<AtomicU64>,
+    pub layer_cold_hits: Vec<AtomicU64>,
     pub zero_cold_layers: AtomicU64,
     pub total_layers: AtomicU64,
     pub ns_ev_tx: AtomicU64,
@@ -413,7 +439,8 @@ impl HybridBridge {
         let off_qx = off_cwts + align64(total_slots * 4);
         let qx_bytes = max_batch * (embd / 32) * 36;
         let tx_bytes = ((off_qx + qx_bytes) + 4095) & !4095;
-        let rx_bytes = ((max_batch * embd * 4) + 4095) & !4095;
+        let off_rx_seq = align64(max_batch * embd * 4);
+        let rx_bytes = ((off_rx_seq + 64) + 4095) & !4095;
 
         let mut tx_host: *mut c_void = std::ptr::null_mut();
         let mut rx_host: *mut c_void = std::ptr::null_mut();
@@ -421,7 +448,9 @@ impl HybridBridge {
         let mut rx_cuda_dev: *mut c_void = std::ptr::null_mut();
         let mut tx_hip_dev: *mut c_void = std::ptr::null_mut();
         let mut rx_hip_dev: *mut c_void = std::ptr::null_mut();
-        let rx_use_dma = std::env::var("FERRENCE_RX_ZC").map_or(true, |v| v != "1");
+        let default_rx_dma = !cfg!(feature = "hip"); // Dual-HIP wins across all M=2..8 with zero-copy RX
+        let rx_use_dma = std::env::var("FERRENCE_RX_ZC").map_or(default_rx_dma, |v| v != "1");
+        let rx_use_spin = std::env::var("FERRENCE_RX_SPIN").map_or(true, |v| v != "0");
 
         {
             // Unified 4 KiB-aligned zero-copy shared ring buffer: works identically across
@@ -469,13 +498,20 @@ impl HybridBridge {
             rx_bytes,
             tx_seq: AtomicU64::new(0),
             tx_seq_dev,
+            rx_seq: AtomicU64::new(0),
+            rx_seq_host: unsafe { (rx_host as *mut u8).add(off_rx_seq) as *mut u64 },
+            rx_seq_hip: unsafe { (rx_hip_dev as *mut u8).add(off_rx_seq) as *mut u64 },
+            rx_use_spin,
             rx_use_dma,
             hot_ids_dev,
             tx_dev,
             cold_out_dev,
             ev_tx,
+            n_layers: 40,
             hot_hits: AtomicU64::new(0),
             cold_hits: AtomicU64::new(0),
+            layer_hot_hits: (0..64).map(|_| AtomicU64::new(0)).collect(),
+            layer_cold_hits: (0..64).map(|_| AtomicU64::new(0)).collect(),
             zero_cold_layers: AtomicU64::new(0),
             total_layers: AtomicU64::new(0),
             ns_ev_tx: AtomicU64::new(0),
@@ -502,9 +538,22 @@ impl HybridBridge {
         );
     }
 
+    #[inline]
+    pub fn record_layer_hits(&self, layer: usize, hot: usize, cold: usize) {
+        self.hot_hits.fetch_add(hot as u64, Ordering::Relaxed);
+        self.cold_hits.fetch_add(cold as u64, Ordering::Relaxed);
+        self.total_layers.fetch_add(1, Ordering::Relaxed);
+        if layer < self.layer_hot_hits.len() {
+            self.layer_hot_hits[layer].fetch_add(hot as u64, Ordering::Relaxed);
+            self.layer_cold_hits[layer].fetch_add(cold as u64, Ordering::Relaxed);
+        }
+    }
+
     pub fn reset_stats(&self) {
         self.hot_hits.store(0, Ordering::Relaxed);
         self.cold_hits.store(0, Ordering::Relaxed);
+        for a in &self.layer_hot_hits { a.store(0, Ordering::Relaxed); }
+        for a in &self.layer_cold_hits { a.store(0, Ordering::Relaxed); }
         self.zero_cold_layers.store(0, Ordering::Relaxed);
         self.total_layers.store(0, Ordering::Relaxed);
         self.ns_ev_tx.store(0, Ordering::Relaxed);
@@ -682,11 +731,34 @@ impl HybridBridge {
         if !self.rebal.initialized || self.rebal.ema.len() < layers.len() {
             return Ok(None);
         }
-        let mut lines = Vec::with_capacity(layers.len() + 1);
+        let mut lines = Vec::with_capacity(layers.len() + 2);
         lines.push(format!(
             "# Ferrence adaptive live expert hotness profile (total_swaps={}, rebalances={})",
             self.rebal.total_swaps, self.rebal.total_rebalances
         ));
+        let mut obs_tokens = Vec::with_capacity(layers.len());
+        for (il, lw) in layers.iter().enumerate() {
+            let Some(ref hc) = lw.hybrid_cold else { continue };
+            let lh = self.layer_hot_hits.get(il).map_or(0, |a| a.load(Ordering::Relaxed));
+            let lc = self.layer_cold_hits.get(il).map_or(0, |a| a.load(Ordering::Relaxed));
+            let pct = if lh + lc >= 80 {
+                100.0 * (lh as f64) / ((lh + lc) as f64)
+            } else {
+                let ema = &self.rebal.ema[il];
+                let mut h_sum = 0.0f64;
+                let mut tot_sum = 0.0f64;
+                for e in 0..hc.expert_map_host.len() {
+                    let v = ema[e].max(0.0) as f64;
+                    tot_sum += v;
+                    if hc.expert_map_host[e] >= 0 { h_sum += v; }
+                }
+                if tot_sum > 1e-6 { 100.0 * h_sum / tot_sum } else { 100.0 * (hc.n_hot as f64) / (hc.expert_map_host.len().max(1) as f64) }
+            };
+            obs_tokens.push(format!("{}:{:.2}", hc.n_hot, pct.clamp(5.0, 99.0)));
+        }
+        if obs_tokens.len() == layers.len() {
+            lines.push(format!("# layer_hot_obs: {}", obs_tokens.join(" ")));
+        }
         for (il, lw) in layers.iter().enumerate() {
             let Some(ref hc) = lw.hybrid_cold else { continue };
             let ema = &self.rebal.ema[il];
@@ -794,16 +866,41 @@ impl HybridBridge {
         let zl = self.zero_cold_layers.load(Ordering::Relaxed);
         let tl = self.total_layers.load(Ordering::Relaxed);
         if tot > 0 {
-            let steps = (tl as f64 / 40.0).max(1.0);
+            let nl = self.n_layers.max(1);
+            let steps = (tl as f64 / (nl as f64)).max(1.0);
             let ms_ev = self.ns_ev_tx.load(Ordering::Relaxed) as f64 / 1e6 / steps;
             let ms_hip = self.ns_hip_cold.load(Ordering::Relaxed) as f64 / 1e6 / steps;
             let ms_enq = self.ns_cuda_enq.load(Ordering::Relaxed) as f64 / 1e6 / steps;
             println!(
-                "[Hybrid {tag}] Hot-Expert Hit Rate = {:.1}% ({h}/{tot}) | Zero-Cold Layers = {:.1}% ({zl}/{tl}) | per-40L: ev_tx={:.2}ms hip_cold={:.2}ms cuda_enq={:.2}ms",
+                "[Hybrid {tag}] Hot-Expert Hit Rate = {:.1}% ({h}/{tot}) | Zero-Cold Layers = {:.1}% ({zl}/{tl}) | per-{nl}L: ev_tx={:.2}ms hip_cold={:.2}ms cuda_enq={:.2}ms",
                 100.0 * (h as f64) / (tot as f64),
                 if tl > 0 { 100.0 * (zl as f64) / (tl as f64) } else { 0.0 },
                 ms_ev, ms_hip, ms_enq,
             );
+            let mut min_p = 101.0f64;
+            let mut max_p = -1.0f64;
+            let mut min_l = 0usize;
+            let mut max_l = 0usize;
+            let mut per_l = Vec::new();
+            for l in 0..nl.min(self.layer_hot_hits.len()) {
+                let lh = self.layer_hot_hits[l].load(Ordering::Relaxed);
+                let lc = self.layer_cold_hits[l].load(Ordering::Relaxed);
+                if lh + lc > 0 {
+                    let p = 100.0 * (lh as f64) / ((lh + lc) as f64);
+                    if p < min_p { min_p = p; min_l = l; }
+                    if p > max_p { max_p = p; max_l = l; }
+                    per_l.push(format!("L{l}:{p:.0}%"));
+                }
+            }
+            if !per_l.is_empty() {
+                println!(
+                    "[Hybrid {tag}] Layer hot spread: min={min_p:.1}% (L{min_l}) max={max_p:.1}% (L{max_l}) spread={:.1} pts",
+                    max_p - min_p
+                );
+                if std::env::var("FERRENCE_PRINT_LAYER_HITS").map_or(false, |v| v == "1") {
+                    println!("[Hybrid {tag}] Per-layer hot%: {}", per_l.join(" "));
+                }
+            }
         }
     }
 }
@@ -835,12 +932,33 @@ pub fn live_profile_path_for(base: &Path) -> PathBuf {
 }
 
 /// Parse a 40-line expert hotness ranking file (each line: 256 expert IDs hottest-first).
-pub fn load_expert_profile(path: &Path, n_layer: usize, n_expert: usize) -> Result<Vec<Vec<usize>>> {
+pub fn load_expert_profile_with_obs(
+    path: &Path,
+    n_layer: usize,
+    n_expert: usize,
+) -> Result<(Vec<Vec<usize>>, Option<Vec<(usize, f64)>>)> {
     let txt = std::fs::read_to_string(path)?;
     let mut orders = Vec::with_capacity(n_layer);
+    let mut layer_obs: Option<Vec<(usize, f64)>> = None;
     for (li, line) in txt.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# layer_hot_obs:") {
+            let parsed: Vec<(usize, f64)> = rest
+                .split_whitespace()
+                .filter_map(|tok| {
+                    let (a, b) = tok.split_once(':')?;
+                    Some((a.parse::<usize>().ok()?, b.parse::<f64>().ok()?))
+                })
+                .collect();
+            if parsed.len() == n_layer {
+                layer_obs = Some(parsed);
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
             continue;
         }
         let ids: Vec<usize> = trimmed
@@ -860,7 +978,78 @@ pub fn load_expert_profile(path: &Path, n_layer: usize, n_expert: usize) -> Resu
         "expert profile has {} layers, expected {n_layer}",
         orders.len()
     );
-    Ok(orders)
+    Ok((orders, layer_obs))
+}
+
+#[allow(dead_code)]
+pub fn load_expert_profile(path: &Path, n_layer: usize, n_expert: usize) -> Result<Vec<Vec<usize>>> {
+    Ok(load_expert_profile_with_obs(path, n_layer, n_expert)?.0)
+}
+
+pub fn compute_variable_layer_nhot(
+    base_n_hot: usize,
+    n_expert: usize,
+    avail_bytes: usize,
+    slot_bytes_per_layer: &[usize],
+    obs: &[(usize, f64)],
+) -> Option<Vec<usize>> {
+    let n_layer = slot_bytes_per_layer.len();
+    if n_layer == 0 || obs.len() != n_layer || base_n_hot == 0 || base_n_hot >= n_expert {
+        return None;
+    }
+    let mut min_p = 101.0f64;
+    let mut max_p = -1.0f64;
+    for &(_, p) in obs {
+        if p < min_p { min_p = p; }
+        if p > max_p { max_p = p; }
+    }
+    if (max_p - min_p) <= 10.0 {
+        return None;
+    }
+
+    let ne_f = n_expert as f64;
+    let mut alphas = Vec::with_capacity(n_layer);
+    for &(nh_obs, pct) in obs {
+        let p = (pct / 100.0).clamp(0.05, 0.98);
+        let frac = (nh_obs.clamp(8, n_expert - 1) as f64) / ne_f;
+        let alpha = (p.ln() / frac.ln()).clamp(0.12, 2.2);
+        alphas.push(alpha);
+    }
+
+    let min_hot = ((base_n_hot * 55) / 100).max(24).min(n_expert - 1);
+    let max_hot = ((base_n_hot * 175) / 100).min(n_expert - 1).max(base_n_hot);
+    let mut nh = vec![min_hot; n_layer];
+    let mut used_bytes: usize = nh.iter().zip(slot_bytes_per_layer.iter()).map(|(&k, &b)| k * b).sum();
+    if used_bytes > avail_bytes {
+        return None;
+    }
+
+    let pred_h = |k: usize, alpha: f64| -> f64 {
+        ((k as f64) / ne_f).powf(alpha)
+    };
+
+    loop {
+        let mut best_l: Option<usize> = None;
+        let mut best_score = f64::INFINITY;
+        for l in 0..n_layer {
+            if nh[l] >= max_hot { continue; }
+            let cost = slot_bytes_per_layer[l];
+            if used_bytes + cost > avail_bytes { continue; }
+            let h_now = pred_h(nh[l], alphas[l]);
+            if h_now < best_score {
+                best_score = h_now;
+                best_l = Some(l);
+            }
+        }
+        match best_l {
+            Some(l) => {
+                nh[l] += 1;
+                used_bytes += slot_bytes_per_layer[l];
+            }
+            None => break,
+        }
+    }
+    Some(nh)
 }
 
 /// Dump accumulated per-layer expert activation counts as a sorted 40x256 hotness profile
@@ -1994,5 +2183,27 @@ mod tests {
             assert!(max_err < 1e-3, "BF16 cold MoE mismatch at M={m}: max_err={max_err}");
         }
         let _ = &mut br;
+    }
+
+    #[test]
+    fn test_variable_layer_nhot_equalizes_and_respects_budget() {
+        let n_layer = 48usize;
+        let n_exp = 512usize;
+        let base_n_hot = 181usize;
+        let mut slot_bytes = vec![3_000_000usize; n_layer];
+        for i in [0, 1, 2, 46, 47] { slot_bytes[i] = 3_500_000; }
+        let avail: usize = slot_bytes.iter().map(|&b| b * base_n_hot).sum();
+        let mut obs = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            let p = if l == 21 || l == 22 { 31.0 } else if l == 15 || l == 31 { 79.0 } else { 55.0 };
+            obs.push((base_n_hot, p));
+        }
+        let alloc = compute_variable_layer_nhot(base_n_hot, n_exp, avail, &slot_bytes, &obs).expect("should allocate");
+        let used: usize = alloc.iter().zip(slot_bytes.iter()).map(|(&k, &b)| k * b).sum();
+        assert!(used <= avail, "exceeded VRAM byte budget: {used} > {avail}");
+        assert!(alloc[21] > base_n_hot + 40, "starved L21 should get far more slots: {}", alloc[21]);
+        assert!(alloc[15] < base_n_hot - 30, "saturated L15 should donate slots: {}", alloc[15]);
+        let flat_obs: Vec<(usize, f64)> = (0..n_layer).map(|l| (base_n_hot, 55.0 + (l % 5) as f64)).collect();
+        assert!(compute_variable_layer_nhot(base_n_hot, n_exp, avail, &slot_bytes, &flat_obs).is_none());
     }
 }

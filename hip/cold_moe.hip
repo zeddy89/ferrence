@@ -2152,7 +2152,54 @@ struct State {
     float* x_f32_c = nullptr;      // exact FP32 dequant of qx_hip [max_batch, embd] (L1/L2 resident for 0-LDS BF16!)
     int32_t* cids_c = nullptr;     // cached VRAM copy of cold_ids [max_batch * top_k]
     float* cwts_c = nullptr;       // cached VRAM copy of cold_wts [max_batch * top_k]
+    uint64_t* rx_seq_dev = nullptr; // monotonic device-side completion counter for zero-ioctl host spin-poll
 };
+
+__global__ void k_signal_rx_seq(uint64_t* __restrict__ rx_seq_host_mapped, uint64_t* __restrict__ rx_seq_dev) {
+    if (threadIdx.x == 0) {
+        const uint64_t next = (*rx_seq_dev) + 1ULL;
+        *rx_seq_dev = next;
+        __threadfence_system();
+        *(volatile uint64_t*)rx_seq_host_mapped = next;
+    }
+}
+
+struct ColdGraphKey {
+    const void* W_gate;
+    const void* W_up;
+    const void* W_down;
+    const void* qx_hip;
+    const void* cold_ids_hip;
+    const void* cold_wts_hip;
+    void* out_hip;
+    uint64_t* rx_seq_hip;
+    int M, top_k, N, inter, K;
+    bool operator==(const ColdGraphKey& o) const {
+        return W_gate == o.W_gate && W_up == o.W_up && W_down == o.W_down &&
+               qx_hip == o.qx_hip && cold_ids_hip == o.cold_ids_hip && cold_wts_hip == o.cold_wts_hip &&
+               out_hip == o.out_hip && rx_seq_hip == o.rx_seq_hip &&
+               M == o.M && top_k == o.top_k && N == o.N && inter == o.inter && K == o.K;
+    }
+};
+
+struct ColdGraphEntry {
+    ColdGraphKey key;
+    hipGraphExec_t exec;
+};
+
+static constexpr int MAX_COLD_GRAPHS = 512;
+static ColdGraphEntry g_cold_graphs[MAX_COLD_GRAPHS];
+static int g_cold_graph_cnt = 0;
+
+static void clear_cold_graphs() {
+    for (int i = 0; i < g_cold_graph_cnt; ++i) {
+        if (g_cold_graphs[i].exec) {
+            (void)hipGraphExecDestroy(g_cold_graphs[i].exec);
+            g_cold_graphs[i].exec = nullptr;
+        }
+    }
+    g_cold_graph_cnt = 0;
+}
 
 static State g_st;
 static int g_cold_dev = 0;
@@ -2199,9 +2246,16 @@ int fhc_get_device() {
 }
 
 int fhc_init(int max_batch, int embd, int inter, int top_k) {
-    if (fhc::g_st.ready && fhc::g_st.max_batch >= max_batch && fhc::g_st.embd >= embd && fhc::g_st.inter >= inter && fhc::g_st.top_k >= top_k) return 0;
     fhc::ScopedColdDev _dev_guard;
     if (_dev_guard.err != hipSuccess) return (int)_dev_guard.err;
+    if (fhc::g_st.ready && fhc::g_st.stream) {
+        (void)hipStreamSynchronize(fhc::g_st.stream);
+    }
+    fhc::clear_cold_graphs();
+    if (fhc::g_st.ready && fhc::g_st.max_batch >= max_batch && fhc::g_st.embd >= embd && fhc::g_st.inter >= inter && fhc::g_st.top_k >= top_k) {
+        if (fhc::g_st.rx_seq_dev) (void)hipMemset(fhc::g_st.rx_seq_dev, 0, sizeof(uint64_t));
+        return 0;
+    }
     (void)hipSetDeviceFlags(hipDeviceScheduleSpin);
     hipError_t e = hipSuccess;
     if (fhc::g_st.ready) {
@@ -2219,6 +2273,7 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
         if (fhc::g_st.x_f32_c) hipFree(fhc::g_st.x_f32_c);
         if (fhc::g_st.cids_c) hipFree(fhc::g_st.cids_c);
         if (fhc::g_st.cwts_c) hipFree(fhc::g_st.cwts_c);
+        if (fhc::g_st.rx_seq_dev) hipFree(fhc::g_st.rx_seq_dev);
     } else if (!fhc::g_st.stream) {
         e = hipStreamCreateWithFlags(&fhc::g_st.stream, hipStreamNonBlocking);
         if (e != hipSuccess) return (int)e;
@@ -2238,6 +2293,8 @@ int fhc_init(int max_batch, int embd, int inter, int top_k) {
     if ((e = hipMalloc(&fhc::g_st.x_f32_c, (size_t)(max_batch + 2) * embd * sizeof(float))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.cids_c, max_pairs * sizeof(int32_t))) != hipSuccess) return (int)e;
     if ((e = hipMalloc(&fhc::g_st.cwts_c, max_pairs * sizeof(float))) != hipSuccess) return (int)e;
+    if ((e = hipMalloc(&fhc::g_st.rx_seq_dev, sizeof(uint64_t))) != hipSuccess) return (int)e;
+    (void)hipMemset(fhc::g_st.rx_seq_dev, 0, sizeof(uint64_t));
     (void)hipMemset(fhc::g_st.grp, 0, sizeof(fhc::MoeGroupMeta));
     (void)hipMemset(fhc::g_st.qh, 0, max_pairs * (inter >> 5) * sizeof(FcBlockQ8_1));
     (void)hipMemset(fhc::g_st.xsum16, 0, 128 * (inter >> 4) * sizeof(int16_t));
@@ -2478,7 +2535,143 @@ static inline int fhc_stage_sync_check(
 // Launch cold-only MoE on Radeon 8060S asynchronously!
 // Reads qx_hip, cold_ids_hip, cold_wts_hip ZERO-COPY from Strix Halo unified RAM,
 // writes weighted cold expert sum [M, N] FP32 directly into zero-copy out_hip!
-int fhc_moe_cold_run_async(
+static int fhc_launch_cold_m8_body(
+    hipStream_t s,
+    const void* W_gate, int gate_type, size_t grb,
+    const void* W_up,   int up_type,   size_t urb,
+    const void* W_down, int down_type, size_t drb,
+    const void* qx_hip, const int32_t* cold_ids_hip, const float* cold_wts_hip,
+    float* out_hip, uint64_t* rx_seq_hip,
+    int M, int top_k, int n_cold, int max_u, int N, int inter, int K, size_t qx_u32
+) {
+    int rc = 0;
+    const bool use_bf16_splitk2 = (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0);
+    if (use_bf16_splitk2) {
+        fhc::k_moe_build_groups_and_stage_bf16<<<1, 256, 0, s>>>(
+            cold_ids_hip, cold_wts_hip, (const FcBlockQ8_1*)qx_hip,
+            fhc::g_st.cids_c, fhc::g_st.cwts_c, fhc::g_st.x_f32_c,
+            fhc::g_st.grp, M, top_k, K
+        );
+    } else {
+        fhc::k_moe_build_groups_and_stage<<<1, 256, 0, s>>>(
+            cold_ids_hip, cold_wts_hip, (const uint32_t*)qx_hip,
+            fhc::g_st.cids_c, fhc::g_st.cwts_c, (uint32_t*)fhc::g_st.qx_c,
+            fhc::g_st.grp, M, top_k, (int)qx_u32
+        );
+    }
+    if ((rc = fhc_stage_sync_check(s, "verify:build_groups_and_stage", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+    dim3 b_gu(32, 4);
+    dim3 g_gu((inter + 3) / 4, max_u);
+    if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
+        fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q4_K><<<g_gu, b_gu, 0, s>>>(
+            (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+            fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+        );
+    } else if (gate_type == FC_TYPE_Q5_K && up_type == FC_TYPE_Q5_K) {
+        fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q5_K><<<g_gu, b_gu, 0, s>>>(
+            (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+            fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+        );
+    } else if (gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0) {
+        if (K == 2048 && (inter & 1) == 0) {
+            dim3 g_gu_q8(inter / 2, max_u);
+            fhc::k_moe_gate_up_grouped_q8_0_splitk2<<<g_gu_q8, b_gu, 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter
+            );
+        } else {
+            fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q8_0><<<g_gu, b_gu, 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+            );
+        }
+    } else if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16) {
+        if (use_bf16_splitk2) {
+            dim3 g_gu_sk(max_u, inter / 2);
+            fhc::k_moe_gate_up_grouped_bf16_splitk2<<<g_gu_sk, b_gu, 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                (const float4*)fhc::g_st.x_f32_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter
+            );
+        } else if ((K & 255) == 0 && K <= 2560 && (inter & 15) == 0) {
+            dim3 g_gu_v(inter / 16, max_u);
+            fhc::k_moe_gate_up_grouped_bf16_vec<<<g_gu_v, b_gu, 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+            );
+        } else {
+            fhc::k_moe_gate_up_grouped_bf16<<<g_gu, b_gu, 0, s>>>(
+                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
+                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
+            );
+        }
+    } else {
+        return -2;
+    }
+    if ((rc = fhc_stage_sync_check(s, "verify:gate_up_grouped", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+    if (down_type == FC_TYPE_BF16) {
+        dim3 b_dn(32, 4);
+        if (inter == 512 && (N & 15) == 0) {
+            dim3 g_dn(N / 16, max_u);
+            fhc::k_moe_down_grouped_512_bf16_vec<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+            );
+        } else {
+            dim3 g_dn((N + 3) / 4, max_u);
+            fhc::k_moe_down_grouped_bf16<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+            );
+        }
+    } else if (down_type == FC_TYPE_Q8_0 && inter == 512 && (N & 15) == 0) {
+        dim3 b_dn(32, 4);
+        dim3 g_dn(N / 16, max_u);
+        fhc::k_moe_down_grouped_512_q8_0_0lds<<<g_dn, b_dn, 0, s>>>(
+            (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+        );
+    } else {
+        const int nb_i = inter >> 5;
+        fhc::k_quantize_q8_1_xsum16_active<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
+            fhc::g_st.moe_h, fhc::g_st.cids_c, fhc::g_st.qh, fhc::g_st.xsum16, nb_i
+        );
+        if ((rc = fhc_stage_sync_check(s, "verify:quantize_q8_1_active", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+        dim3 b_dn(32, 4);
+        dim3 g_dn(N / 16, max_u);
+        if (down_type == FC_TYPE_Q5_K) {
+            fhc::k_moe_down_grouped_512_q5k_pipe2<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+            );
+        } else if (down_type == FC_TYPE_Q6_K) {
+            fhc::k_moe_down_grouped_512_q6k_pipe2<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.xsum16, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
+            );
+        } else if (down_type == FC_TYPE_Q5_1) {
+            fhc::k_moe_down_grouped_q5_1_pipe2<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+            );
+        } else if (down_type == FC_TYPE_Q8_0) {
+            fhc::k_moe_down_grouped_512_q8_0_pipe2<<<g_dn, b_dn, 0, s>>>(
+                (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
+            );
+        } else {
+            return -3;
+        }
+    }
+    if ((rc = fhc_stage_sync_check(s, "verify:down_grouped_pipe2", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+    fhc::k_reduce_cold_sum<<<dim3((N + 63) / 64, M), 64, 0, s>>>(
+        fhc::g_st.tmp_out, fhc::g_st.cids_c, out_hip, top_k, N
+    );
+    if ((rc = fhc_stage_sync_check(s, "verify:reduce_cold_sum", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+
+    if (rx_seq_hip != nullptr) {
+        fhc::k_signal_rx_seq<<<1, 1, 0, s>>>(rx_seq_hip, fhc::g_st.rx_seq_dev);
+    }
+    return 0;
+}
+
+int fhc_moe_cold_run_async_seq(
     const void* W_gate, int gate_type,
     const void* W_up,   int up_type,
     const void* W_down, int down_type,
@@ -2486,6 +2679,7 @@ int fhc_moe_cold_run_async(
     const int32_t* cold_ids_hip,
     const float* cold_wts_hip,
     float* out_hip,
+    uint64_t* rx_seq_hip,
     int M, int top_k, int n_cold, int N, int inter, int K
 ) {
     fhc::ScopedColdDev _dev_guard;
@@ -2498,131 +2692,63 @@ int fhc_moe_cold_run_async(
     int rc = 0;
 
     if (M <= 8) {
-        const bool use_bf16_splitk2 = (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0);
-        if (use_bf16_splitk2) {
-            // Fused GTT Q8_1 -> L2-cached packed BF16x2 + unique-expert grouping (0 extra launches!)
-            fhc::k_moe_build_groups_and_stage_bf16<<<1, 256, 0, s>>>(
-                cold_ids_hip, cold_wts_hip, (const FcBlockQ8_1*)qx_hip,
-                fhc::g_st.cids_c, fhc::g_st.cwts_c, fhc::g_st.x_f32_c,
-                fhc::g_st.grp, M, top_k, K
-            );
-        } else {
-            // Fused GTT->cached-VRAM staging + unique-expert grouping (0 extra kernel launches!)
-            fhc::k_moe_build_groups_and_stage<<<1, 256, 0, s>>>(
-                cold_ids_hip, cold_wts_hip, (const uint32_t*)qx_hip,
-                fhc::g_st.cids_c, fhc::g_st.cwts_c, (uint32_t*)fhc::g_st.qx_c,
-                fhc::g_st.grp, M, top_k, (int)qx_u32
-            );
+        static int use_cold_graphs = -1;
+        if (use_cold_graphs < 0) {
+            const char* env = std::getenv("FERRENCE_COLD_GRAPHS");
+            use_cold_graphs = (env && env[0] == '0') ? 0 : 1;
         }
-        if ((rc = fhc_stage_sync_check(s, "verify:build_groups_and_stage", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
-
+        if (use_cold_graphs && fhc_debug_sync_level() == 0) {
+            fhc::ColdGraphKey key{W_gate, W_up, W_down, qx_hip, cold_ids_hip, cold_wts_hip, out_hip, rx_seq_hip, M, top_k, N, inter, K};
+            for (int i = 0; i < fhc::g_cold_graph_cnt; ++i) {
+                if (fhc::g_cold_graphs[i].key == key) {
+                    hipError_t e = hipGraphLaunch(fhc::g_cold_graphs[i].exec, s);
+                    if (e != hipSuccess) return (int)e;
+                    if (rx_seq_hip != nullptr) (void)hipStreamQuery(s);
+                    return 0;
+                }
+            }
+            if (fhc::g_cold_graph_cnt < fhc::MAX_COLD_GRAPHS) {
+                int max_u_fixed = M * top_k;
+                if (max_u_fixed > 128) max_u_fixed = 128;
+                max_u_fixed |= 1;
+                hipError_t ce = hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed);
+                if (ce == hipSuccess) {
+                    rc = fhc_launch_cold_m8_body(
+                        s, W_gate, gate_type, grb, W_up, up_type, urb, W_down, down_type, drb,
+                        qx_hip, cold_ids_hip, cold_wts_hip, out_hip, rx_seq_hip,
+                        M, top_k, max_u_fixed, max_u_fixed, N, inter, K, qx_u32
+                    );
+                    hipGraph_t gr = nullptr;
+                    hipError_t ee = hipStreamEndCapture(s, &gr);
+                    if (rc == 0 && ee == hipSuccess && gr != nullptr) {
+                        hipGraphExec_t exec = nullptr;
+                        hipError_t ie = hipGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+                        (void)hipGraphDestroy(gr);
+                        if (ie == hipSuccess && exec != nullptr) {
+                            fhc::g_cold_graphs[fhc::g_cold_graph_cnt++] = {key, exec};
+                            hipError_t le = hipGraphLaunch(exec, s);
+                            if (le != hipSuccess) return (int)le;
+                            if (rx_seq_hip != nullptr) (void)hipStreamQuery(s);
+                            return 0;
+                        }
+                    } else if (gr != nullptr) {
+                        (void)hipGraphDestroy(gr);
+                    }
+                    if (rc != 0) return rc;
+                }
+            }
+        }
         int max_u = (n_cold > 0) ? n_cold : (M * top_k);
         if (max_u > 128) max_u = 128;
-        max_u |= 1; // Dodge gfx1201 65,536-thread cliff when n_cold%4==0 or even (kernels guard u>=n_unique)
-        dim3 b_gu(32, 4);
-        dim3 g_gu((inter + 3) / 4, max_u);
-        if (gate_type == FC_TYPE_Q4_K && up_type == FC_TYPE_Q4_K) {
-            fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q4_K><<<g_gu, b_gu, 0, s>>>(
-                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
-            );
-        } else if (gate_type == FC_TYPE_Q5_K && up_type == FC_TYPE_Q5_K) {
-            fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q5_K><<<g_gu, b_gu, 0, s>>>(
-                (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
-            );
-        } else if (gate_type == FC_TYPE_Q8_0 && up_type == FC_TYPE_Q8_0) {
-            if (K == 2048 && (inter & 1) == 0) {
-                dim3 g_gu_q8(inter / 2, max_u);
-                fhc::k_moe_gate_up_grouped_q8_0_splitk2<<<g_gu_q8, b_gu, 0, s>>>(
-                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter
-                );
-            } else {
-                fhc::k_moe_gate_up_grouped_dp4a<FC_TYPE_Q8_0><<<g_gu, b_gu, 0, s>>>(
-                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
-                );
-            }
-        } else if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16) {
-            if (use_bf16_splitk2) {
-                dim3 g_gu_sk(max_u, inter / 2);
-                fhc::k_moe_gate_up_grouped_bf16_splitk2<<<g_gu_sk, b_gu, 0, s>>>(
-                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                    (const float4*)fhc::g_st.x_f32_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter
-                );
-            } else if ((K & 255) == 0 && K <= 2560 && (inter & 15) == 0) {
-                dim3 g_gu_v(inter / 16, max_u);
-                fhc::k_moe_gate_up_grouped_bf16_vec<<<g_gu_v, b_gu, 0, s>>>(
-                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
-                );
-            } else {
-                fhc::k_moe_gate_up_grouped_bf16<<<g_gu, b_gu, 0, s>>>(
-                    (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb,
-                    fhc::g_st.qx_c, fhc::g_st.grp, fhc::g_st.moe_h, top_k, inter, K
-                );
-            }
-        } else {
-            return -2;
-        }
-        if ((rc = fhc_stage_sync_check(s, "verify:gate_up_grouped", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
-
-        if (down_type == FC_TYPE_BF16) {
-            dim3 b_dn(32, 4);
-            if (inter == 512 && (N & 15) == 0) {
-                dim3 g_dn(N / 16, max_u);
-                fhc::k_moe_down_grouped_512_bf16_vec<<<g_dn, b_dn, 0, s>>>(
-                    (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
-                );
-            } else {
-                dim3 g_dn((N + 3) / 4, max_u);
-                fhc::k_moe_down_grouped_bf16<<<g_dn, b_dn, 0, s>>>(
-                    (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
-                );
-            }
-        } else if (down_type == FC_TYPE_Q8_0 && inter == 512 && (N & 15) == 0) {
-            // 0-LDS exact-FP32 Q8_0 down (skips k_quantize_q8_1_xsum16_active completely -> 40 fewer launches/step!)
-            dim3 b_dn(32, 4);
-            dim3 g_dn(N / 16, max_u);
-            fhc::k_moe_down_grouped_512_q8_0_0lds<<<g_dn, b_dn, 0, s>>>(
-                (const uint8_t*)W_down, drb, fhc::g_st.moe_h, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
-            );
-        } else {
-            const int nb_i = inter >> 5;
-            fhc::k_quantize_q8_1_xsum16_active<<<dim3((nb_i + 3) / 4, M * top_k), dim3(32, 4), 0, s>>>(
-                fhc::g_st.moe_h, fhc::g_st.cids_c, fhc::g_st.qh, fhc::g_st.xsum16, nb_i
-            );
-            if ((rc = fhc_stage_sync_check(s, "verify:quantize_q8_1_active", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
-
-            dim3 b_dn(32, 4);
-            dim3 g_dn(N / 16, max_u);
-            if (down_type == FC_TYPE_Q5_K) {
-                fhc::k_moe_down_grouped_512_q5k_pipe2<<<g_dn, b_dn, 0, s>>>(
-                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
-                );
-            } else if (down_type == FC_TYPE_Q6_K) {
-                fhc::k_moe_down_grouped_512_q6k_pipe2<<<g_dn, b_dn, 0, s>>>(
-                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.xsum16, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N
-                );
-            } else if (down_type == FC_TYPE_Q5_1) {
-                fhc::k_moe_down_grouped_q5_1_pipe2<<<g_dn, b_dn, 0, s>>>(
-                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
-                );
-            } else if (down_type == FC_TYPE_Q8_0) {
-                fhc::k_moe_down_grouped_512_q8_0_pipe2<<<g_dn, b_dn, 0, s>>>(
-                    (const uint8_t*)W_down, drb, fhc::g_st.qh, fhc::g_st.cwts_c, fhc::g_st.grp, fhc::g_st.tmp_out, top_k, N, inter
-                );
-            } else {
-                return -3;
-            }
-        }
-        if ((rc = fhc_stage_sync_check(s, "verify:down_grouped_pipe2", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
-
-        fhc::k_reduce_cold_sum<<<dim3((N + 63) / 64, M), 64, 0, s>>>(
-            fhc::g_st.tmp_out, fhc::g_st.cids_c, out_hip, top_k, N
+        max_u |= 1;
+        rc = fhc_launch_cold_m8_body(
+            s, W_gate, gate_type, grb, W_up, up_type, urb, W_down, down_type, drb,
+            qx_hip, cold_ids_hip, cold_wts_hip, out_hip, rx_seq_hip,
+            M, top_k, n_cold, max_u, N, inter, K, qx_u32
         );
-        if ((rc = fhc_stage_sync_check(s, "verify:reduce_cold_sum", M, top_k, n_cold, gate_type, up_type, down_type)) != 0) return rc;
+        if (rc != 0) return rc;
+        if (rx_seq_hip != nullptr) (void)hipStreamQuery(s);
+        return (int)hipGetLastError();
     } else {
         const bool use_bf16_pf_sk2 = (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && down_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0);
         if (use_bf16_pf_sk2) {
@@ -2754,6 +2880,23 @@ int fhc_moe_cold_run_async(
     return (int)hipGetLastError();
 }
 
+int fhc_moe_cold_run_async(
+    const void* W_gate, int gate_type,
+    const void* W_up,   int up_type,
+    const void* W_down, int down_type,
+    const void* qx_hip,
+    const int32_t* cold_ids_hip,
+    const float* cold_wts_hip,
+    float* out_hip,
+    int M, int top_k, int n_cold, int N, int inter, int K
+) {
+    return fhc_moe_cold_run_async_seq(
+        W_gate, gate_type, W_up, up_type, W_down, down_type,
+        qx_hip, cold_ids_hip, cold_wts_hip, out_hip, nullptr,
+        M, top_k, n_cold, N, inter, K
+    );
+}
+
 int fhc_sync() {
     if (!fhc::g_st.ready) return 0;
     fhc::ScopedColdDev _dev_guard;
@@ -2787,6 +2930,8 @@ int fhc_release_scratch() {
         if (fhc::g_st.x_f32_c) { hipFree(fhc::g_st.x_f32_c); fhc::g_st.x_f32_c = nullptr; }
         if (fhc::g_st.cids_c) { hipFree(fhc::g_st.cids_c); fhc::g_st.cids_c = nullptr; }
         if (fhc::g_st.cwts_c) { hipFree(fhc::g_st.cwts_c); fhc::g_st.cwts_c = nullptr; }
+        if (fhc::g_st.rx_seq_dev) { hipFree(fhc::g_st.rx_seq_dev); fhc::g_st.rx_seq_dev = nullptr; }
+        fhc::clear_cold_graphs();
         fhc::g_st.max_batch = 0;
         fhc::g_st.embd = 0;
         fhc::g_st.inter = 0;

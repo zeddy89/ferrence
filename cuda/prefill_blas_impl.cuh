@@ -1380,7 +1380,11 @@ int fc_blas_gemm(
 
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     // Zero-Tensile native GFX11/GFX12 FP16 WMMA GEMM (runs on pure ROCm 10.2 with no hipblaslt/rocblas .dat dependency!)
-    if (K >= 16) {
+    if (M >= 32 && N >= 64 && K >= 16) {
+        k_hip_wmma_dense_f16_64x64<<<dim3((M + 63) / 64, (N + 63) / 64), dim3(32, 4), 0, s>>>(
+            w_ptr, ws.x_f16, y, M, N, K
+        );
+    } else if (K >= 16) {
         k_hip_wmma_dense_f16<<<dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4), 0, s>>>(
             w_ptr, ws.x_f16, y, M, N, K
         );

@@ -436,20 +436,22 @@ impl LoadedModel {
         };
 
         #[cfg(feature = "hybrid_runtime")]
-        if let Some(ref hc0) = self.eng.weights.layers.first().and_then(|l| l.hybrid_cold.as_ref()) {
-            let nh = hc0.n_hot;
-            let nc = hc0.n_cold;
+        if self.eng.weights.layers.iter().any(|l| l.hybrid_cold.is_some()) {
+            let hot_tot: usize = self.eng.weights.layers.iter().filter_map(|l| l.hybrid_cold.as_ref()).map(|x| x.n_hot).sum();
+            let cold_tot: usize = self.eng.weights.layers.iter().filter_map(|l| l.hybrid_cold.as_ref()).map(|x| x.n_cold).sum();
+            let nh = (hot_tot + n_layers / 2) / n_layers.max(1);
+            let nc = n_exp.saturating_sub(nh);
             let is_prof = self.eng.hybrid.as_ref().map_or(false, |b| b.live_profile_path.is_some());
             meta = HybridTimingSnapshot {
                 is_hybrid: true,
                 experts_per_layer: n_exp,
                 hot_per_layer: nh,
                 cold_per_layer: nc,
-                hot_experts_total: n_layers * nh,
-                cold_experts_total: n_layers * nc,
+                hot_experts_total: hot_tot,
+                cold_experts_total: cold_tot,
                 total_experts: n_layers * n_exp,
-                hot_hit_pct: 100.0 * (nh as f64) / (n_exp.max(1) as f64),
-                cold_hit_pct: 100.0 * (nc as f64) / (n_exp.max(1) as f64),
+                hot_hit_pct: 100.0 * (hot_tot as f64) / ((n_layers * n_exp).max(1) as f64),
+                cold_hit_pct: 100.0 * (cold_tot as f64) / ((n_layers * n_exp).max(1) as f64),
                 zero_cold_pct: 0.0,
                 ev_tx_ms: 0.0,
                 hip_cold_ms: 0.0,

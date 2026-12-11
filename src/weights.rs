@@ -386,6 +386,7 @@ impl ModelWeights {
         let mut qsa_layers = 0usize;
         let mut qsa_w_bytes = 0usize;
         let mut total_routed_bytes = 0usize;
+        let mut layer_slot_bytes: Vec<usize> = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             let p = format!("blk.{il}");
             let mut load_t = |suffix: &str| -> Result<GpuTensor> {
@@ -478,10 +479,13 @@ impl ModelWeights {
 
             drop(load_t);
             cuda_dense_bytes += extra_dense_bytes;
+            let mut layer_routed: usize = 0;
             for sfx in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
                 let (_, sl) = gguf.tensor_bytes(&format!("{p}.{sfx}"))?;
-                total_routed_bytes += sl.len();
+                layer_routed += sl.len();
             }
+            total_routed_bytes += layer_routed;
+            layer_slot_bytes.push((layer_routed / hp.n_expert).max(1));
 
             partial_layers.push((
                 hc_attn_norm, hc_attn_down_inject, hc_attn_inject, hc_attn_up,
@@ -497,9 +501,11 @@ impl ModelWeights {
         let output = GpuTensor::load(gguf, "output.weight", dev)?;
         cuda_dense_bytes += output_hc_norm.buf.bytes + output_hc_down.buf.bytes + output_hc_up.buf.bytes + output.buf.bytes;
 
-        // Compute exact hot-expert budget from live free RTX 4080 VRAM!
-        let n_hot = if hot_experts_req > 0 {
-            hot_experts_req.min(hp.n_expert)
+        // Compute exact hot-expert budget from live free hot-GPU VRAM!
+        let (n_hot, avail_hot_bytes) = if hot_experts_req > 0 {
+            let nh = hot_experts_req.min(hp.n_expert);
+            let b: usize = layer_slot_bytes.iter().map(|&sb| sb * nh).sum();
+            (nh, b)
         } else {
             let mut free_b = 0usize;
             let mut total_b = 0usize;
@@ -530,31 +536,60 @@ impl ModelWeights {
             let reserve = (base_res + extra_mb) * 1024 * 1024;
             let avail = free_b.saturating_sub(kv_total + reserve + if tok_embd_req_vram { tok_embd_bytes_est } else { 0 });
             let bytes_per_slot = (total_routed_bytes / hp.n_expert).max(1);
-            (avail / bytes_per_slot).min(hp.n_expert)
+            ((avail / bytes_per_slot).min(hp.n_expert), avail)
         };
 
         let mut loaded_live_profile = false;
+        let mut layer_hot_obs: Option<Vec<(usize, f64)>> = None;
         let profile_orders = if let Some(pp) = profile_path {
             let live_p = crate::hybrid::live_profile_path_for(pp);
             if live_p.exists() {
-                match crate::hybrid::load_expert_profile(&live_p, hp.n_layer, hp.n_expert) {
-                    Ok(orders) => {
+                match crate::hybrid::load_expert_profile_with_obs(&live_p, hp.n_layer, hp.n_expert) {
+                    Ok((orders, obs)) => {
                         loaded_live_profile = true;
+                        layer_hot_obs = obs;
                         Some(orders)
                     }
                     Err(e) => {
                         eprintln!("[Hybrid] Ignoring unreadable live profile {}: {e}", live_p.display());
-                        Some(crate::hybrid::load_expert_profile(pp, hp.n_layer, hp.n_expert)?)
+                        let (orders, obs) = crate::hybrid::load_expert_profile_with_obs(pp, hp.n_layer, hp.n_expert)?;
+                        layer_hot_obs = obs;
+                        Some(orders)
                     }
                 }
             } else {
-                Some(crate::hybrid::load_expert_profile(pp, hp.n_layer, hp.n_expert)?)
+                let (orders, obs) = crate::hybrid::load_expert_profile_with_obs(pp, hp.n_layer, hp.n_expert)?;
+                layer_hot_obs = obs;
+                Some(orders)
             }
         } else {
             None
         };
 
         let all_hot = n_hot >= hp.n_expert;
+        let var_nhot_opt_in = std::env::var("FERRENCE_VAR_NHOT").map_or(false, |v| v == "1");
+        let n_hot_per_layer: Vec<usize> = if !all_hot && hot_experts_req == 0 && var_nhot_opt_in {
+            if let Some(ref obs) = layer_hot_obs {
+                if let Some(var_nh) = crate::hybrid::compute_variable_layer_nhot(
+                    n_hot, hp.n_expert, avail_hot_bytes, &layer_slot_bytes, obs,
+                ) {
+                    let mn = *var_nh.iter().min().unwrap_or(&n_hot);
+                    let mx = *var_nh.iter().max().unwrap_or(&n_hot);
+                    let avg = var_nh.iter().sum::<usize>() as f64 / var_nh.len().max(1) as f64;
+                    println!(
+                        "[Hybrid] Per-layer variable hot budget active: min={mn} max={mx} avg={avg:.1}/{0} (flat={n_hot})",
+                        hp.n_expert
+                    );
+                    var_nh
+                } else {
+                    vec![n_hot; hp.n_layer]
+                }
+            } else {
+                vec![n_hot; hp.n_layer]
+            }
+        } else {
+            vec![n_hot; hp.n_layer]
+        };
         let mut tok_fits = false;
         if all_hot {
             let mut free_now = 0usize; let mut tot_now = 0usize;
@@ -599,7 +634,7 @@ impl ModelWeights {
             } else {
                 let order_ref = profile_orders.as_ref().map(|v| v[il].as_slice());
                 let (g, u, d, cold) = crate::hybrid::split_and_upload_layer_experts(
-                    gguf, il, hp.n_expert, n_hot, order_ref, dev, enable_profile,
+                    gguf, il, hp.n_expert, n_hot_per_layer[il], order_ref, dev, enable_profile,
                 )?;
                 hot_exp_bytes += g.buf.bytes + u.buf.bytes + d.buf.bytes;
                 cold_exp_bytes += cold.gate_exps.bytes + cold.up_exps.bytes + cold.down_exps.bytes;
