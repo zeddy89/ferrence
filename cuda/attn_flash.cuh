@@ -26,6 +26,91 @@ struct alignas(16) FcKvRowQ8 {
 
 static_assert(sizeof(FcKvRowQ8) == 272, "FcKvRowQ8 must be 272 bytes");
 
+// ======================== TIERED VRAM + ZERO-COPY HOST-RAM KV SPILL ========================
+// Positions 0..vram_ctx-1 reside in GPU VRAM; positions >= vram_ctx spill transparently into
+// zero-copy host RAM (`spill_ptr`). Host resolves `(k_spill, v_spill, vram_ctx)` in O(1) when
+// disabled (or ~20 pointer compares when 1M spill is active) and passes `FcKvSpillArg` directly
+// by value in kernel arguments — zero __constant__/hipMemcpyToSymbol, 100% Static Graph & libhrx safe.
+struct FcKvSpillSlot {
+    const void* vram_ptr;
+    void*       spill_ptr;
+};
+struct FcKvSpillArg {
+    void* k_spill;
+    void* v_spill;
+    int   vram_ctx;
+    int   _pad;
+};
+static constexpr int FC_KV_SPILL_MAX = 128;
+struct FcKvSpillHostTable {
+    int count;
+    int vram_ctx;
+    FcKvSpillSlot slots[FC_KV_SPILL_MAX];
+};
+static FcKvSpillHostTable g_kv_spill_host[8] = {};
+static int g_kv_spill_any = 0;
+
+static inline FcKvSpillArg fc_kv_lookup_host(const void* k_vram, const void* v_vram) {
+    FcKvSpillArg out = { nullptr, nullptr, 0, 0 };
+    if (!g_kv_spill_any) return out;
+    for (int d = 0; d < 8; ++d) {
+        const FcKvSpillHostTable& tbl = g_kv_spill_host[d];
+        if (tbl.count <= 0) continue;
+        for (int i = 0; i < tbl.count; ++i) {
+            if (tbl.slots[i].vram_ptr == k_vram) out.k_spill = tbl.slots[i].spill_ptr;
+            if (tbl.slots[i].vram_ptr == v_vram) out.v_spill = tbl.slots[i].spill_ptr;
+        }
+        if (out.k_spill != nullptr || out.v_spill != nullptr) {
+            out.vram_ctx = tbl.vram_ctx;
+            return out;
+        }
+    }
+    return out;
+}
+
+template<typename T>
+static __device__ __forceinline__ const T* fc_kv_row_const(
+    const T* vram, const T* spill, int vctx, int pos, int n_head_kv, int kh, size_t elems_per_head
+) {
+    if (spill != nullptr && pos >= vctx) {
+        return spill + ((size_t)(pos - vctx) * n_head_kv + kh) * elems_per_head;
+    }
+    return vram + ((size_t)pos * n_head_kv + kh) * elems_per_head;
+}
+
+template<typename T>
+static __device__ __forceinline__ T* fc_kv_row_mut(
+    T* vram, T* spill, int vctx, int pos, int n_head_kv, int kh, size_t elems_per_head
+) {
+    if (spill != nullptr && pos >= vctx) {
+        return spill + ((size_t)(pos - vctx) * n_head_kv + kh) * elems_per_head;
+    }
+    return vram + ((size_t)pos * n_head_kv + kh) * elems_per_head;
+}
+
+extern "C" int fc_kv_spill_register(
+    int dev,
+    const void* const* vram_ptrs,
+    void* const* spill_ptrs,
+    int count,
+    int vram_ctx
+) {
+    if (dev < 0 || dev >= 8 || count < 0 || count > FC_KV_SPILL_MAX) return -1;
+    FcKvSpillHostTable& tbl = g_kv_spill_host[dev];
+    tbl.count = count;
+    tbl.vram_ctx = (count > 0) ? vram_ctx : 0;
+    for (int i = 0; i < count; ++i) {
+        tbl.slots[i].vram_ptr  = vram_ptrs[i];
+        tbl.slots[i].spill_ptr = spill_ptrs[i];
+    }
+    int any = 0;
+    for (int d = 0; d < 8; ++d) {
+        if (g_kv_spill_host[d].count > 0) { any = 1; break; }
+    }
+    g_kv_spill_any = any;
+    return 0;
+}
+
 static float* g_attn_part_m[8] = { nullptr };
 static float* g_attn_part_l[8] = { nullptr };
 static float* g_attn_part_o[8] = { nullptr };
@@ -77,7 +162,8 @@ __global__ void k_attn_prep_qk_store_kv_q8(
     FcKvRowQ8* __restrict__ v_cache_q8,
     int pos_start_imm, const int32_t* __restrict__ d_pos,
     int n_head, int n_head_kv, int head_dim,
-    int rope_dim, float rope_base, float eps
+    int rope_dim, float rope_base, float eps,
+    FcKvSpillArg sp
 ) {
     const int bidx = blockIdx.x;
     const int tok  = blockIdx.y;
@@ -134,8 +220,8 @@ __global__ void k_attn_prep_qk_store_kv_q8(
         const int lane = tid & 31;
         const float* k_src = k_in + ((size_t)tok * n_head_kv + kh) * head_dim;
         const float* v_src = v_in + ((size_t)tok * n_head_kv + kh) * head_dim;
-        FcKvRowQ8* k_dst = k_cache_q8 + ((size_t)pos * n_head_kv + kh);
-        FcKvRowQ8* v_dst = v_cache_q8 + ((size_t)pos * n_head_kv + kh);
+        FcKvRowQ8* k_dst = fc_kv_row_mut(k_cache_q8, (FcKvRowQ8*)sp.k_spill, sp.vram_ctx, pos, n_head_kv, kh, 1);
+        FcKvRowQ8* v_dst = fc_kv_row_mut(v_cache_q8, (FcKvRowQ8*)sp.v_spill, sp.vram_ctx, pos, n_head_kv, kh, 1);
 
         float ss = 0.0f;
         for (int i = tid; i < head_dim; i += blockDim.x) {
@@ -212,7 +298,8 @@ __global__ void k_attn_prep_qk_store_kv_mrope_q8(
     const int32_t* __restrict__ mrope_tyx,
     int sect_h, int sect_w,
     int n_head, int n_head_kv, int head_dim,
-    int rope_dim, float rope_base, float eps
+    int rope_dim, float rope_base, float eps,
+    FcKvSpillArg sp
 ) {
     const int bidx = blockIdx.x;
     const int tok  = blockIdx.y;
@@ -274,8 +361,8 @@ __global__ void k_attn_prep_qk_store_kv_mrope_q8(
         const int lane = tid & 31;
         const float* k_src = k_in + ((size_t)tok * n_head_kv + kh) * head_dim;
         const float* v_src = v_in + ((size_t)tok * n_head_kv + kh) * head_dim;
-        FcKvRowQ8* k_dst = k_cache_q8 + ((size_t)pos * n_head_kv + kh);
-        FcKvRowQ8* v_dst = v_cache_q8 + ((size_t)pos * n_head_kv + kh);
+        FcKvRowQ8* k_dst = fc_kv_row_mut(k_cache_q8, (FcKvRowQ8*)sp.k_spill, sp.vram_ctx, pos, n_head_kv, kh, 1);
+        FcKvRowQ8* v_dst = fc_kv_row_mut(v_cache_q8, (FcKvRowQ8*)sp.v_spill, sp.vram_ctx, pos, n_head_kv, kh, 1);
 
         float ss = 0.0f;
         for (int i = tid; i < head_dim; i += blockDim.x) {
@@ -346,7 +433,7 @@ __global__ void k_attn_gqa_splitk_p1(
     float* __restrict__ part_l,
     float* __restrict__ part_o,
     int pos_start_imm, const int32_t* __restrict__ d_pos,
-    int n_head, int n_head_kv, int qsa_dense_cutoff_blocks = 0
+    int n_head, int n_head_kv, FcKvSpillArg sp, int qsa_dense_cutoff_blocks = 0
 ) {
     constexpr int BK = 8;
     const int gqa      = n_head / n_head_kv;
@@ -409,10 +496,17 @@ __global__ void k_attn_gqa_splitk_p1(
     __shared__ float s_kd[BK][8];
     __shared__ float s_vd[BK][8];
 
+    const int kv_vctx = sp.vram_ctx;
+    const void* k_spill_raw = sp.k_spill;
+    const void* v_spill_raw = sp.v_spill;
     const __half* kc_f16 = (const __half*)k_cache;
     const __half* vc_f16 = (const __half*)v_cache;
+    const __half* kc_f16_sp = (const __half*)k_spill_raw;
+    const __half* vc_f16_sp = (const __half*)v_spill_raw;
     const FcKvRowQ8* kc_q8 = (const FcKvRowQ8*)k_cache;
     const FcKvRowQ8* vc_q8 = (const FcKvRowQ8*)v_cache;
+    const FcKvRowQ8* kc_q8_sp = (const FcKvRowQ8*)k_spill_raw;
+    const FcKvRowQ8* vc_q8_sp = (const FcKvRowQ8*)v_spill_raw;
 
     // 1. Fast branchless prefix loop: all t < min(t_end, pos_start) are valid for ALL tm in 0..TM-1!
     const int prefix_end = (t_end < pos_start) ? t_end : pos_start;
@@ -420,13 +514,13 @@ __global__ void k_attn_gqa_splitk_p1(
         const int t_load = t_base + wid;
         if (wid < BK && t_load < prefix_end) {
             if (!KV_Q8) {
-                const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
-                const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
+                const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
+                const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
                 s_k_f16[wid][lane] = kp[lane];
                 s_v_f16[wid][lane] = vp[lane];
             } else {
-                const FcKvRowQ8* kr = kc_q8 + ((size_t)t_load * n_head_kv + kv_h);
-                const FcKvRowQ8* vr = vc_q8 + ((size_t)t_load * n_head_kv + kv_h);
+                const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
+                const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
                 const uint2 kq2 = *(const uint2*)(kr->q + lane * 8);
                 const uint2 vq2 = *(const uint2*)(vr->q + lane * 8);
                 s_k_f16[wid][lane] = make_uint4(kq2.x, kq2.y, vq2.x, vq2.y);
@@ -535,13 +629,13 @@ __global__ void k_attn_gqa_splitk_p1(
         if (wid < BK && wid < n_tail) {
             const int t_load = tail_start + wid;
             if (!KV_Q8) {
-                const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
-                const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
+                const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
+                const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
                 s_k_f16[wid][lane] = kp[lane];
                 s_v_f16[wid][lane] = vp[lane];
             } else {
-                const FcKvRowQ8* kr = kc_q8 + ((size_t)t_load * n_head_kv + kv_h);
-                const FcKvRowQ8* vr = vc_q8 + ((size_t)t_load * n_head_kv + kv_h);
+                const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
+                const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
                 const uint2 kq2 = *(const uint2*)(kr->q + lane * 8);
                 const uint2 vq2 = *(const uint2*)(vr->q + lane * 8);
                 s_k_f16[wid][lane] = make_uint4(kq2.x, kq2.y, vq2.x, vq2.y);
@@ -773,7 +867,7 @@ __global__ void k_attn_gqa_prefill_p1(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     float* __restrict__ part_o,
-    int M, int pos_start, int n_splits, int n_head, int n_head_kv
+    int M, int pos_start, int n_splits, int n_head, int n_head_kv, FcKvSpillArg sp
 ) {
     constexpr int TM_W = FC_PREFILL_TM_W;
     constexpr int BLK_M = 2 * TM_W;
@@ -833,10 +927,17 @@ __global__ void k_attn_gqa_prefill_p1(
     __shared__ float s_kd[BK][8];
     __shared__ float s_vd[BK][8];
 
+    const int kv_vctx = sp.vram_ctx;
+    const void* k_spill_raw = sp.k_spill;
+    const void* v_spill_raw = sp.v_spill;
     const __half* kc_f16 = (const __half*)k_cache;
     const __half* vc_f16 = (const __half*)v_cache;
+    const __half* kc_f16_sp = (const __half*)k_spill_raw;
+    const __half* vc_f16_sp = (const __half*)v_spill_raw;
     const FcKvRowQ8* kc_q8 = (const FcKvRowQ8*)k_cache;
     const FcKvRowQ8* vc_q8 = (const FcKvRowQ8*)v_cache;
+    const FcKvRowQ8* kc_q8_sp = (const FcKvRowQ8*)k_spill_raw;
+    const FcKvRowQ8* vc_q8_sp = (const FcKvRowQ8*)v_spill_raw;
 
     // 1. Fast branchless prefix loop: all t < min(t_end, pos_start + blk_tok_base) are valid for EVERY token in block!
     const int prefix_limit = pos_start + blk_tok_base;
@@ -845,13 +946,13 @@ __global__ void k_attn_gqa_prefill_p1(
         const int t_load = t_base + wid;
         if (wid < BK && t_load < prefix_end) {
             if (!KV_Q8) {
-                const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
-                const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
+                const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
+                const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
                 s_k_f16[wid][lane] = kp[lane];
                 s_v_f16[wid][lane] = vp[lane];
             } else {
-                const FcKvRowQ8* kr = kc_q8 + ((size_t)t_load * n_head_kv + kv_h);
-                const FcKvRowQ8* vr = vc_q8 + ((size_t)t_load * n_head_kv + kv_h);
+                const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
+                const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
                 const uint2 kq2 = *(const uint2*)(kr->q + lane * 8);
                 const uint2 vq2 = *(const uint2*)(vr->q + lane * 8);
                 s_k_f16[wid][lane] = make_uint4(kq2.x, kq2.y, vq2.x, vq2.y);
@@ -909,13 +1010,13 @@ __global__ void k_attn_gqa_prefill_p1(
         if (wid < BK && wid < n_tail) {
             const int t_load = tail_start + wid;
             if (!KV_Q8) {
-                const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
-                const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
+                const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
+                const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
                 s_k_f16[wid][lane] = kp[lane];
                 s_v_f16[wid][lane] = vp[lane];
             } else {
-                const FcKvRowQ8* kr = kc_q8 + ((size_t)t_load * n_head_kv + kv_h);
-                const FcKvRowQ8* vr = vc_q8 + ((size_t)t_load * n_head_kv + kv_h);
+                const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
+                const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
                 const uint2 kq2 = *(const uint2*)(kr->q + lane * 8);
                 const uint2 vq2 = *(const uint2*)(vr->q + lane * 8);
                 s_k_f16[wid][lane] = make_uint4(kq2.x, kq2.y, vq2.x, vq2.y);
@@ -1076,7 +1177,7 @@ __global__ __launch_bounds__(256, 2) void k_attn_gqa_prefill_tc_p1(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     float* __restrict__ part_o,
-    int M, int pos_start, int n_splits, int n_head, int n_head_kv
+    int M, int pos_start, int n_splits, int n_head, int n_head_kv, FcKvSpillArg sp
 ) {
     const int gqa      = n_head / n_head_kv;
     const int g_groups = gqa >> 2;
@@ -1134,10 +1235,17 @@ __global__ __launch_bounds__(256, 2) void k_attn_gqa_prefill_tc_p1(
     __shared__ float    s_sc0[4][16][16];
     __shared__ float    s_sc1[4][16][16];
 
+    const int kv_vctx = sp.vram_ctx;
+    const void* k_spill_raw = sp.k_spill;
+    const void* v_spill_raw = sp.v_spill;
     const __half* kc_f16 = (const __half*)k_cache;
     const __half* vc_f16 = (const __half*)v_cache;
+    const __half* kc_f16_sp = (const __half*)k_spill_raw;
+    const __half* vc_f16_sp = (const __half*)v_spill_raw;
     const FcKvRowQ8* kc_q8 = (const FcKvRowQ8*)k_cache;
     const FcKvRowQ8* vc_q8 = (const FcKvRowQ8*)v_cache;
+    const FcKvRowQ8* kc_q8_sp = (const FcKvRowQ8*)k_spill_raw;
+    const FcKvRowQ8* vc_q8_sp = (const FcKvRowQ8*)v_spill_raw;
 
     const int q_pos0 = pos_start + tok0;
     const int q_pos1 = pos_start + tok1;
@@ -1149,16 +1257,16 @@ __global__ __launch_bounds__(256, 2) void k_attn_gqa_prefill_tc_p1(
             const int t_load = t_base + r;
             if (t_load < t_end) {
                 if constexpr (!KV_Q8) {
-                    const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
-                    const __half* vp = vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256 + lane * 8;
+                    const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
+                    const __half* vp = fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256) + lane * 8;
                     const uint4 k4 = kp[lane];
                     s_k[r][lane * 4 + 0] = k4.x; s_k[r][lane * 4 + 1] = k4.y;
                     s_k[r][lane * 4 + 2] = k4.z; s_k[r][lane * 4 + 3] = k4.w;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) s_v[lane * 8 + j][r] = vp[j];
                 } else {
-                    const FcKvRowQ8* kr = kc_q8 + ((size_t)t_load * n_head_kv + kv_h);
-                    const FcKvRowQ8* vr = vc_q8 + ((size_t)t_load * n_head_kv + kv_h);
+                    const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
+                    const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
                     const float kd = __half2float(kr->d[lane >> 2]);
                     const float vd = __half2float(vr->d[lane >> 2]);
                     const uint2 kq2 = *(const uint2*)(kr->q + lane * 8);
@@ -1328,17 +1436,18 @@ static inline int fc_launch_attn_decode_flash(
     if (!g_attn_part_m[dev]) fc_init_attn_splitk_scratch_dev(dev);
     const int gqa = n_head / n_head_kv;
     const int g_blocks = (gqa + 7) >> 3;
+    const FcKvSpillArg sp = fc_kv_lookup_host(k_cache, v_cache);
     dim3 g1(n_head_kv * g_blocks, FC_ATTN_NS_MAX);
     dim3 b1(32, 8);
     switch (M) {
-        case 1: k_attn_gqa_splitk_p1<1, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
-        case 2: k_attn_gqa_splitk_p1<2, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
-        case 3: k_attn_gqa_splitk_p1<3, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
-        case 4: k_attn_gqa_splitk_p1<4, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
-        case 5: k_attn_gqa_splitk_p1<5, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
-        case 6: k_attn_gqa_splitk_p1<6, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
-        case 7: k_attn_gqa_splitk_p1<7, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
-        case 8: k_attn_gqa_splitk_p1<8, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv); break;
+        case 1: k_attn_gqa_splitk_p1<1, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
+        case 2: k_attn_gqa_splitk_p1<2, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
+        case 3: k_attn_gqa_splitk_p1<3, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
+        case 4: k_attn_gqa_splitk_p1<4, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
+        case 5: k_attn_gqa_splitk_p1<5, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
+        case 6: k_attn_gqa_splitk_p1<6, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
+        case 7: k_attn_gqa_splitk_p1<7, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
+        case 8: k_attn_gqa_splitk_p1<8, USE_DPOS, KV_Q8><<<g1, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp); break;
         default: return -1;
     }
     dim3 g2(n_head, M);
@@ -1356,6 +1465,7 @@ static inline int fc_launch_attn_prefill_flash(
     void* out_ptr, int M, int pos_start,
     int n_head, int n_head_kv, cudaStream_t stream
 ) {
+    const FcKvSpillArg sp = fc_kv_lookup_host(k_cache, v_cache);
 #ifndef __HIP_PLATFORM_AMD__
     if (!OUT_Q8_1 && M >= 16 && (n_head % (n_head_kv * 4)) == 0) {
         const int g_groups = (n_head / n_head_kv) >> 2;
@@ -1372,7 +1482,7 @@ static inline int fc_launch_attn_prefill_flash(
         if (n_splits == 1) {
             k_attn_gqa_prefill_tc_p1<KV_Q8, true><<<g1, b1, 0, stream>>>(
                 q, gate, k_cache, v_cache, (float*)out_ptr, nullptr, nullptr, nullptr,
-                M, pos_start, 1, n_head, n_head_kv
+                M, pos_start, 1, n_head, n_head_kv, sp
             );
         } else {
             int dev = 0; cudaGetDevice(&dev);
@@ -1380,7 +1490,7 @@ static inline int fc_launch_attn_prefill_flash(
             k_attn_gqa_prefill_tc_p1<KV_Q8, false><<<g1, b1, 0, stream>>>(
                 q, gate, k_cache, v_cache, nullptr,
                 g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-                M, pos_start, n_splits, n_head, n_head_kv
+                M, pos_start, n_splits, n_head, n_head_kv, sp
             );
             dim3 g2(n_head, M);
             k_attn_gqa_splitk_p2<false, false><<<g2, 32, 0, stream>>>(
@@ -1414,7 +1524,7 @@ static inline int fc_launch_attn_prefill_flash(
     if (n_splits == 1) {
         k_attn_gqa_prefill_p1<KV_Q8, true, OUT_Q8_1><<<g1, b1, 0, stream>>>(
             q, gate, k_cache, v_cache, out_ptr, nullptr, nullptr, nullptr,
-            M, pos_start, 1, n_head, n_head_kv
+            M, pos_start, 1, n_head, n_head_kv, sp
         );
     } else {
         int dev = 0; cudaGetDevice(&dev);
@@ -1422,7 +1532,7 @@ static inline int fc_launch_attn_prefill_flash(
         k_attn_gqa_prefill_p1<KV_Q8, false, OUT_Q8_1><<<g1, b1, 0, stream>>>(
             q, gate, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            M, pos_start, n_splits, n_head, n_head_kv
+            M, pos_start, n_splits, n_head, n_head_kv, sp
         );
         dim3 g2(n_head, M);
         k_attn_gqa_splitk_p2<false, OUT_Q8_1><<<g2, 32, 0, stream>>>(

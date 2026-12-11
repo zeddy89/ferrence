@@ -144,12 +144,14 @@ enum LayerState {
         ssm_ptr: *mut f32,  // points into contiguous L2-persisting gdn_pool_s0 / s1!
     },
     FullAttn {
-        k_cache: DevBuf,                // [max_ctx, 2, 256] f16 (512 B/row) or Q8_0 (272 B/row)
-        v_cache: DevBuf,                // [max_ctx, 2, 256] f16 (512 B/row) or Q8_0 (272 B/row)
+        k_cache: DevBuf,                // [vram_ctx, 2, 256] f16 (512 B/row) or Q8_0 (272 B/row) in VRAM
+        v_cache: DevBuf,                // [vram_ctx, 2, 256] f16 (512 B/row) or Q8_0 (272 B/row) in VRAM
+        k_spill: Option<DevBuf>,        // [max_ctx - vram_ctx, 2, 256] zero-copy Host RAM Tier-1 spill
+        v_spill: Option<DevBuf>,        // [max_ctx - vram_ctx, 2, 256] zero-copy Host RAM Tier-1 spill
         kv_q8: bool,
-        idx_k_cache: Option<DevBuf>,    // [max_ctx / 4, 128] bf16 pooled indexer keys
-        idx_k_raw_ring: Option<DevBuf>, // [2, 16, 128] f32 rollback-safe raw K ring (slot 0 + slot 1)
-        idx_pos_ring: Option<DevBuf>,   // [2, 16, 3] i32 rollback-safe IMRoPE pos ring (slot 0 + slot 1)
+        idx_k_cache: Option<DevBuf>,    // [max_ctx / 4, 128] bf16 pooled indexer keys (stays in VRAM)
+        idx_k_raw_ring: Option<DevBuf>, // [2, 32, 128] f32 rollback-safe raw K ring (slot 0 + slot 1)
+        idx_pos_ring: Option<DevBuf>,   // [2, 32, 3] i32 rollback-safe IMRoPE pos ring (slot 0 + slot 1)
     },
 }
 
@@ -309,6 +311,7 @@ pub struct Qwen4Engine {
     pub rope_delta: i32,
     pub has_multimodal: bool,
     pub max_ctx: usize,
+    pub vram_ctx: usize,
     pub kv_q8: bool,
     pub verify: Option<VerifyRollbackBufs>,
     c2_slot: Option<C2SlotState>,
@@ -322,9 +325,13 @@ impl Drop for Qwen4Engine {
             let _ = fc_set_device(self.s0.dev);
             let _ = fc_stream_sync(self.s0.stream);
             let _ = fc_set_l2_persist(self.s0.dev, self.s0.stream, std::ptr::null_mut(), 0);
+            let _ = fc_kv_spill_register(self.s0.dev, std::ptr::null(), std::ptr::null(), 0, 0);
             let _ = fc_set_device(self.s1.dev);
             let _ = fc_stream_sync(self.s1.stream);
             let _ = fc_set_l2_persist(self.s1.dev, self.s1.stream, std::ptr::null_mut(), 0);
+            if self.s1.dev != self.s0.dev {
+                let _ = fc_kv_spill_register(self.s1.dev, std::ptr::null(), std::ptr::null(), 0, 0);
+            }
             #[cfg(feature = "hybrid_runtime")]
             {
                 let _ = crate::hybrid::fhc_sync();
@@ -493,10 +500,21 @@ impl Qwen4Engine {
                 };
                 layer_states.push(LayerState::Gdn { conv_state, ssm_ptr });
             } else {
+                let vram_ctx = crate::weights::compute_kv_vram_ctx(max_ctx);
+                let spill_ctx = max_ctx.saturating_sub(vram_ctx);
                 let kv_row_bytes = if kv_q8 { 272 } else { hp.head_dim * 2 };
-                let kv_bytes = max_ctx * hp.n_head_kv * kv_row_bytes;
-                let k_cache = DevBuf::alloc_zero(dev, kv_bytes);
-                let v_cache = DevBuf::alloc_zero(dev, kv_bytes);
+                let vram_bytes = vram_ctx * hp.n_head_kv * kv_row_bytes;
+                let k_cache = DevBuf::alloc_zero(dev, vram_bytes);
+                let v_cache = DevBuf::alloc_zero(dev, vram_bytes);
+                let (k_spill, v_spill) = if spill_ctx > 0 {
+                    let spill_bytes = spill_ctx * hp.n_head_kv * kv_row_bytes;
+                    (
+                        Some(DevBuf::alloc_host_mapped_zero(dev, spill_bytes)),
+                        Some(DevBuf::alloc_host_mapped_zero(dev, spill_bytes)),
+                    )
+                } else {
+                    (None, None)
+                };
                 let has_qsa = matches!(&weights.layers[il].mixer, MixerWeights::FullAttn(aw) if aw.qsa.is_some());
                 let (idx_k_cache, idx_k_raw_ring, idx_pos_ring) = if has_qsa {
                     let idx_bytes = (max_ctx / 4).max(1) * hp.indexer_head_dim * 2;
@@ -506,7 +524,55 @@ impl Qwen4Engine {
                 } else {
                     (None, None, None)
                 };
-                layer_states.push(LayerState::FullAttn { k_cache, v_cache, kv_q8, idx_k_cache, idx_k_raw_ring, idx_pos_ring });
+                layer_states.push(LayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, kv_q8, idx_k_cache, idx_k_raw_ring, idx_pos_ring });
+            }
+        }
+
+        let vram_ctx = crate::weights::compute_kv_vram_ctx(max_ctx);
+        // Register (or clear) tiered VRAM -> zero-copy Host-RAM KV spill table per device before graph capture.
+        {
+            let mut devs = vec![weights.stage0_dev];
+            if weights.stage1_dev != weights.stage0_dev {
+                devs.push(weights.stage1_dev);
+            }
+            let mut total_vram_kv_bytes = 0usize;
+            let mut total_spill_kv_bytes = 0usize;
+            for &d in &devs {
+                let mut vram_ptrs: Vec<*const c_void> = Vec::new();
+                let mut spill_ptrs: Vec<*mut c_void> = Vec::new();
+                for st in &layer_states {
+                    if let LayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, .. } = st {
+                        if k_cache.dev == d {
+                            total_vram_kv_bytes += k_cache.bytes + v_cache.bytes;
+                            if let (Some(ks), Some(vs)) = (k_spill, v_spill) {
+                                total_spill_kv_bytes += ks.bytes + vs.bytes;
+                                vram_ptrs.push(k_cache.ptr as *const c_void);
+                                spill_ptrs.push(ks.ptr);
+                                vram_ptrs.push(v_cache.ptr as *const c_void);
+                                spill_ptrs.push(vs.ptr);
+                            }
+                        }
+                    }
+                }
+                let cnt = vram_ptrs.len();
+                let vp = if cnt > 0 { vram_ptrs.as_ptr() } else { std::ptr::null() };
+                let sp = if cnt > 0 { spill_ptrs.as_ptr() } else { std::ptr::null() };
+                cuda_check(
+                    unsafe { fc_kv_spill_register(d, vp, sp, cnt as c_int, vram_ctx as c_int) },
+                    "fc_kv_spill_register",
+                );
+            }
+            if max_ctx > vram_ctx {
+                println!(
+                    "[KV Tier] Tiered {}k KV active: 0..{} in VRAM ({:.2} GiB) + {}..{} in zero-copy host RAM ({:.2} GiB) | C2 cap={}k/slot",
+                    max_ctx / 1024,
+                    vram_ctx,
+                    total_vram_kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    vram_ctx,
+                    max_ctx,
+                    total_spill_kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    (vram_ctx / 2) / 1024,
+                );
             }
         }
 
@@ -556,6 +622,7 @@ impl Qwen4Engine {
             rope_delta: 0,
             has_multimodal: false,
             max_ctx,
+            vram_ctx,
             kv_q8,
             verify: None,
             c2_slot: None,
@@ -692,6 +759,30 @@ impl Qwen4Engine {
         }
     }
 
+    /// Fast byte-size estimate of `snapshot_prefix()` without touching GPU or host memory.
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let pos = self.pos;
+        let kv_row_bytes = if self.kv_q8 { 272 } else { self.hp.head_dim * 2 };
+        let kv_bytes = pos * self.hp.n_head_kv * kv_row_bytes;
+        let idx_k_bytes = (pos / 4) * self.hp.indexer_head_dim * 2;
+        let mut total = self.gdn_pool_s0.bytes + self.gdn_pool_s1.bytes + pos * 12;
+        if let Some(ref p) = self.ple_conv_state { total += p.bytes; }
+        for st in &self.layer_states {
+            match st {
+                LayerState::Gdn { conv_state, .. } => total += conv_state.bytes,
+                LayerState::FullAttn { idx_k_cache, idx_k_raw_ring, idx_pos_ring, .. } => {
+                    total += kv_bytes * 2;
+                    if idx_k_cache.is_some() {
+                        total += idx_k_bytes
+                            + idx_k_raw_ring.as_ref().map_or(0, |b| b.bytes / 2)
+                            + idx_pos_ring.as_ref().map_or(0, |b| b.bytes / 2);
+                    }
+                }
+            }
+        }
+        total
+    }
+
     pub fn snapshot_prefix(&self) -> EnginePrefixState {
         unsafe {
             cuda_check(fc_set_device(self.weights.stage0_dev), "snap dev0");
@@ -734,14 +825,27 @@ impl Qwen4Engine {
                     }
                     gdn_convs.push((il, cv));
                 }
-                LayerState::FullAttn { k_cache, v_cache, idx_k_cache, idx_k_raw_ring, idx_pos_ring, .. } => {
+                LayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, idx_k_cache, idx_k_raw_ring, idx_pos_ring, .. } => {
                     let mut kb = vec![0u8; kv_bytes];
                     let mut vb = vec![0u8; kv_bytes];
                     if kv_bytes > 0 {
+                        let vram_bytes = kv_bytes.min(k_cache.bytes);
+                        let spill_bytes = kv_bytes.saturating_sub(vram_bytes);
                         unsafe {
                             cuda_check(fc_set_device(k_cache.dev), "snap kv dev");
-                            cuda_check(fc_memcpy_d2h(kb.as_mut_ptr() as *mut c_void, k_cache.ptr, kv_bytes), "snap k");
-                            cuda_check(fc_memcpy_d2h(vb.as_mut_ptr() as *mut c_void, v_cache.ptr, kv_bytes), "snap v");
+                            cuda_check(fc_memcpy_d2h(kb.as_mut_ptr() as *mut c_void, k_cache.ptr, vram_bytes), "snap k");
+                            cuda_check(fc_memcpy_d2h(vb.as_mut_ptr() as *mut c_void, v_cache.ptr, vram_bytes), "snap v");
+                            if spill_bytes > 0 {
+                                let ks = k_spill.as_ref().expect("missing k_spill");
+                                let vs = v_spill.as_ref().expect("missing v_spill");
+                                if let (Some(khp), Some(vhp)) = (ks.host_mapped, vs.host_mapped) {
+                                    std::ptr::copy_nonoverlapping(khp as *const u8, kb.as_mut_ptr().add(vram_bytes), spill_bytes);
+                                    std::ptr::copy_nonoverlapping(vhp as *const u8, vb.as_mut_ptr().add(vram_bytes), spill_bytes);
+                                } else {
+                                    cuda_check(fc_memcpy_d2h(kb.as_mut_ptr().add(vram_bytes) as *mut c_void, ks.ptr, spill_bytes), "snap k spill");
+                                    cuda_check(fc_memcpy_d2h(vb.as_mut_ptr().add(vram_bytes) as *mut c_void, vs.ptr, spill_bytes), "snap v spill");
+                                }
+                            }
                         }
                     }
                     attn_kv.push((il, kb, vb));
@@ -806,11 +910,24 @@ impl Qwen4Engine {
         if restore_kv {
             for (il, kb, vb) in &st.attn_kv {
                 if kb.is_empty() { continue; }
-                if let LayerState::FullAttn { k_cache, v_cache, .. } = &self.layer_states[*il] {
+                if let LayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, .. } = &self.layer_states[*il] {
+                    let vram_bytes = kb.len().min(k_cache.bytes);
+                    let spill_bytes = kb.len().saturating_sub(vram_bytes);
                     unsafe {
                         cuda_check(fc_set_device(k_cache.dev), "rest kv dev");
-                        cuda_check(fc_memcpy_h2d(k_cache.ptr, kb.as_ptr() as *const c_void, kb.len()), "rest k");
-                        cuda_check(fc_memcpy_h2d(v_cache.ptr, vb.as_ptr() as *const c_void, vb.len()), "rest v");
+                        cuda_check(fc_memcpy_h2d(k_cache.ptr, kb.as_ptr() as *const c_void, vram_bytes), "rest k");
+                        cuda_check(fc_memcpy_h2d(v_cache.ptr, vb.as_ptr() as *const c_void, vram_bytes), "rest v");
+                        if spill_bytes > 0 {
+                            let ks = k_spill.as_ref().expect("missing k_spill");
+                            let vs = v_spill.as_ref().expect("missing v_spill");
+                            if let (Some(khp), Some(vhp)) = (ks.host_mapped, vs.host_mapped) {
+                                std::ptr::copy_nonoverlapping(kb.as_ptr().add(vram_bytes), khp as *mut u8, spill_bytes);
+                                std::ptr::copy_nonoverlapping(vb.as_ptr().add(vram_bytes), vhp as *mut u8, spill_bytes);
+                            } else {
+                                cuda_check(fc_memcpy_h2d(ks.ptr, kb.as_ptr().add(vram_bytes) as *const c_void, spill_bytes), "rest k spill");
+                                cuda_check(fc_memcpy_h2d(vs.ptr, vb.as_ptr().add(vram_bytes) as *const c_void, spill_bytes), "rest v spill");
+                            }
+                        }
                     }
                 }
             }
@@ -1144,7 +1261,7 @@ impl Qwen4Engine {
                     }
                 }
             }
-            (MixerWeights::FullAttn(aw), LayerState::FullAttn { k_cache, v_cache, kv_q8, idx_k_cache, idx_k_raw_ring, idx_pos_ring }) => {
+            (MixerWeights::FullAttn(aw), LayerState::FullAttn { k_cache, v_cache, kv_q8, idx_k_cache, idx_k_raw_ring, idx_pos_ring, .. }) => {
                 let nh = hp.n_head as c_int;
                 let nkv = hp.n_head_kv as c_int;
                 let hd = hp.head_dim as c_int;
@@ -2963,7 +3080,7 @@ impl Qwen4Engine {
     }
 
     pub fn c2_max_ctx(&self) -> usize {
-        self.max_ctx / 2
+        self.vram_ctx / 2
     }
 
     pub fn slot1_pos(&self) -> usize {
@@ -2975,7 +3092,7 @@ impl Qwen4Engine {
         if self.c2_slot.is_some() {
             return true;
         }
-        if self.max_ctx < 64 {
+        if self.vram_ctx < 64 {
             return false;
         }
         let gdn_bytes_per_layer = self.hp.ssm_dt_rank * self.hp.ssm_d_state * self.hp.ssm_d_state * 4;
@@ -3091,11 +3208,11 @@ impl Qwen4Engine {
 
     fn kv_half_bytes(&self) -> usize {
         let kv_row_bytes = if self.kv_q8 { 272 } else { self.hp.head_dim * 2 };
-        (self.max_ctx / 2) * self.hp.n_head_kv * kv_row_bytes
+        (self.vram_ctx / 2) * self.hp.n_head_kv * kv_row_bytes
     }
 
     fn idx_k_half_bytes(&self) -> usize {
-        (self.max_ctx / 8) * self.hp.indexer_head_dim * 2
+        (self.vram_ctx / 8) * self.hp.indexer_head_dim * 2
     }
 
     pub fn forward_slot1_dflash_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
@@ -3135,7 +3252,7 @@ impl Qwen4Engine {
         let m0 = toks0.len();
         let m1 = toks1.len();
         let m = m0 + m1;
-        let half_ctx = self.max_ctx / 2;
+        let half_ctx = self.c2_max_ctx();
         assert!(m >= 1 && m <= self.s0.max_batch);
         assert!(m1 >= 1, "forward_dflash_c2_inner requires m1 >= 1");
         let kv_half_bytes = self.kv_half_bytes();
@@ -4688,6 +4805,255 @@ mod hip_moe_tests {
                 }
             }
             unsafe { let _ = fc_stream_destroy(stream); }
+        }
+    }
+
+    #[test]
+    fn test_tiered_kv_spill_boundary_e2e() {
+        // Direct GPU end-to-end verification of Tier-0 VRAM (0..64) + Tier-1 zero-copy Host RAM (64..256)
+        // across BOTH Q8_0 and F16 KV caches:
+        //   1. Prefill inside VRAM (0..48), straddling boundary (48..144), and inside Host RAM (144..200)
+        //   2. Static-Graph d_pos decode (M=1 and M=8 at pos=200) attending over VRAM + Host RAM
+        //   3. QSA sparse attention (top_k_blocks=32, selecting blocks from BOTH VRAM <64 and Host RAM >=64)
+        //   4. Bit-exact byte equality of Host-RAM spill region vs flat-VRAM reference [64..208)
+        let n_dev = unsafe { fc_device_count() };
+        assert!(n_dev >= 1);
+        for dev in 0..n_dev {
+        cuda_check(unsafe { fc_set_device(dev) }, "tier set_dev");
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_stream_create(&mut stream) }, "tier stream");
+
+        let nh = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let rope_dim = 64usize;
+        let rope_base = 10_000_000.0f32;
+        let eps = 1e-6f32;
+        let vram_ctx = 64usize;
+        let max_ctx = 256usize;
+        let total_toks = 208usize; // 0..48, 48..144, 144..200, then d_pos M=8 at 200..208
+
+        let mut rng = 0x71E2_ABCD_9876_5432u64;
+        let lcg = |st: &mut u64| -> f32 {
+            *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((*st >> 33) as i32) as f32) / (i32::MAX as f32) * 0.5
+        };
+        let upload_f32 = |data: &[f32]| -> DevBuf {
+            DevBuf::upload(dev, unsafe {
+                std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
+            })
+        };
+
+        let q_norm: Vec<f32> = (0..hd).map(|_| 0.8 + 0.4 * lcg(&mut rng)).collect();
+        let k_norm: Vec<f32> = (0..hd).map(|_| 0.8 + 0.4 * lcg(&mut rng)).collect();
+        let q_full_all: Vec<f32> = (0..total_toks * nh * 2 * hd).map(|_| lcg(&mut rng)).collect();
+        let k_in_all: Vec<f32> = (0..total_toks * nkv * hd).map(|_| lcg(&mut rng)).collect();
+        let v_in_all: Vec<f32> = (0..total_toks * nkv * hd).map(|_| lcg(&mut rng)).collect();
+
+        // Selected blocks for QSA at M=8, pos=200 (50 complete blocks 0..50; pick 32 spanning VRAM 0..15 & Host 16..49)
+        let top_k_blocks = 32usize;
+        let mut sel_blocks = vec![0i32; 8 * top_k_blocks];
+        for qi in 0..8usize {
+            for s in 0..top_k_blocks {
+                // Interleave early VRAM blocks (0..15) and later Host-RAM spill blocks (16..49)
+                let blk = if s < 12 { s } else { 16 + (s - 12) + (qi % 4) };
+                sel_blocks[qi * top_k_blocks + s] = blk as i32;
+            }
+        }
+        let d_sel = DevBuf::upload(dev, unsafe {
+            std::slice::from_raw_parts(sel_blocks.as_ptr() as *const u8, sel_blocks.len() * 4)
+        });
+
+        let d_qn = upload_f32(&q_norm);
+        let d_kn = upload_f32(&k_norm);
+        let d_q_rot = DevBuf::alloc_zero(dev, 128 * nh * hd * 4);
+        let d_gate = DevBuf::alloc_zero(dev, 128 * nh * hd * 4);
+        let d_out = DevBuf::alloc_zero(dev, 128 * nh * hd * 4);
+        let d_pos = DevBuf::alloc_zero(dev, 16);
+
+        for &kv_q8 in &[true, false] {
+            let row_b = if kv_q8 { 272usize } else { hd * 2 };
+            let full_bytes = max_ctx * nkv * row_b;
+            let vram_bytes = vram_ctx * nkv * row_b;
+            let spill_bytes = (max_ctx - vram_ctx) * nkv * row_b;
+
+            // Flat VRAM reference buffers
+            let flat_k = DevBuf::alloc_zero(dev, full_bytes);
+            let flat_v = DevBuf::alloc_zero(dev, full_bytes);
+            // Tiered VRAM + zero-copy Host-RAM buffers
+            let tier_k_vram = DevBuf::alloc_zero(dev, vram_bytes);
+            let tier_v_vram = DevBuf::alloc_zero(dev, vram_bytes);
+            let tier_k_spill = DevBuf::alloc_host_mapped_zero(dev, spill_bytes);
+            let tier_v_spill = DevBuf::alloc_host_mapped_zero(dev, spill_bytes);
+
+            let run_pass = |use_tiered: bool| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+                let (kc, vc) = if use_tiered {
+                    let vp = [tier_k_vram.ptr as *const c_void, tier_v_vram.ptr as *const c_void];
+                    let sp = [tier_k_spill.ptr, tier_v_spill.ptr];
+                    cuda_check(
+                        unsafe { fc_kv_spill_register(dev, vp.as_ptr(), sp.as_ptr(), 2, vram_ctx as c_int) },
+                        "tier reg",
+                    );
+                    (tier_k_vram.ptr, tier_v_vram.ptr)
+                } else {
+                    cuda_check(
+                        unsafe { fc_kv_spill_register(dev, std::ptr::null(), std::ptr::null(), 0, 0) },
+                        "flat clear",
+                    );
+                    (flat_k.ptr, flat_v.ptr)
+                };
+
+                let mut out_straddle = Vec::new();
+                let mut out_m1 = Vec::new();
+                let mut out_m8 = Vec::new();
+
+                // 3 prefill chunks: [0..48] (VRAM), [48..144] (straddles 64!), [144..200] (Host RAM)
+                for &(p0, m) in &[(0usize, 48usize), (48, 96), (144, 56)] {
+                    let dq = upload_f32(&q_full_all[p0 * nh * 2 * hd..(p0 + m) * nh * 2 * hd]);
+                    let dk = upload_f32(&k_in_all[p0 * nkv * hd..(p0 + m) * nkv * hd]);
+                    let dv = upload_f32(&v_in_all[p0 * nkv * hd..(p0 + m) * nkv * hd]);
+                    unsafe {
+                        if kv_q8 {
+                            cuda_check(fc_attn_prep_qk_store_kv_q8(
+                                dq.as_f32(), dk.as_f32(), dv.as_f32(), d_qn.as_f32(), d_kn.as_f32(),
+                                d_q_rot.as_f32_mut(), d_gate.as_f32_mut(), kc, vc,
+                                m as c_int, p0 as c_int, nh as c_int, nkv as c_int, hd as c_int,
+                                rope_dim as c_int, rope_base, eps, stream,
+                            ), "prep q8");
+                            cuda_check(fc_attn_gqa_causal_gated_kvq8(
+                                d_q_rot.as_f32(), d_gate.as_f32(), kc, vc, d_out.as_f32_mut(),
+                                m as c_int, p0 as c_int, nh as c_int, nkv as c_int, hd as c_int, stream,
+                            ), "prefill q8");
+                        } else {
+                            cuda_check(fc_attn_prep_qk_store_kv(
+                                dq.as_f32(), dk.as_f32(), dv.as_f32(), d_qn.as_f32(), d_kn.as_f32(),
+                                d_q_rot.as_f32_mut(), d_gate.as_f32_mut(), kc, vc,
+                                m as c_int, p0 as c_int, nh as c_int, nkv as c_int, hd as c_int,
+                                rope_dim as c_int, rope_base, eps, stream,
+                            ), "prep f16");
+                            cuda_check(fc_attn_gqa_causal_gated(
+                                d_q_rot.as_f32(), d_gate.as_f32(), kc, vc, d_out.as_f32_mut(),
+                                m as c_int, p0 as c_int, nh as c_int, nkv as c_int, hd as c_int, stream,
+                            ), "prefill f16");
+                        }
+                        cuda_check(fc_stream_sync(stream), "sync prefill");
+                    }
+                    if p0 == 48 {
+                        out_straddle = vec![0.0f32; m * nh * hd];
+                        unsafe {
+                            cuda_check(fc_memcpy_d2h(out_straddle.as_mut_ptr() as *mut c_void, d_out.ptr, out_straddle.len() * 4), "d2h straddle");
+                        }
+                    }
+                }
+
+                // d_pos M=1 at pos=200 (writes into Host RAM spill, reads VRAM + Host RAM)
+                let pos_i = [200i32, 0i32];
+                unsafe {
+                    cuda_check(fc_memcpy_h2d_async(d_pos.ptr, pos_i.as_ptr() as *const c_void, 8, stream), "h2d dpos");
+                }
+                for &m in &[1usize, 8usize] {
+                    let p0 = 200usize;
+                    let dq = upload_f32(&q_full_all[p0 * nh * 2 * hd..(p0 + m) * nh * 2 * hd]);
+                    let dk = upload_f32(&k_in_all[p0 * nkv * hd..(p0 + m) * nkv * hd]);
+                    let dv = upload_f32(&v_in_all[p0 * nkv * hd..(p0 + m) * nkv * hd]);
+                    unsafe {
+                        if kv_q8 {
+                            cuda_check(fc_attn_prep_qk_store_kv_dpos_m_q8(
+                                dq.as_f32(), dk.as_f32(), dv.as_f32(), d_qn.as_f32(), d_kn.as_f32(),
+                                d_q_rot.as_f32_mut(), d_gate.as_f32_mut(), kc, vc,
+                                d_pos.as_i32(), m as c_int, nh as c_int, nkv as c_int, hd as c_int,
+                                rope_dim as c_int, rope_base, eps, stream,
+                            ), "prep dpos q8");
+                            cuda_check(fc_attn_gqa_causal_gated_dpos_m_kvq8(
+                                d_q_rot.as_f32(), d_gate.as_f32(), kc, vc, d_out.as_f32_mut(),
+                                d_pos.as_i32(), m as c_int, nh as c_int, nkv as c_int, hd as c_int, stream,
+                            ), "dec dpos q8");
+                        } else {
+                            cuda_check(fc_attn_prep_qk_store_kv_dpos_m(
+                                dq.as_f32(), dk.as_f32(), dv.as_f32(), d_qn.as_f32(), d_kn.as_f32(),
+                                d_q_rot.as_f32_mut(), d_gate.as_f32_mut(), kc, vc,
+                                d_pos.as_i32(), m as c_int, nh as c_int, nkv as c_int, hd as c_int,
+                                rope_dim as c_int, rope_base, eps, stream,
+                            ), "prep dpos f16");
+                            cuda_check(fc_attn_gqa_causal_gated_dpos_m(
+                                d_q_rot.as_f32(), d_gate.as_f32(), kc, vc, d_out.as_f32_mut(),
+                                d_pos.as_i32(), m as c_int, nh as c_int, nkv as c_int, hd as c_int, stream,
+                            ), "dec dpos f16");
+                        }
+                        cuda_check(fc_stream_sync(stream), "sync dpos");
+                    }
+                    let mut buf = vec![0.0f32; m * nh * hd];
+                    unsafe {
+                        cuda_check(fc_memcpy_d2h(buf.as_mut_ptr() as *mut c_void, d_out.ptr, buf.len() * 4), "d2h dpos");
+                    }
+                    if m == 1 { out_m1 = buf; } else { out_m8 = buf; }
+                }
+
+                // QSA sparse d_pos M=8 at pos=200 attending to selected VRAM + Host-RAM spill blocks + Host-RAM tail!
+                unsafe {
+                    cuda_check(fc_attn_gqa_qsa(
+                        d_q_rot.as_f32(), d_gate.as_f32(), kc, vc,
+                        d_sel.as_i32(), d_out.ptr,
+                        8, 0, d_pos.as_i32(), nh as c_int, nkv as c_int, hd as c_int,
+                        top_k_blocks as c_int, if kv_q8 { 1 } else { 0 }, 0, stream,
+                    ), "qsa dpos");
+                    cuda_check(fc_stream_sync(stream), "sync qsa");
+                }
+                let mut out_qsa = vec![0.0f32; 8 * nh * hd];
+                unsafe {
+                    cuda_check(fc_memcpy_d2h(out_qsa.as_mut_ptr() as *mut c_void, d_out.ptr, out_qsa.len() * 4), "d2h qsa");
+                }
+
+                (out_straddle, out_m1, out_m8, out_qsa)
+            };
+
+            let (ref_straddle, ref_m1, ref_m8, ref_qsa) = run_pass(false);
+            let (got_straddle, got_m1, got_m8, got_qsa) = run_pass(true);
+
+            // Clear spill table before assertions
+            cuda_check(
+                unsafe { fc_kv_spill_register(dev, std::ptr::null(), std::ptr::null(), 0, 0) },
+                "cleanup clear",
+            );
+
+            let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            };
+            let e_straddle = max_diff(&ref_straddle, &got_straddle);
+            let e_m1 = max_diff(&ref_m1, &got_m1);
+            let e_m8 = max_diff(&ref_m8, &got_m8);
+            let e_qsa = max_diff(&ref_qsa, &got_qsa);
+
+            // Verify zero-copy Host RAM spill bytes [0..(208-64)) match flat VRAM [64..208) BIT-FOR-BIT!
+            let check_bytes = (total_toks - vram_ctx) * nkv * row_b;
+            let mut flat_k_host = vec![0u8; full_bytes];
+            let mut flat_v_host = vec![0u8; full_bytes];
+            unsafe {
+                cuda_check(fc_memcpy_d2h(flat_k_host.as_mut_ptr() as *mut c_void, flat_k.ptr, full_bytes), "d2h flat_k");
+                cuda_check(fc_memcpy_d2h(flat_v_host.as_mut_ptr() as *mut c_void, flat_v.ptr, full_bytes), "d2h flat_v");
+            }
+            let spill_k_slice = unsafe {
+                std::slice::from_raw_parts(tier_k_spill.host_mapped.expect("host_mapped k") as *const u8, check_bytes)
+            };
+            let spill_v_slice = unsafe {
+                std::slice::from_raw_parts(tier_v_spill.host_mapped.expect("host_mapped v") as *const u8, check_bytes)
+            };
+            assert!(spill_k_slice.iter().any(|&b| b != 0), "k_spill host RAM was all zeros!");
+            assert!(spill_v_slice.iter().any(|&b| b != 0), "v_spill host RAM was all zeros!");
+            assert_eq!(spill_k_slice, &flat_k_host[vram_bytes..vram_bytes + check_bytes], "k_spill bytes diverged from flat VRAM!");
+            assert_eq!(spill_v_slice, &flat_v_host[vram_bytes..vram_bytes + check_bytes], "v_spill bytes diverged from flat VRAM!");
+
+            let label = if kv_q8 { "Q8_0" } else { "F16" };
+            eprintln!(
+                "[Tiered KV test dev={dev} {label}] straddle_err={e_straddle:.2e} m1_err={e_m1:.2e} m8_err={e_m8:.2e} qsa_err={e_qsa:.2e} | host_spill={check_bytes} B bit-exact!"
+            );
+            assert!(e_straddle < 1e-5, "{label} straddle err {e_straddle}");
+            assert!(e_m1 < 1e-5, "{label} m1 err {e_m1}");
+            assert!(e_m8 < 1e-5, "{label} m8 err {e_m8}");
+            assert!(e_qsa < 1e-5, "{label} qsa err {e_qsa}");
+        }
+
+        unsafe { let _ = fc_stream_destroy(stream); }
         }
     }
 }

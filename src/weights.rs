@@ -4,6 +4,23 @@ use anyhow::Result;
 use std::os::raw::c_int;
 use std::time::Instant;
 
+pub const DEFAULT_KV_VRAM_CAP: usize = 262_144;
+
+/// Compute how many KV token positions stay in GPU VRAM (Tier 0) before spilling to
+/// zero-copy host RAM (Tier 1). Models with `max_ctx <= cap` stay 100% in VRAM.
+/// Override via `FERRENCE_KV_VRAM_CTX` (aligned down to 64; set `0` to disable spill).
+pub fn compute_kv_vram_ctx(max_ctx: usize) -> usize {
+    let cap = std::env::var("FERRENCE_KV_VRAM_CTX")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_KV_VRAM_CAP);
+    if cap == 0 || max_ctx <= cap {
+        max_ctx
+    } else {
+        (cap & !63).max(64).min(max_ctx)
+    }
+}
+
 pub struct GpuTensor {
     pub buf: DevBuf,
     pub dtype: GgmlType,
@@ -525,7 +542,8 @@ impl ModelWeights {
             } else {
                 0
             };
-            let kv_total = n_full * 2 * max_ctx * hp.n_head_kv * kv_row_b + qsa_cache_total;
+            let vram_ctx = compute_kv_vram_ctx(max_ctx);
+            let kv_total = n_full * 2 * vram_ctx * hp.n_head_kv * kv_row_b + qsa_cache_total;
             // Scale VRAM reserve cleanly for larger embd/DFlash2 and max_batch > 256
             let base_res = if hp.n_embd > 2048 { 1980 } else { 1420 };
             let extra_mb = if hp.n_embd > 2048 {

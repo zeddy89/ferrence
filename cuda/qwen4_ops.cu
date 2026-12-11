@@ -538,7 +538,7 @@ __global__ void k_attn_prep_qk_store_kv(
     __half* __restrict__ k_cache_f16,
     __half* __restrict__ v_cache_f16,
     int pos_start, int n_head, int n_head_kv, int head_dim,
-    int rope_dim, float rope_base, float eps
+    int rope_dim, float rope_base, float eps, FcKvSpillArg sp
 ) {
     const int bidx = blockIdx.x;
     const int tok = blockIdx.y;
@@ -590,8 +590,8 @@ __global__ void k_attn_prep_qk_store_kv(
         const int kh = bidx - n_head;
         const float* k_src = k_in + ((size_t)tok * n_head_kv + kh) * head_dim;
         const float* v_src = v_in + ((size_t)tok * n_head_kv + kh) * head_dim;
-        __half* k_dst = k_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
-        __half* v_dst = v_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
+        __half* k_dst = fc_kv_row_mut(k_cache_f16, (__half*)sp.k_spill, sp.vram_ctx, pos, n_head_kv, kh, head_dim);
+        __half* v_dst = fc_kv_row_mut(v_cache_f16, (__half*)sp.v_spill, sp.vram_ctx, pos, n_head_kv, kh, head_dim);
 
         float ss = 0.0f;
         for (int i = tid; i < head_dim; i += blockDim.x) {
@@ -634,7 +634,7 @@ __global__ void k_attn_gqa_causal_gated_256(
     const __half* __restrict__ k_cache_f16,
     const __half* __restrict__ v_cache_f16,
     float* __restrict__ out,
-    int pos_start, int n_head, int n_head_kv
+    int pos_start, int n_head, int n_head_kv, FcKvSpillArg sp
 ) {
     constexpr int D = 256;
     constexpr int E = 8; // 256 / 32
@@ -663,9 +663,12 @@ __global__ void k_attn_gqa_causal_gated_256(
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
 
+    const int kv_vctx = sp.vram_ctx;
+    const __half* k_spill_f16 = (const __half*)sp.k_spill;
+    const __half* v_spill_f16 = (const __half*)sp.v_spill;
     for (int p = wid; p < seq_len; p += NW) {
-        const __half* k_ptr = k_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
-        const __half* v_ptr = v_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
+        const __half* k_ptr = fc_kv_row_const(k_cache_f16, k_spill_f16, kv_vctx, p, n_head_kv, kv_h, D);
+        const __half* v_ptr = fc_kv_row_const(v_cache_f16, v_spill_f16, kv_vctx, p, n_head_kv, kv_h, D);
 
         float dot = 0.0f;
 #pragma unroll
@@ -1067,7 +1070,7 @@ __global__ void k_attn_prep_qk_store_kv_dpos(
     __half* __restrict__ v_cache_f16,
     const int32_t* __restrict__ d_pos,
     int n_head, int n_head_kv, int head_dim,
-    int rope_dim, float rope_base, float eps
+    int rope_dim, float rope_base, float eps, FcKvSpillArg sp
 ) {
     const int bidx = blockIdx.x;
     const int tok  = blockIdx.y;
@@ -1119,8 +1122,8 @@ __global__ void k_attn_prep_qk_store_kv_dpos(
         const int kh = bidx - n_head;
         const float* k_src = k_in + ((size_t)tok * n_head_kv + kh) * head_dim;
         const float* v_src = v_in + ((size_t)tok * n_head_kv + kh) * head_dim;
-        __half* k_dst = k_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
-        __half* v_dst = v_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
+        __half* k_dst = fc_kv_row_mut(k_cache_f16, (__half*)sp.k_spill, sp.vram_ctx, pos, n_head_kv, kh, head_dim);
+        __half* v_dst = fc_kv_row_mut(v_cache_f16, (__half*)sp.v_spill, sp.vram_ctx, pos, n_head_kv, kh, head_dim);
 
         float ss = 0.0f;
         for (int i = tid; i < head_dim; i += blockDim.x) {
@@ -1161,7 +1164,7 @@ __global__ void k_attn_gqa_causal_gated_256_dpos(
     const __half* __restrict__ v_cache_f16,
     float* __restrict__ out,
     const int32_t* __restrict__ d_pos,
-    int n_head, int n_head_kv
+    int n_head, int n_head_kv, FcKvSpillArg sp
 ) {
     constexpr int D = 256;
     constexpr int E = 8;
@@ -1190,9 +1193,12 @@ __global__ void k_attn_gqa_causal_gated_256_dpos(
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
 
+    const int kv_vctx = sp.vram_ctx;
+    const __half* k_spill_f16 = (const __half*)sp.k_spill;
+    const __half* v_spill_f16 = (const __half*)sp.v_spill;
     for (int p = wid; p < seq_len; p += NW) {
-        const __half* k_ptr = k_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
-        const __half* v_ptr = v_cache_f16 + ((size_t)p * n_head_kv + kv_h) * D;
+        const __half* k_ptr = fc_kv_row_const(k_cache_f16, k_spill_f16, kv_vctx, p, n_head_kv, kv_h, D);
+        const __half* v_ptr = fc_kv_row_const(v_cache_f16, v_spill_f16, kv_vctx, p, n_head_kv, kv_h, D);
 
         float dot = 0.0f;
 #pragma unroll
@@ -1321,7 +1327,7 @@ __global__ void k_attn_gqa_causal_gated_q8_1(
     const __half* __restrict__ v_cache_f16,
     FcBlockQ8_1* __restrict__ qx_out,
     int pos_start_imm, const int32_t* __restrict__ d_pos,
-    int n_head, int n_head_kv
+    int n_head, int n_head_kv, FcKvSpillArg sp
 ) {
     constexpr int D = 256;
     constexpr int E = 8;
@@ -1350,9 +1356,12 @@ __global__ void k_attn_gqa_causal_gated_q8_1(
 
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
+    const int kv_vctx = sp.vram_ctx;
+    const __half* k_spill_f16 = (const __half*)sp.k_spill;
+    const __half* v_spill_f16 = (const __half*)sp.v_spill;
     for (int t = wid; t <= max_t; t += NW) {
-        const __half* k_ptr = k_cache_f16 + ((size_t)t * n_head_kv + kv_h) * D;
-        const __half* v_ptr = v_cache_f16 + ((size_t)t * n_head_kv + kv_h) * D;
+        const __half* k_ptr = fc_kv_row_const(k_cache_f16, k_spill_f16, kv_vctx, t, n_head_kv, kv_h, D);
+        const __half* v_ptr = fc_kv_row_const(v_cache_f16, v_spill_f16, kv_vctx, t, n_head_kv, kv_h, D);
         float dot = 0.0f;
 #pragma unroll
         for (int e = 0; e < E; ++e) dot += q_reg[e] * __half2float(k_ptr[e * 32 + lane]);
@@ -1440,7 +1449,7 @@ __global__ void k_attn_prep_qk_store_kv_mrope(
     const int32_t* __restrict__ mrope_tyx,
     int sect_h, int sect_w,
     int n_head, int n_head_kv, int head_dim,
-    int rope_dim, float rope_base, float eps
+    int rope_dim, float rope_base, float eps, FcKvSpillArg sp
 ) {
     const int bidx = blockIdx.x;
     const int tok  = blockIdx.y;
@@ -1499,8 +1508,8 @@ __global__ void k_attn_prep_qk_store_kv_mrope(
         const int kh = bidx - n_head;
         const float* k_src = k_in + ((size_t)tok * n_head_kv + kh) * head_dim;
         const float* v_src = v_in + ((size_t)tok * n_head_kv + kh) * head_dim;
-        __half* k_dst = k_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
-        __half* v_dst = v_cache_f16 + ((size_t)pos * n_head_kv + kh) * head_dim;
+        __half* k_dst = fc_kv_row_mut(k_cache_f16, (__half*)sp.k_spill, sp.vram_ctx, pos, n_head_kv, kh, head_dim);
+        __half* v_dst = fc_kv_row_mut(v_cache_f16, (__half*)sp.v_spill, sp.vram_ctx, pos, n_head_kv, kh, head_dim);
 
         float ss = 0.0f;
         for (int i = tid; i < head_dim; i += blockDim.x) {
@@ -1691,7 +1700,8 @@ int fc_attn_prep_qk_store_kv(
     k_attn_prep_qk_store_kv<<<grid, 64, 0, (cudaStream_t)stream>>>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (__half*)k_cache_f16, (__half*)v_cache_f16,
-        pos_start, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        pos_start, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1715,7 +1725,8 @@ int fc_attn_gqa_causal_gated(
     dim3 block_gqa(32, 8);
     k_attn_gqa_causal_gated_256<<<grid, block_gqa, 0, (cudaStream_t)stream>>>(
         q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16,
-        out, pos_start, n_head, n_head_kv
+        out, pos_start, n_head, n_head_kv,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1785,7 +1796,8 @@ int fc_attn_prep_qk_store_kv_dpos(
     k_attn_prep_qk_store_kv_dpos<<<n_head + n_head_kv, 64, 0, (cudaStream_t)stream>>>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (__half*)k_cache_f16, (__half*)v_cache_f16,
-        d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1803,7 +1815,8 @@ int fc_attn_gqa_causal_gated_dpos(
     dim3 block_gqa(32, 8);
     k_attn_gqa_causal_gated_256_dpos<<<n_head, block_gqa, 0, (cudaStream_t)stream>>>(
         q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16,
-        out, d_pos, n_head, n_head_kv
+        out, d_pos, n_head, n_head_kv,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1821,7 +1834,8 @@ int fc_attn_prep_qk_store_kv_dpos_m(
     k_attn_prep_qk_store_kv_dpos<<<grid, 64, 0, (cudaStream_t)stream>>>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (__half*)k_cache_f16, (__half*)v_cache_f16,
-        d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1840,7 +1854,8 @@ int fc_attn_gqa_causal_gated_dpos_m(
     dim3 block_gqa(32, 8);
     k_attn_gqa_causal_gated_256_dpos<<<grid, block_gqa, 0, (cudaStream_t)stream>>>(
         q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16,
-        out, d_pos, n_head, n_head_kv
+        out, d_pos, n_head, n_head_kv,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1887,7 +1902,8 @@ int fc_attn_gqa_causal_gated_q8_1(
     dim3 block(32, 4);
     k_attn_gqa_causal_gated_q8_1<false><<<grid, block, 0, (cudaStream_t)stream>>>(
         q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16, (FcBlockQ8_1*)qx_out,
-        pos_start, nullptr, n_head, n_head_kv
+        pos_start, nullptr, n_head, n_head_kv,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1905,7 +1921,8 @@ int fc_attn_gqa_causal_gated_dpos_m_q8_1(
     dim3 block(32, 4);
     k_attn_gqa_causal_gated_q8_1<true><<<grid, block, 0, (cudaStream_t)stream>>>(
         q, gate, (const __half*)k_cache_f16, (const __half*)v_cache_f16, (FcBlockQ8_1*)qx_out,
-        0, d_pos, n_head, n_head_kv
+        0, d_pos, n_head, n_head_kv,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -1923,7 +1940,8 @@ int fc_attn_prep_qk_store_kv_q8(
     k_attn_prep_qk_store_kv_q8<false><<<grid, 64, 0, (cudaStream_t)stream>>>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (FcKvRowQ8*)k_cache_q8, (FcKvRowQ8*)v_cache_q8,
-        pos_start, nullptr, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        pos_start, nullptr, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_q8, v_cache_q8)
     );
     return (int)cudaGetLastError();
 }
@@ -1940,7 +1958,8 @@ int fc_attn_prep_qk_store_kv_dpos_m_q8(
     k_attn_prep_qk_store_kv_q8<true><<<grid, 64, 0, (cudaStream_t)stream>>>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (FcKvRowQ8*)k_cache_q8, (FcKvRowQ8*)v_cache_q8,
-        0, d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        0, d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_q8, v_cache_q8)
     );
     return (int)cudaGetLastError();
 }
@@ -2023,7 +2042,8 @@ int fc_attn_prep_qk_store_kv_mrope(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (__half*)k_cache_f16, (__half*)v_cache_f16,
         pos_start, rope_pos_start, mrope_tyx, sect_h, sect_w,
-        n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_f16, v_cache_f16)
     );
     return (int)cudaGetLastError();
 }
@@ -2043,7 +2063,8 @@ int fc_attn_prep_qk_store_kv_mrope_q8(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (FcKvRowQ8*)k_cache_q8, (FcKvRowQ8*)v_cache_q8,
         pos_start, rope_pos_start, mrope_tyx, sect_h, sect_w,
-        n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_q8, v_cache_q8)
     );
     return (int)cudaGetLastError();
 }

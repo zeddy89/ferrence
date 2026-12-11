@@ -76,6 +76,9 @@ impl PrefixCache {
             return;
         }
 
+        if eng.estimated_snapshot_bytes() > self.max_bytes {
+            return;
+        }
         let eng_snap = eng.snapshot_prefix();
         let df_snap = if want_df {
             Some(df.unwrap().snapshot_kv(eng.stage1_stream()))

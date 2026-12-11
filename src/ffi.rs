@@ -471,6 +471,16 @@ extern "C" {
         logits: *const f32, out_idx: *mut i32, n_vocab: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_kv_spill_register(
+        dev: c_int,
+        vram_ptrs: *const *const c_void,
+        spill_ptrs: *const *mut c_void,
+        count: c_int,
+        vram_ctx: c_int,
+    ) -> c_int;
+    pub fn fc_host_register_mapped(ptr: *mut c_void, bytes: usize) -> c_int;
+    pub fn fc_host_get_device_pointer(out_dev: *mut *mut c_void, host_ptr: *mut c_void) -> c_int;
+    pub fn fc_host_unregister(ptr: *mut c_void) -> c_int;
 }
 
 pub fn cuda_check(rc: c_int, ctx: &str) {
@@ -484,7 +494,6 @@ pub struct DevBuf {
     pub dev: c_int,
     pub ptr: *mut c_void,
     pub bytes: usize,
-    #[cfg(feature = "hybrid_runtime")]
     pub host_mapped: Option<*mut c_void>,
 }
 
@@ -498,15 +507,36 @@ impl DevBuf {
             dev,
             ptr,
             bytes,
-            #[cfg(feature = "hybrid_runtime")]
             host_mapped: None,
         }
     }
 
+    /// Allocate page-aligned zeroed host RAM and register it as zero-copy mapped
+    /// GPU-accessible memory (used for Tier-1 KV spill past `vram_ctx`).
+    pub fn alloc_host_mapped_zero(dev: c_int, bytes: usize) -> Self {
+        extern "C" {
+            fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
+        }
+        let aligned = (bytes.max(16) + 4095) & !4095;
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(posix_memalign(&mut host_ptr, 4096, aligned), 0, "posix_memalign host_mapped_zero");
+            std::ptr::write_bytes(host_ptr as *mut u8, 0, aligned);
+        }
+        cuda_check(unsafe { fc_set_device(dev) }, "host_mapped_zero set_dev");
+        cuda_check(unsafe { fc_host_register_mapped(host_ptr, aligned) }, "host_mapped_zero register");
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        cuda_check(unsafe { fc_host_get_device_pointer(&mut dev_ptr, host_ptr) }, "host_mapped_zero get_dev_ptr");
+        Self {
+            dev,
+            ptr: dev_ptr,
+            bytes,
+            host_mapped: Some(host_ptr),
+        }
+    }
+
     /// Allocate page-aligned host RAM, copy `data`, and register it as zero-copy mapped
-    /// CUDA device memory (`cudaHostRegisterMapped`). Frees RTX 4080 VRAM for hot experts
-    /// on cold-lookup tensors like `token_embd.weight` (read 1-8 rows/step over TB5).
-    #[cfg(feature = "hybrid_runtime")]
+    /// device memory (`cudaHostRegisterMapped` / `hipHostRegisterMapped`).
     pub fn upload_host_mapped(dev: c_int, data: &[u8]) -> Self {
         extern "C" {
             fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
@@ -521,9 +551,9 @@ impl DevBuf {
             }
         }
         cuda_check(unsafe { fc_set_device(dev) }, "host_mapped set_dev");
-        cuda_check(unsafe { crate::hybrid::fc_host_register_mapped(host_ptr, aligned) }, "host_mapped register");
+        cuda_check(unsafe { fc_host_register_mapped(host_ptr, aligned) }, "host_mapped register");
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();
-        cuda_check(unsafe { crate::hybrid::fc_host_get_device_pointer(&mut dev_ptr, host_ptr) }, "host_mapped get_dev_ptr");
+        cuda_check(unsafe { fc_host_get_device_pointer(&mut dev_ptr, host_ptr) }, "host_mapped get_dev_ptr");
         Self {
             dev,
             ptr: dev_ptr,
@@ -555,12 +585,11 @@ impl DevBuf {
 
 impl Drop for DevBuf {
     fn drop(&mut self) {
-        #[cfg(feature = "hybrid_runtime")]
         if let Some(hp) = self.host_mapped.take() {
             extern "C" { fn free(ptr: *mut c_void); }
             unsafe {
                 let _ = fc_set_device(self.dev);
-                let _ = crate::hybrid::fc_host_unregister(hp);
+                let _ = fc_host_unregister(hp);
                 free(hp);
             }
             return;

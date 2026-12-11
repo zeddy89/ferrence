@@ -445,7 +445,8 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
     float* __restrict__ part_o,
     void* __restrict__ out_ptr,
     int M, int pos_start_imm, const int32_t* __restrict__ d_pos,
-    int n_head, int n_head_kv, int top_k_blocks, int n_splits
+    int n_head, int n_head_kv, int top_k_blocks, int n_splits,
+    FcKvSpillArg sp
 ) {
     const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
     if (USE_DPOS && (((pos_start + M) >> 2) <= top_k_blocks)) return;
@@ -487,10 +488,17 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
     __shared__ float s_vd[8][8];
     __shared__ int   s_tok_valid[8];
 
-    const __half* kc_f16   = (const __half*)k_cache;
-    const __half* vc_f16   = (const __half*)v_cache;
-    const FcKvRowQ8* kc_q8 = (const FcKvRowQ8*)k_cache;
-    const FcKvRowQ8* vc_q8 = (const FcKvRowQ8*)v_cache;
+    const int kv_vctx = sp.vram_ctx;
+    const void* k_spill_raw = sp.k_spill;
+    const void* v_spill_raw = sp.v_spill;
+    const __half* kc_f16      = (const __half*)k_cache;
+    const __half* vc_f16      = (const __half*)v_cache;
+    const __half* kc_f16_sp   = (const __half*)k_spill_raw;
+    const __half* vc_f16_sp   = (const __half*)v_spill_raw;
+    const FcKvRowQ8* kc_q8    = (const FcKvRowQ8*)k_cache;
+    const FcKvRowQ8* vc_q8    = (const FcKvRowQ8*)v_cache;
+    const FcKvRowQ8* kc_q8_sp = (const FcKvRowQ8*)k_spill_raw;
+    const FcKvRowQ8* vc_q8_sp = (const FcKvRowQ8*)v_spill_raw;
 
     const int32_t* sel = selected_blocks + (size_t)tok * top_k_blocks;
     const int b_per_split = (top_k_blocks + n_splits - 1) / n_splits;
@@ -507,13 +515,13 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
         if (lane == 0) s_tok_valid[wid] = ok;
         if (ok) {
             if (!KV_Q8) {
-                const uint4* kp = (const uint4*)(kc_f16 + ((size_t)kv_pos * n_head_kv + kv_h) * 256);
-                const uint4* vp = (const uint4*)(vc_f16 + ((size_t)kv_pos * n_head_kv + kv_h) * 256);
+                const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 256);
+                const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 256);
                 s_k_f16[wid][lane] = kp[lane];
                 s_v_f16[wid][lane] = vp[lane];
             } else {
-                const FcKvRowQ8* kr = kc_q8 + ((size_t)kv_pos * n_head_kv + kv_h);
-                const FcKvRowQ8* vr = vc_q8 + ((size_t)kv_pos * n_head_kv + kv_h);
+                const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 1);
+                const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 1);
                 const uint2 kq = ((const uint2*)kr->q)[lane];
                 const uint2 vq = ((const uint2*)vr->q)[lane];
                 s_k_f16[wid][lane] = make_uint4(kq.x, kq.y, vq.x, vq.y);
@@ -570,13 +578,13 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
         if (wid < n_tail) {
             const int kv_pos = tail_start + wid;
             if (!KV_Q8) {
-                const uint4* kp = (const uint4*)(kc_f16 + ((size_t)kv_pos * n_head_kv + kv_h) * 256);
-                const uint4* vp = (const uint4*)(vc_f16 + ((size_t)kv_pos * n_head_kv + kv_h) * 256);
+                const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 256);
+                const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 256);
                 s_k_f16[wid][lane] = kp[lane];
                 s_v_f16[wid][lane] = vp[lane];
             } else {
-                const FcKvRowQ8* kr = kc_q8 + ((size_t)kv_pos * n_head_kv + kv_h);
-                const FcKvRowQ8* vr = vc_q8 + ((size_t)kv_pos * n_head_kv + kv_h);
+                const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 1);
+                const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, kv_pos, n_head_kv, kv_h, 1);
                 const uint2 kq = ((const uint2*)kr->q)[lane];
                 const uint2 vq = ((const uint2*)vr->q)[lane];
                 s_k_f16[wid][lane] = make_uint4(kq.x, kq.y, vq.x, vq.y);
@@ -696,24 +704,25 @@ static inline int fc_launch_attn_qsa_dpos(
     const int g_blocks = (gqa + 7) >> 3;
     dim3 g_dense(n_head_kv * g_blocks, FC_ATTN_NS_MAX);
     dim3 b1(32, 8);
+    const FcKvSpillArg sp = fc_kv_lookup_host(k_cache, v_cache);
     // 1. Short-context dense kernel (immediate exit when (d_pos[0] + M) / 4 > top_k_blocks)
     switch (M) {
-        case 1: k_attn_gqa_splitk_p1<1, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 2: k_attn_gqa_splitk_p1<2, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 3: k_attn_gqa_splitk_p1<3, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 4: k_attn_gqa_splitk_p1<4, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 5: k_attn_gqa_splitk_p1<5, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 6: k_attn_gqa_splitk_p1<6, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 7: k_attn_gqa_splitk_p1<7, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 8: k_attn_gqa_splitk_p1<8, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
-        case 16: k_attn_gqa_splitk_p1<16, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, top_k_blocks); break;
+        case 1: k_attn_gqa_splitk_p1<1, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 2: k_attn_gqa_splitk_p1<2, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 3: k_attn_gqa_splitk_p1<3, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 4: k_attn_gqa_splitk_p1<4, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 5: k_attn_gqa_splitk_p1<5, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 6: k_attn_gqa_splitk_p1<6, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 7: k_attn_gqa_splitk_p1<7, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 8: k_attn_gqa_splitk_p1<8, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 16: k_attn_gqa_splitk_p1<16, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
     }
     // 2. Long-context sparse kernel (immediate exit when (d_pos[0] + M) / 4 <= top_k_blocks)
     dim3 g_sparse(n_head_kv * g_blocks, FC_QSA_DECODE_SPLITS, M);
     k_attn_gqa_splitk_qsa_p1<true, KV_Q8, false, false><<<g_sparse, b1, 0, stream>>>(
         q, gate, k_cache, v_cache, selected_blocks,
         g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], nullptr,
-        M, 0, d_pos, n_head, n_head_kv, top_k_blocks, FC_QSA_DECODE_SPLITS
+        M, 0, d_pos, n_head, n_head_kv, top_k_blocks, FC_QSA_DECODE_SPLITS, sp
     );
     // 3. Unified split-K phase 2 reduction + sigmoid gate (+ optional Q8_1 pack)
     dim3 g2(n_head, M);
@@ -743,6 +752,7 @@ static inline int fc_launch_attn_qsa_host(
         );
     }
 
+    const FcKvSpillArg sp = fc_kv_lookup_host(k_cache, v_cache);
     const int gqa = n_head / n_head_kv;
     const int g_blocks = (gqa + 7) >> 3;
     dim3 b1(32, 8);
@@ -751,7 +761,7 @@ static inline int fc_launch_attn_qsa_host(
         k_attn_gqa_splitk_qsa_p1<false, KV_Q8, true, OUT_Q8_1><<<g1, b1, 0, stream>>>(
             q, gate, k_cache, v_cache, selected_blocks,
             nullptr, nullptr, nullptr, out_ptr,
-            M, pos_start, nullptr, n_head, n_head_kv, top_k_blocks, 1
+            M, pos_start, nullptr, n_head, n_head_kv, top_k_blocks, 1, sp
         );
         return (int)cudaGetLastError();
     }
@@ -763,7 +773,7 @@ static inline int fc_launch_attn_qsa_host(
     k_attn_gqa_splitk_qsa_p1<false, KV_Q8, false, false><<<g1, b1, 0, stream>>>(
         q, gate, k_cache, v_cache, selected_blocks,
         g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], nullptr,
-        M, pos_start, nullptr, n_head, n_head_kv, top_k_blocks, n_splits
+        M, pos_start, nullptr, n_head, n_head_kv, top_k_blocks, n_splits, sp
     );
     dim3 g2(n_head, M);
     k_attn_gqa_splitk_p2<false, OUT_Q8_1><<<g2, 32, 0, stream>>>(

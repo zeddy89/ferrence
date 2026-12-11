@@ -224,7 +224,7 @@ __global__ void k_attn_wmma_flash_p1(
     float* __restrict__ part_l,
     float* __restrict__ part_o,
     int M, int pos_start_imm, const int32_t* __restrict__ d_pos,
-    int n_splits_override, int n_head, int n_head_kv
+    int n_splits_override, int n_head, int n_head_kv, FcKvSpillArg sp
 ) {
     constexpr int BLK_M = NWARPS * 2;
     constexpr int BK = 16;
@@ -269,10 +269,17 @@ __global__ void k_attn_wmma_flash_p1(
     __shared__ _Float16 s_k[BK][256 + 8]; // 8.25 KiB
     __shared__ _Float16 s_vt[256][18];    // 9.0 KiB (36 B/row = 9 banks -> ZERO bank conflicts!)
 
+    const int kv_vctx = sp.vram_ctx;
+    const void* k_spill_raw = sp.k_spill;
+    const void* v_spill_raw = sp.v_spill;
     const __half* kc_f16 = (const __half*)k_cache;
     const __half* vc_f16 = (const __half*)v_cache;
+    const __half* kc_f16_sp = (const __half*)k_spill_raw;
+    const __half* vc_f16_sp = (const __half*)v_spill_raw;
     const FcKvRowQ8* kc_q8 = (const FcKvRowQ8*)k_cache;
     const FcKvRowQ8* vc_q8 = (const FcKvRowQ8*)v_cache;
+    const FcKvRowQ8* kc_q8_sp = (const FcKvRowQ8*)k_spill_raw;
+    const FcKvRowQ8* vc_q8_sp = (const FcKvRowQ8*)v_spill_raw;
 
     const int prefix_limit = pos_start + blk_tok_base;
     const int prefix_end   = (t_end < prefix_limit) ? t_end : prefix_limit;
@@ -282,16 +289,16 @@ __global__ void k_attn_wmma_flash_p1(
         for (int row = wid; row < BK; row += NWARPS) {
             const int t_load = t_base + row;
             if (!KV_Q8) {
-                const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
-                const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
+                const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
+                const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
                 *(uint4*)(&s_k[row][lane * 8]) = kp[lane];
                 union { uint4 u; _Float16 h[8]; } vv;
                 vv.u = vp[lane];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) s_vt[lane * 8 + j][row] = vv.h[j];
             } else {
-                const FcKvRowQ8* kr = kc_q8 + ((size_t)t_load * n_head_kv + kv_h);
-                const FcKvRowQ8* vr = vc_q8 + ((size_t)t_load * n_head_kv + kv_h);
+                const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
+                const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
                 const uint2 kq2 = *(const uint2*)(kr->q + lane * 8);
                 const uint2 vq2 = *(const uint2*)(vr->q + lane * 8);
                 const float kd = __half2float(kr->d[lane >> 2]);
@@ -317,16 +324,16 @@ __global__ void k_attn_wmma_flash_p1(
             if (row < n_valid) {
                 const int t_load = t_base + row;
                 if (!KV_Q8) {
-                    const uint4* kp = (const uint4*)(kc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
-                    const uint4* vp = (const uint4*)(vc_f16 + ((size_t)t_load * n_head_kv + kv_h) * 256);
+                    const uint4* kp = (const uint4*)fc_kv_row_const(kc_f16, kc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
+                    const uint4* vp = (const uint4*)fc_kv_row_const(vc_f16, vc_f16_sp, kv_vctx, t_load, n_head_kv, kv_h, 256);
                     *(uint4*)(&s_k[row][lane * 8]) = kp[lane];
                     union { uint4 u; _Float16 h[8]; } vv;
                     vv.u = vp[lane];
 #pragma unroll
                     for (int j = 0; j < 8; ++j) s_vt[lane * 8 + j][row] = vv.h[j];
                 } else {
-                    const FcKvRowQ8* kr = kc_q8 + ((size_t)t_load * n_head_kv + kv_h);
-                    const FcKvRowQ8* vr = vc_q8 + ((size_t)t_load * n_head_kv + kv_h);
+                    const FcKvRowQ8* kr = fc_kv_row_const(kc_q8, kc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
+                    const FcKvRowQ8* vr = fc_kv_row_const(vc_q8, vc_q8_sp, kv_vctx, t_load, n_head_kv, kv_h, 1);
                     const uint2 kq2 = *(const uint2*)(kr->q + lane * 8);
                     const uint2 vq2 = *(const uint2*)(vr->q + lane * 8);
                     const float kd = __half2float(kr->d[lane >> 2]);
@@ -430,36 +437,37 @@ static inline int fc_launch_attn_decode_wmma(
 
     k_attn_pack_q_f16<<<M * 16, 64, 0, stream>>>(q, g_attn_q_f16[dev], M);
 
+    const FcKvSpillArg sp = fc_kv_lookup_host(k_cache, v_cache);
     dim3 g1(n_head_kv, FC_ATTN_NS_MAX, 1);
     if (M <= 2) {
         k_attn_wmma_flash_p1<1, USE_DPOS, KV_Q8, false, false><<<g1, dim3(32, 1), 0, stream>>>(
             g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            M, pos_start, d_pos, 0, n_head, n_head_kv
+            M, pos_start, d_pos, 0, n_head, n_head_kv, sp
         );
     } else if (M <= 4) {
         k_attn_wmma_flash_p1<2, USE_DPOS, KV_Q8, false, false><<<g1, dim3(32, 2), 0, stream>>>(
             g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            M, pos_start, d_pos, 0, n_head, n_head_kv
+            M, pos_start, d_pos, 0, n_head, n_head_kv, sp
         );
     } else if (M <= 6) {
         k_attn_wmma_flash_p1<3, USE_DPOS, KV_Q8, false, false><<<g1, dim3(32, 3), 0, stream>>>(
             g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            M, pos_start, d_pos, 0, n_head, n_head_kv
+            M, pos_start, d_pos, 0, n_head, n_head_kv, sp
         );
     } else if (M <= 8) {
         k_attn_wmma_flash_p1<4, USE_DPOS, KV_Q8, false, false><<<g1, dim3(32, 4), 0, stream>>>(
             g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            M, pos_start, d_pos, 0, n_head, n_head_kv
+            M, pos_start, d_pos, 0, n_head, n_head_kv, sp
         );
     } else {
         k_attn_wmma_flash_p1<8, USE_DPOS, KV_Q8, false, false><<<g1, dim3(32, 8), 0, stream>>>(
             g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            M, pos_start, d_pos, 0, n_head, n_head_kv
+            M, pos_start, d_pos, 0, n_head, n_head_kv, sp
         );
     }
 
@@ -501,20 +509,21 @@ static inline int fc_launch_attn_prefill_wmma(
     if (n_splits > max_s_len) n_splits = max_s_len;
     if (n_splits < 1) n_splits = 1;
 
+    const FcKvSpillArg sp = fc_kv_lookup_host(k_cache, v_cache);
     dim3 g1(n_head_kv, n_splits, n_q_tiles);
     dim3 b1(32, NWARPS);
     if (n_splits == 1) {
         k_attn_wmma_flash_p1<NWARPS, false, KV_Q8, true, OUT_Q8_1><<<g1, b1, 0, stream>>>(
             g_attn_q_f16[dev], gate, k_cache, v_cache, out_ptr,
             nullptr, nullptr, nullptr,
-            M, pos_start, nullptr, 1, n_head, n_head_kv
+            M, pos_start, nullptr, 1, n_head, n_head_kv, sp
         );
     } else {
         if (!g_attn_part_m[dev]) fc_init_attn_splitk_scratch_dev(dev);
         k_attn_wmma_flash_p1<NWARPS, false, KV_Q8, false, false><<<g1, b1, 0, stream>>>(
             g_attn_q_f16[dev], nullptr, k_cache, v_cache, nullptr,
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            M, pos_start, nullptr, n_splits, n_head, n_head_kv
+            M, pos_start, nullptr, n_splits, n_head, n_head_kv, sp
         );
         dim3 g2(n_head, M);
         k_attn_gqa_splitk_p2<false, OUT_Q8_1><<<g2, 32, 0, stream>>>(

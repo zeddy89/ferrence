@@ -2,7 +2,7 @@
 
 A zero-Python **Rust + CUDA / ROCm HIP** inference engine built from scratch for **Qwen4 (`qwen4exp`)** MoE models (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` 177B).
 
-Compiles to a single native binary with an OpenAI-compatible HTTP/SSE server, live web dashboard, native **DFlash2** speculative decoding, **QSA** sparse attention (up to 256K context), **multimodal vision (3D IMRoPE)**, and **3-tier text+image prefix caching**.
+Compiles to a single native binary with an OpenAI-compatible HTTP/SSE server, live web dashboard, native **DFlash2** speculative decoding, **QSA** sparse attention (up to **1M context** via tiered VRAM + zero-copy host-RAM KV spill), **multimodal vision (3D IMRoPE)**, and **3-tier text+image prefix caching**.
 
 ## Backends
 

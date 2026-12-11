@@ -19,7 +19,7 @@
 ### Context, KV cache & speculative decoding
 | Flag | Default | Description |
 |---|---|---|
-| `--max-ctx <N>` | `2048` | Max context length allocated in KV cache (e.g. `131072` or `262144`) |
+| `--max-ctx <N>` | `2048` | Max context length (e.g. `262144`, or `1048576` with automatic tiered VRAM + zero-copy host-RAM KV spill past 256K) |
 | `--kv-quant <f16\|q8>` | `f16` | **`q8`** (`272 B/row`) halves KV VRAM and doubles long-context attention bandwidth |
 | `--max-batch <N>` | `256` | Prefill chunk size (`256` recommended for hybrid, `512` for pure HIP) |
 | `--prefix-cache-mb <N>` | `2048` | Host RAM budget in MiB for the 3-tier prefix cache (`16384` on 128 GB hosts; `0` disables) |
@@ -55,11 +55,13 @@
 | `FERRENCE_WMMA_M` | `2` (`gfx12*`) / `16` (`gfx11*`) | Minimum `M` threshold for native small-M INT8 WMMA Q8_0 dense GEMM (`99` disables) |
 | `FERRENCE_NO_COPY_DRAFT=1` | `0` | Disable lossless suffix/copy drafter before DFlash2 |
 | `FERRENCE_NO_ASYNC_DRAFT=1` | `0` | Disable overlapping GPU DFlash2 draft launch with SSE emission |
+| `FERRENCE_KV_VRAM_CTX` | `262144` | Tier-0 VRAM KV cap before spilling positions `vram_ctx..max_ctx` to zero-copy host RAM (`0` = keep all KV in VRAM) |
 
 ---
 
 ## 3. Tuning Tips & Running Tests
 
+- **Tiered 1M context (`--max-ctx 1048576 --kv-quant q8`):** Keeps positions `0..262,144` (`2.66 GiB`) + the full 1M QSA indexer (`640 MiB`) in GPU VRAM and spills `262,144..1,048,576` (`7.97 GiB`) into zero-copy mapped host RAM — zero slowdown under 256K, Static GPU Graphs stay enabled, and `UD-Q4_K_XL` / `UD-Q5_K_M` remain 256/256 All-Hot on 32 GB GPUs (C2 caps at `vram_ctx / 2 = 128K/slot`).
 - **Context vs. hot experts (16–20 GB hot GPU):** `262K` Q8 KV + QSA uses ~3.0 GiB VRAM; dropping to `--max-ctx 131072` frees ~1.5 GiB for ~20 extra hot experts/layer.
 - **Always use `--kv-quant q8`:** Halves KV VRAM and doubles long-context attention throughput with negligible quality impact.
 - **Keep `--verify-m auto --adapt-gamma 1.30` in hybrid overflow mode:** Avoids wasting cold-GPU bandwidth on low-confidence draft tokens.

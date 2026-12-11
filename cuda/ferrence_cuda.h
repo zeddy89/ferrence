@@ -552,6 +552,16 @@ int fc_attn_gqa_qsa(
     int kv_q8, int out_q8_1, void* stream
 );
 
+// Register tiered VRAM -> zero-copy Host-RAM KV spill table in GPU constant memory.
+// Pass count=0 to clear/disable spilling on `dev`.
+int fc_kv_spill_register(
+    int dev,
+    const void* const* vram_ptrs,
+    void* const* spill_ptrs,
+    int count,
+    int vram_ctx
+);
+
 #ifdef __cplusplus
 }
 #endif
