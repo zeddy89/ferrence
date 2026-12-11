@@ -404,7 +404,7 @@ impl TelemetryHandle {
                 };
 
                 let mut g = bg.lock().unwrap();
-                let dec_val = if g.active.is_some() && (g.state == "Generating" || g.state == "Thinking") {
+                let dec_val = if g.active.is_some() && (g.state.starts_with("Generating") || g.state == "Thinking") {
                     g.live_decode_tps
                 } else {
                     0.0

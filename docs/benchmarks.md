@@ -71,6 +71,15 @@ All three regimes below ran the exact same 4-prompt coding/math suite + verbatim
 
 > Per-model `max_batch` in `models.json` keeps `Q8_0` overflow at `256` (zero hot experts evicted) while running `UD-Q5_K_M` at `512` and `UD-Q4_K_XL` at `1024`.
 
+### 2D. Qwen3.8-Flash-Next (`177B UD-Q4_K_XL`, Dual-HIP `181/331` Hot/Cold, `libhrx`)
+
+Teacher-forced `--bench-replay --split-layer 6 --replay-ctx 512 --replay-rounds 15` (`embd=2560`, `inter=640`, `top_k=10`, `hc_low_rank=320`, 48 layers, `29.86 GiB` R9700 + `46.37 GiB` 8060S):
+
+| Build | Replay `M=8` med *(min / p90)* | `T(M)` `M=2 .. M=8` | Live Prompt `verify` *(~70% hot)* | Notes |
+|---|---:|---:|---:|---|
+| Pre-177B kernels (`25e9078`) | `48.03 ms` *(`44.58 / 51.29`)* | `29.11 .. 47.74 ms` | `35.89 ms` *(`ev_tx=17.48 ms`)* | Ungrouped `Q5_1`/`Q8_0` hot down, unfused `lr=320` HC-mix, 2-pass `embd=2560` norm |
+| **177B HIP kernels** | **`47.28 ms`** *(`43.36 / 49.48`)* | **`28.04 .. 46.23 ms`** | **`32.19 ms`** *(`ev_tx=16.18 ms`, **`-10.3%`**)* | Grouped pipelined `Q5_1`/`Q8_0` hot down, fused `lr=320` HC-mix, single-pass `embd=2560` norm |
+
 ---
 
 ## 3. Flagship Native PCIe Hybrid — RTX 5080 (16 GB) + R9700 (32 GB)

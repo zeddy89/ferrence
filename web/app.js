@@ -856,24 +856,34 @@
     }
 
     // Hero DECODE
-    const isGen = d.active !== null && (d.state === 'Generating' || d.state === 'Thinking');
+    const stStr = d.state || '';
+    const isGen = d.active !== null && (stStr.startsWith('Generating') || stStr === 'Thinking');
+    const isC2 = stStr.includes('C2');
     const decVal = isGen ? d.live_decode_tps : (d.last_request ? d.last_request.decode_tps : 0);
     const decKpi = $('dec-kpi');
     if (decVal > 0) {
-      animDec.set(decVal);
+      animDec.set(decVal, document.hidden);
+      if (document.hidden) decKpi.textContent = decVal.toFixed(1);
     } else {
       animDec.clear();
       decKpi.textContent = '-';
     }
     decKpi.classList.toggle('live', isGen);
-    $('dec-scope').textContent = isGen ? 'live' : d.state === 'Loading' ? 'switching' : 'last request';
+    const lastScope = (d.last_request && d.last_request.model)
+      ? `last · ${shortModelTag(d.last_request.model)}`
+      : 'last request';
+    $('dec-scope').textContent = isGen
+      ? (isC2 ? 'live · C2' : 'live')
+      : stStr === 'Loading' ? 'switching'
+      : lastScope;
 
-    if (d.state === 'Loading') {
+    if (stStr === 'Loading') {
       $('dec-sub').textContent = d.status_detail || 'loading model weights...';
     } else if (d.active) {
       const dfTxt = d.dflash.enabled ? ` · DFlash2 ${d.active.dflash_accept.toFixed(2)}/8` : '';
-      $('dec-sub').textContent = `1 busy · ${fmtInt(d.active.output_tokens)}/${fmtCompact(d.active.max_tokens)} tok${dfTxt}`;
-    } else if (d.state === 'Unloaded') {
+      const busyTxt = isC2 ? '2 busy (C2)' : '1 busy';
+      $('dec-sub').textContent = `${busyTxt} · ${fmtInt(d.active.output_tokens)}/${fmtCompact(d.active.max_tokens)} tok${dfTxt}`;
+    } else if (stStr === 'Unloaded') {
       $('dec-sub').textContent = 'unloaded · VRAM free';
     } else if (d.dflash.enabled) {
       $('dec-sub').textContent = `1 slot · idle · DFlash2 ${d.dflash.verify_mode}`;
@@ -1148,8 +1158,9 @@
       if (res.ok) {
         const data = await res.json();
         render(data);
-        const fast = modelBusy || data.state === 'Generating' || data.state === 'Thinking' ||
-          data.state === 'Prefilling' || data.state === 'Loading' || data.queue_depth > 0;
+        const stPoll = data.state || '';
+        const fast = modelBusy || stPoll.startsWith('Generating') || stPoll === 'Thinking' ||
+          stPoll === 'Prefilling' || stPoll === 'Loading' || data.queue_depth > 0;
         nextMs = fast ? 250 : 600;
       }
     } catch (_) {

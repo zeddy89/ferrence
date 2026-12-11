@@ -889,7 +889,7 @@ impl Qwen4Engine {
                 cuda_check(fc_gemv_q8_1(w_down_inject.ptr(), w_down_inject.dt(), s.qx_xn.ptr, s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, down_n, hc_dim, s.stream), "hc_down");
                 let mut cur_quantized = false;
                 #[cfg(feature = "hip")]
-                let use_fused_hc = w_up.dt() == 8 && lr == 256 && hc == 4 && (embd % 32) == 0 && (1..=8).contains(&m);
+                let use_fused_hc = w_up.dt() == 8 && (lr == 256 || lr == 320) && hc == 4 && (embd % 32) == 0 && (1..=8).contains(&m);
                 #[cfg(not(feature = "hip"))]
                 let use_fused_hc = false;
                 if use_fused_hc {
@@ -4372,5 +4372,250 @@ mod hip_moe_tests {
             }
         }
         unsafe { let _ = fc_stream_destroy(stream); }
+    }
+
+    #[test]
+    fn test_hip_177b_kernels_parity_e2e() {
+        let n_dev = unsafe { fc_device_count() }.max(1);
+        for dev in 0..n_dev {
+            cuda_check(unsafe { fc_set_device(dev) }, "177b set_dev");
+            cuda_check(unsafe { fc_init_scratch(dev) }, "177b init_scratch");
+            let mut stream: *mut c_void = std::ptr::null_mut();
+            cuda_check(unsafe { fc_stream_create(&mut stream) }, "177b stream");
+
+            let embd = 2560usize;
+            let hc = 4usize;
+            let lr = 320usize;
+            let inter = 640usize;
+            let top_k = 10usize;
+            let n_exp = 16usize;
+            let eps = 1e-6f32;
+            let mut rng = 0x177B_CAFE_9001_55AAu64;
+
+            // 1. Test k_hc_norm_q8_1_v5a (DO_COMBINE=false & true) for embd=2560
+            for &m in &[1usize, 8usize] {
+                let res_h: Vec<f32> = (0..m * hc * embd).map(|_| lcg(&mut rng)).collect();
+                let bo_h: Vec<f32> = (0..m * embd).map(|_| lcg(&mut rng) * 0.5).collect();
+                let inj_h: Vec<f32> = (0..m * hc).map(|_| lcg(&mut rng)).collect();
+                let wnorm_h: Vec<f32> = (0..hc * embd).map(|_| 0.7 + lcg(&mut rng)).collect();
+
+                let d_res = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(res_h.as_ptr() as *const u8, res_h.len() * 4) });
+                let d_bo = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(bo_h.as_ptr() as *const u8, bo_h.len() * 4) });
+                let d_inj = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(inj_h.as_ptr() as *const u8, inj_h.len() * 4) });
+                let d_wn = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(wnorm_h.as_ptr() as *const u8, wnorm_h.len() * 4) });
+                let d_xn = DevBuf::alloc_zero(dev, m * hc * embd * 4);
+                let d_qx = DevBuf::alloc_zero(dev, m * hc * (embd / 32) * 36);
+
+                unsafe {
+                    cuda_check(fc_hc_combine_norm_q8_1(
+                        d_res.as_f32_mut(), d_bo.as_f32(), d_inj.as_f32(), d_wn.as_f32(),
+                        d_xn.as_f32_mut(), d_qx.ptr, m as c_int, embd as c_int, hc as c_int, eps, stream
+                    ), "177b hc_combine_norm");
+                    cuda_check(fc_stream_sync(stream), "177b sync norm");
+                }
+                let mut g_res = vec![0.0f32; m * hc * embd];
+                let mut g_xn = vec![0.0f32; m * hc * embd];
+                unsafe {
+                    cuda_check(fc_memcpy_d2h(g_res.as_mut_ptr() as *mut c_void, d_res.ptr, g_res.len() * 4), "d2h res");
+                    cuda_check(fc_memcpy_d2h(g_xn.as_mut_ptr() as *mut c_void, d_xn.ptr, g_xn.len() * 4), "d2h xn");
+                }
+                let mut max_err = 0.0f32;
+                for t in 0..m {
+                    for c in 0..hc {
+                        let w_inj = 2.0 * sigmoid(inj_h[t * hc + c]);
+                        let mut ss = 0.0f32;
+                        let mut row = vec![0.0f32; embd];
+                        for d in 0..embd {
+                            let v = res_h[(t * hc + c) * embd + d] + bo_h[t * embd + d] * w_inj;
+                            row[d] = v;
+                            ss += v * v;
+                            max_err = max_err.max((g_res[(t * hc + c) * embd + d] - v).abs());
+                        }
+                        let inv = 1.0 / (ss / (embd as f32) + eps).sqrt();
+                        for d in 0..embd {
+                            let exp = row[d] * inv * wnorm_h[c * embd + d];
+                            max_err = max_err.max((g_xn[(t * hc + c) * embd + d] - exp).abs());
+                        }
+                    }
+                }
+                eprintln!("[177B test dev={dev}] hc_combine_norm embd=2560 M={m}: max_err={max_err:.7}");
+                assert!(max_err < 1e-4, "hc_combine_norm dev={dev} M={m} err={max_err}");
+            }
+
+            // 2. Test k_hc_mix_fused_q8_1_lr320 vs reference (unfused qlo path + CPU f32)
+            let wup_f: Vec<f32> = (0..(hc * embd) * lr).map(|_| lcg(&mut rng) * 0.15).collect();
+            let (wup_q8, wup_ref) = pack_q8_0(&wup_f);
+            let d_wup = DevBuf::upload(dev, &wup_q8);
+            for &m in &[1usize, 5usize, 8usize] {
+                for &has_inj in &[0i32, 1i32] {
+                    let stride = if has_inj != 0 { lr + hc } else { lr };
+                    let lo_inj: Vec<f32> = (0..m * stride).map(|_| lcg(&mut rng)).collect();
+                    let xn_h: Vec<f32> = (0..m * hc * embd).map(|_| lcg(&mut rng)).collect();
+                    let d_lo_inj = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(lo_inj.as_ptr() as *const u8, lo_inj.len() * 4) });
+                    let d_xn = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(xn_h.as_ptr() as *const u8, xn_h.len() * 4) });
+                    let d_inj_f = DevBuf::alloc_zero(dev, m * hc * 4);
+                    let d_cur_f = DevBuf::alloc_zero(dev, m * embd * 4);
+                    let d_qcur_f = DevBuf::alloc_zero(dev, m * (embd / 32) * 36);
+
+                    let d_qlo_u = DevBuf::alloc_zero(dev, m * (lr / 32) * 36);
+                    let d_inj_u = DevBuf::alloc_zero(dev, m * hc * 4);
+                    let d_cur_u = DevBuf::alloc_zero(dev, m * embd * 4);
+                    let d_qcur_u = DevBuf::alloc_zero(dev, m * (embd / 32) * 36);
+
+                    unsafe {
+                        cuda_check(fc_hc_mix_fused_q8_1(
+                            d_wup.ptr, 8, d_lo_inj.as_f32(), d_xn.as_f32(),
+                            if has_inj != 0 { d_inj_f.as_f32_mut() } else { std::ptr::null_mut() },
+                            d_cur_f.as_f32_mut(), d_qcur_f.ptr,
+                            m as c_int, embd as c_int, hc as c_int, lr as c_int, has_inj, stream
+                        ), "177b hc_mix_fused");
+                        cuda_check(fc_hc_scale_silu_split_q8_1(
+                            d_lo_inj.as_f32(), d_qlo_u.ptr,
+                            if has_inj != 0 { d_inj_u.as_f32_mut() } else { std::ptr::null_mut() },
+                            m as c_int, lr as c_int, hc as c_int, has_inj, stream
+                        ), "177b hc_split_ref");
+                        cuda_check(fc_hc_up_pre_mix_qlo(
+                            d_wup.ptr, 8, d_qlo_u.ptr, d_xn.as_f32(), d_cur_u.as_f32_mut(),
+                            m as c_int, embd as c_int, hc as c_int, lr as c_int, stream
+                        ), "177b hc_up_ref");
+                        cuda_check(fc_quantize_q8_1(d_cur_u.as_f32(), d_qcur_u.ptr, m as c_int, embd as c_int, stream), "177b qcur_ref");
+                        cuda_check(fc_stream_sync(stream), "177b sync hc_mix");
+                    }
+                    let mut cur_f = vec![0.0f32; m * embd];
+                    let mut cur_u = vec![0.0f32; m * embd];
+                    let mut inj_f = vec![0.0f32; m * hc];
+                    let mut inj_u = vec![0.0f32; m * hc];
+                    unsafe {
+                        cuda_check(fc_memcpy_d2h(cur_f.as_mut_ptr() as *mut c_void, d_cur_f.ptr, cur_f.len() * 4), "d2h cur_f");
+                        cuda_check(fc_memcpy_d2h(cur_u.as_mut_ptr() as *mut c_void, d_cur_u.ptr, cur_u.len() * 4), "d2h cur_u");
+                        if has_inj != 0 {
+                            cuda_check(fc_memcpy_d2h(inj_f.as_mut_ptr() as *mut c_void, d_inj_f.ptr, inj_f.len() * 4), "d2h inj_f");
+                            cuda_check(fc_memcpy_d2h(inj_u.as_mut_ptr() as *mut c_void, d_inj_u.ptr, inj_u.len() * 4), "d2h inj_u");
+                        }
+                    }
+                    let mut qcur_f = vec![0u8; m * (embd / 32) * 36];
+                    let mut qcur_u = vec![0u8; m * (embd / 32) * 36];
+                    unsafe {
+                        cuda_check(fc_memcpy_d2h(qcur_f.as_mut_ptr() as *mut c_void, d_qcur_f.ptr, qcur_f.len()), "d2h qcur_f");
+                        cuda_check(fc_memcpy_d2h(qcur_u.as_mut_ptr() as *mut c_void, d_qcur_u.ptr, qcur_u.len()), "d2h qcur_u");
+                    }
+                    assert_eq!(qcur_f, qcur_u, "hc_mix_lr320 qx_cur_out byte mismatch M={m} inj={has_inj}");
+                    let diff_vs_unfused = cur_f.iter().zip(cur_u.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let inj_diff = inj_f.iter().zip(inj_u.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    // Also check against exact FP32 CPU reference
+                    let mut cpu_err = 0.0f32;
+                    for t in 0..m {
+                        let lo_s: Vec<f32> = (0..lr).map(|k| silu(lo_inj[t * stride + k] * 0.25)).collect();
+                        for d in 0..embd {
+                            let mut sum = 0.0f32;
+                            for c in 0..hc {
+                                let row = &wup_ref[(c * embd + d) * lr..(c * embd + d + 1) * lr];
+                                let g: f32 = row.iter().zip(lo_s.iter()).map(|(a, b)| a * b).sum();
+                                sum += xn_h[(t * hc + c) * embd + d] * sigmoid(g);
+                            }
+                            cpu_err = cpu_err.max((cur_f[t * embd + d] - sum * 0.25).abs());
+                        }
+                    }
+                    eprintln!("[177B test dev={dev}] hc_mix_lr320 M={m} inj={has_inj}: vs_unfused={diff_vs_unfused:.7}, inj_diff={inj_diff:.7}, vs_cpu={cpu_err:.6}");
+                    assert!(diff_vs_unfused < 1e-4, "hc_mix_lr320 vs_unfused={diff_vs_unfused}");
+                    assert!(inj_diff < 1e-6, "hc_mix_lr320 inj_diff={inj_diff}");
+                    assert!(cpu_err < 1e-2, "hc_mix_lr320 cpu_err={cpu_err}");
+                }
+            }
+
+            // 3. Test k_moe_down_grouped_q5_1_pipe2 & k_moe_down_grouped_q8_0_pipe2 (inter=640, top_k=10, N=2560, masked -1 hot_ids)
+            let wd_f: Vec<f32> = (0..n_exp * embd * inter).map(|_| lcg(&mut rng) * 0.1).collect();
+            let (wd_q8, wd_q8_ref) = pack_q8_0(&wd_f);
+            // Pack Q5_1 manually: 24 bytes per 32 floats (f16 d, f16 m, u32 qh, 16 bytes qs)
+            let mut wd_q51 = Vec::with_capacity((wd_f.len() / 32) * 24);
+            let mut wd_q51_ref = vec![0.0f32; wd_f.len()];
+            for blk in 0..(wd_f.len() / 32) {
+                let sl = &wd_f[blk * 32..blk * 32 + 32];
+                let mn = sl.iter().cloned().fold(f32::INFINITY, f32::min);
+                let mx = sl.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let d = (mx - mn) / 31.0;
+                let d16 = half::f16::from_f32(d);
+                let m16 = half::f16::from_f32(mn);
+                let df = d16.to_f32();
+                let mf = m16.to_f32();
+                wd_q51.extend_from_slice(&d16.to_le_bytes());
+                wd_q51.extend_from_slice(&m16.to_le_bytes());
+                let mut qh = 0u32;
+                let mut qs = [0u8; 16];
+                for i in 0..16 {
+                    let q0 = if df > 0.0 { ((sl[i] - mf) / df).round().clamp(0.0, 31.0) as u8 } else { 0 };
+                    let q1 = if df > 0.0 { ((sl[i + 16] - mf) / df).round().clamp(0.0, 31.0) as u8 } else { 0 };
+                    qs[i] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                    if (q0 & 0x10) != 0 { qh |= 1u32 << i; }
+                    if (q1 & 0x10) != 0 { qh |= 1u32 << (i + 16); }
+                    wd_q51_ref[blk * 32 + i] = mf + df * (q0 as f32);
+                    wd_q51_ref[blk * 32 + i + 16] = mf + df * (q1 as f32);
+                }
+                wd_q51.extend_from_slice(&qh.to_le_bytes());
+                wd_q51.extend_from_slice(&qs);
+            }
+
+            for &(dt, name, wd_bytes, wd_ref) in &[(7i32, "Q5_1", &wd_q51, &wd_q51_ref), (8i32, "Q8_0", &wd_q8, &wd_q8_ref)] {
+                let d_wd = DevBuf::upload(dev, wd_bytes);
+                for &m in &[1usize, 8usize] {
+                    let h_in: Vec<f32> = (0..m * top_k * inter).map(|_| lcg(&mut rng)).collect();
+                    let cur_x: Vec<f32> = (0..m * embd).map(|_| lcg(&mut rng)).collect();
+                    let shexp_h: Vec<f32> = (0..m * embd).map(|_| lcg(&mut rng) * 0.2).collect();
+                    let sgw_h: Vec<f32> = (0..embd).map(|_| lcg(&mut rng) * 0.05).collect();
+                    let mut hot_ids = vec![0i32; m * top_k];
+                    let mut ewts = vec![0.0f32; m * top_k];
+                    for t in 0..m {
+                        for k in 0..top_k {
+                            // Mix hot slots with -1 cold masks and shared experts across tokens!
+                            hot_ids[t * top_k + k] = if (t + k) % 3 == 0 { -1 } else { ((t * 2 + k) % n_exp) as i32 };
+                            ewts[t * top_k + k] = 0.05 + 0.01 * (k as f32);
+                        }
+                    }
+                    let d_h = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(h_in.as_ptr() as *const u8, h_in.len() * 4) });
+                    let d_qh = DevBuf::alloc_zero(dev, m * top_k * (inter / 32) * 36);
+                    let d_cur = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(cur_x.as_ptr() as *const u8, cur_x.len() * 4) });
+                    let d_sh = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(shexp_h.as_ptr() as *const u8, shexp_h.len() * 4) });
+                    let d_sgw = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(sgw_h.as_ptr() as *const u8, sgw_h.len() * 4) });
+                    let d_ids = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(hot_ids.as_ptr() as *const u8, hot_ids.len() * 4) });
+                    let d_wts = DevBuf::upload(dev, unsafe { std::slice::from_raw_parts(ewts.as_ptr() as *const u8, ewts.len() * 4) });
+                    let d_sc = DevBuf::alloc_zero(dev, m * 4);
+                    let d_out = DevBuf::alloc_zero(dev, m * embd * 4);
+                    unsafe {
+                        cuda_check(fc_quantize_q8_1(d_h.as_f32(), d_qh.ptr, (m * top_k) as c_int, inter as c_int, stream), "177b qh");
+                        cuda_check(crate::hybrid::fc_moe_down_hot_only_q8_1(
+                            d_wd.ptr, dt, d_qh.ptr, d_h.as_f32(),
+                            d_ids.as_i32(), d_wts.as_f32(),
+                            d_sh.as_f32(), d_sgw.as_f32(), d_cur.as_f32(),
+                            d_sc.as_f32_mut(), d_out.as_f32_mut(),
+                            m as c_int, top_k as c_int, embd as c_int, inter as c_int, embd as c_int, stream
+                        ), "177b moe_down_hot");
+                        cuda_check(fc_stream_sync(stream), "177b sync moe_down");
+                    }
+                    let mut g_out = vec![0.0f32; m * embd];
+                    unsafe { cuda_check(fc_memcpy_d2h(g_out.as_mut_ptr() as *mut c_void, d_out.ptr, g_out.len() * 4), "d2h out"); }
+                    let mut max_err = 0.0f32;
+                    for t in 0..m {
+                        let sg: f32 = sgw_h.iter().zip(&cur_x[t * embd..(t + 1) * embd]).map(|(a, b)| a * b).sum();
+                        let sh_sc = sigmoid(sg);
+                        for j in 0..embd {
+                            let mut exp = shexp_h[t * embd + j] * sh_sc;
+                            for k in 0..top_k {
+                                let eid = hot_ids[t * top_k + k];
+                                if eid >= 0 {
+                                    let hv = &h_in[(t * top_k + k) * inter..(t * top_k + k + 1) * inter];
+                                    let rd = &wd_ref[((eid as usize) * embd + j) * inter..((eid as usize) * embd + j + 1) * inter];
+                                    let dot: f32 = rd.iter().zip(hv.iter()).map(|(a, b)| a * b).sum();
+                                    exp += ewts[t * top_k + k] * dot;
+                                }
+                            }
+                            max_err = max_err.max((g_out[t * embd + j] - exp).abs());
+                        }
+                    }
+                    eprintln!("[177B test dev={dev}] moe_down_hot {name} inter=640 topk=10 N=2560 M={m}: max_err={max_err:.6}");
+                    assert!(max_err < 3e-2, "moe_down_hot {name} dev={dev} M={m} err={max_err}");
+                }
+            }
+            unsafe { let _ = fc_stream_destroy(stream); }
+        }
     }
 }

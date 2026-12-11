@@ -2127,6 +2127,10 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
         let mut req_copy_hits = 0usize;
         let mut slot1: Option<Slot1Session> = None;
         let mut c2_extra_tokens: usize = 0;
+        let mut win_t0 = t_dec;
+        let mut win_toks_base: usize = 0;
+        let mut win_tps: f64 = 0.0;
+        let mut live_dec_toks: usize = 0;
         if use_df {
             let df = dflash.as_deref_mut().unwrap();
             let (lm_ptr, lm_dt) = eng.lm_head_info();
@@ -2450,8 +2454,25 @@ Connection: close
                     let do_hist = last_hist_sample.elapsed().as_millis() >= 450;
                     if do_hist { last_hist_sample = Instant::now(); }
                     let hot_pct_now = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, do_hist);
-                    let dec_el = t_dec.elapsed().as_secs_f64();
-                    let live_tps = if gen_count > 1 && dec_el > 1e-4 { (gen_count - 1) as f64 / dec_el } else { 0.0 };
+                    live_dec_toks += nc0 + nc1;
+                    let win_dt = win_t0.elapsed().as_secs_f64();
+                    let win_dtoks = live_dec_toks.saturating_sub(win_toks_base);
+                    let live_tps = if win_dt >= 0.45 && win_dtoks > 0 {
+                        let inst = win_dtoks as f64 / win_dt;
+                        win_tps = if win_tps > 0.0 { 0.45 * win_tps + 0.55 * inst } else { inst };
+                        win_t0 = Instant::now();
+                        win_toks_base = live_dec_toks;
+                        win_tps
+                    } else if win_tps > 0.0 {
+                        if win_dt >= 0.18 && win_dtoks > 0 {
+                            0.65 * win_tps + 0.35 * (win_dtoks as f64 / win_dt)
+                        } else {
+                            win_tps
+                        }
+                    } else {
+                        let dec_el = t_dec.elapsed().as_secs_f64();
+                        if live_dec_toks > 0 && dec_el > 1e-4 { live_dec_toks as f64 / dec_el } else { 0.0 }
+                    };
                     let acc_now = if df_rounds > 0 { df_commits as f64 / df_rounds as f64 } else { 0.0 };
                     {
                         let mut g = tel.inner.lock().unwrap();
@@ -2715,8 +2736,25 @@ Connection: close
                 let do_hist = last_hist_sample.elapsed().as_millis() >= 450;
                 if do_hist { last_hist_sample = Instant::now(); }
                 let hot_pct_now = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, do_hist);
-                let dec_el = t_dec.elapsed().as_secs_f64();
-                let live_tps = if gen_count > 1 && dec_el > 1e-4 { (gen_count - 1) as f64 / dec_el } else { 0.0 };
+                live_dec_toks += n_commit;
+                let win_dt = win_t0.elapsed().as_secs_f64();
+                let win_dtoks = live_dec_toks.saturating_sub(win_toks_base);
+                let live_tps = if win_dt >= 0.45 && win_dtoks > 0 {
+                    let inst = win_dtoks as f64 / win_dt;
+                    win_tps = if win_tps > 0.0 { 0.45 * win_tps + 0.55 * inst } else { inst };
+                    win_t0 = Instant::now();
+                    win_toks_base = live_dec_toks;
+                    win_tps
+                } else if win_tps > 0.0 {
+                    if win_dt >= 0.18 && win_dtoks > 0 {
+                        0.65 * win_tps + 0.35 * (win_dtoks as f64 / win_dt)
+                    } else {
+                        win_tps
+                    }
+                } else {
+                    let dec_el = t_dec.elapsed().as_secs_f64();
+                    if live_dec_toks > 0 && dec_el > 1e-4 { live_dec_toks as f64 / dec_el } else { 0.0 }
+                };
                 let acc_now = if df_rounds > 0 { df_commits as f64 / df_rounds as f64 } else { 0.0 };
                 {
                     let mut g = tel.inner.lock().unwrap();
@@ -2779,12 +2817,29 @@ Connection: close
                     } else {
                         gt
                     };
+                    live_dec_toks += 1;
                     if step % 4 == 3 {
                         let do_hist = last_hist_sample.elapsed().as_millis() >= 450;
                         if do_hist { last_hist_sample = Instant::now(); }
                         let hot_pct_now = sync_hybrid_telemetry(eng, &tel, &mut hist_prev, do_hist);
-                        let dec_el = t_dec.elapsed().as_secs_f64();
-                        let live_tps = if gen_count > 1 && dec_el > 1e-4 { (gen_count - 1) as f64 / dec_el } else { 0.0 };
+                        let win_dt = win_t0.elapsed().as_secs_f64();
+                        let win_dtoks = live_dec_toks.saturating_sub(win_toks_base);
+                        let live_tps = if win_dt >= 0.45 && win_dtoks > 0 {
+                            let inst = win_dtoks as f64 / win_dt;
+                            win_tps = if win_tps > 0.0 { 0.45 * win_tps + 0.55 * inst } else { inst };
+                            win_t0 = Instant::now();
+                            win_toks_base = live_dec_toks;
+                            win_tps
+                        } else if win_tps > 0.0 {
+                            if win_dt >= 0.18 && win_dtoks > 0 {
+                                0.65 * win_tps + 0.35 * (win_dtoks as f64 / win_dt)
+                            } else {
+                                win_tps
+                            }
+                        } else {
+                            let dec_el = t_dec.elapsed().as_secs_f64();
+                            if live_dec_toks > 0 && dec_el > 1e-4 { live_dec_toks as f64 / dec_el } else { 0.0 }
+                        };
                         let mut g = tel.inner.lock().unwrap();
                         g.state = if req.is_chat && parser.is_thinking() { "Thinking".into() } else { "Generating".into() };
                         g.live_decode_tps = live_tps;
