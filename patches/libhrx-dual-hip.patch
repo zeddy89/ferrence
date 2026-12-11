@@ -1,0 +1,227 @@
+diff --git a/libhrx/src/binding/common/memory.c b/libhrx/src/binding/common/memory.c
+index 240b8883..eee07c34 100644
+--- a/libhrx/src/binding/common/memory.c
++++ b/libhrx/src/binding/common/memory.c
+@@ -3000,6 +3000,25 @@ iree_status_t iree_hal_streaming_memcpy_host_to_device_resolved(
+   }
+ 
+   if (!stream) {
++    if (src_ref.buffer) {
++      if (src_ref.buffer->memory_kind == IREE_HAL_STREAMING_MEMORY_KIND_DEVICE) {
++        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
++                                "host-to-device source is not host memory");
++      }
++      const iree_hal_transfer_operation_t copy_op = {
++          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
++          .copy =
++              {
++                  .source_buffer = src_ref.buffer->buffer,
++                  .source_offset = src_ref.offset,
++                  .target_buffer = dst_ref.buffer->buffer,
++                  .target_offset = dst_ref.offset,
++                  .region = region,
++              },
++      };
++      return iree_hal_streaming_direct_transfer_context_and_wait(context, 1,
++                                                                 &copy_op);
++    }
+     return iree_hal_streaming_direct_transfer_context_and_wait(context, 1,
+                                                                &operation);
+   }
+@@ -3052,9 +3071,11 @@ iree_status_t iree_hal_streaming_memcpy_host_to_device(
+       context, dst, size, stream, &owner_context, &dst_ref);
+   if (iree_status_is_ok(status)) {
+     iree_hal_streaming_buffer_ref_t src_ref = {0};
+-    if (stream &&
++    iree_hal_streaming_context_t* lookup_ctx =
++        stream ? stream->context : (owner_context ? owner_context : context);
++    if (lookup_ctx &&
+         iree_hal_streaming_memory_try_lookup(
+-            stream->context, (iree_hal_streaming_deviceptr_t)src, &src_ref)) {
++            lookup_ctx, (iree_hal_streaming_deviceptr_t)src, &src_ref)) {
+       status = iree_hal_streaming_buffer_ref_validate_range(&src_ref, size);
+     }
+     if (iree_status_is_ok(status)) {
+@@ -3100,6 +3121,25 @@ iree_status_t iree_hal_streaming_memcpy_device_to_host_resolved(
+     return iree_ok_status();
+   }
+   if (!stream) {
++    if (dst_ref.buffer) {
++      if (dst_ref.buffer->memory_kind == IREE_HAL_STREAMING_MEMORY_KIND_DEVICE) {
++        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
++                                "device-to-host destination is not host memory");
++      }
++      const iree_hal_transfer_operation_t copy_op = {
++          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
++          .copy =
++              {
++                  .source_buffer = src_ref.buffer->buffer,
++                  .source_offset = src_ref.offset,
++                  .target_buffer = dst_ref.buffer->buffer,
++                  .target_offset = dst_ref.offset,
++                  .region = region,
++              },
++      };
++      return iree_hal_streaming_direct_transfer_context_and_wait(context, 1,
++                                                                 &copy_op);
++    }
+     return iree_hal_streaming_direct_transfer_context_and_wait(context, 1,
+                                                                &operation);
+   }
+@@ -3162,9 +3202,11 @@ iree_status_t iree_hal_streaming_memcpy_device_to_host(
+       context, src, size, stream, &owner_context, &src_ref);
+   if (iree_status_is_ok(status)) {
+     iree_hal_streaming_buffer_ref_t dst_ref = {0};
+-    if (stream &&
++    iree_hal_streaming_context_t* lookup_ctx =
++        stream ? stream->context : (owner_context ? owner_context : context);
++    if (lookup_ctx &&
+         iree_hal_streaming_memory_try_lookup(
+-            stream->context, (iree_hal_streaming_deviceptr_t)dst, &dst_ref)) {
++            lookup_ctx, (iree_hal_streaming_deviceptr_t)dst, &dst_ref)) {
+       status = iree_hal_streaming_buffer_ref_validate_range(&dst_ref, size);
+     }
+     if (iree_status_is_ok(status)) {
+diff --git a/libhrx/src/binding/hip/api.c b/libhrx/src/binding/hip/api.c
+index 83a2e84e..e22ed547 100644
+--- a/libhrx/src/binding/hip/api.c
++++ b/libhrx/src/binding/hip/api.c
+@@ -6753,7 +6753,7 @@ HIPAPI hipError_t hipHostRegister(void* ptr, size_t size, unsigned int flags) {
+       iree_hip_host_flags_to_internal(flags);
+   iree_hal_memory_access_t access = IREE_HAL_MEMORY_ACCESS_NONE;
+   iree_status_t status =
+-      iree_hip_host_registration_reserve(ptr, size, internal_flags, &access);
++      iree_hip_host_registration_reserve(context, ptr, size, internal_flags, &access);
+ 
+   // Register the host memory using the internal function.
+   iree_hal_streaming_buffer_t* buffer = NULL;
+@@ -6761,7 +6761,7 @@ HIPAPI hipError_t hipHostRegister(void* ptr, size_t size, unsigned int flags) {
+     status = iree_hal_streaming_memory_register_host(
+         context, ptr, size, internal_flags, access, &buffer);
+     if (!iree_status_is_ok(status)) {
+-      iree_hip_host_registration_release(ptr);
++      iree_hip_host_registration_release(context, ptr);
+     }
+   }
+ 
+@@ -6837,7 +6837,7 @@ HIPAPI hipError_t hipHostUnregister(void* ptr) {
+ 
+   hipError_t result = hipSuccess;
+   if (iree_status_is_ok(status)) {
+-    iree_hip_host_registration_release(ptr);
++    iree_hip_host_registration_release(context, ptr);
+     result = hipSuccess;
+   } else {
+     iree_status_free(status);
+diff --git a/libhrx/src/binding/hip/host_registration.c b/libhrx/src/binding/hip/host_registration.c
+index 6a673530..af9fe284 100644
+--- a/libhrx/src/binding/hip/host_registration.c
++++ b/libhrx/src/binding/hip/host_registration.c
+@@ -15,6 +15,8 @@
+ #include "iree/base/threading/call_once.h"
+ 
+ typedef struct iree_hip_host_registration_t {
++  // Owning HIP context (allows distinct GPUs to import the same shared host pages).
++  const void* context;
+   // First byte of the logical HIP registration.
+   uintptr_t address;
+   // First byte after the logical HIP registration.
+@@ -151,7 +153,7 @@ static iree_status_t iree_hip_host_registration_query_access(
+ }
+ 
+ iree_status_t iree_hip_host_registration_reserve(
+-    const void* pointer, iree_host_size_t length,
++    const void* context, const void* pointer, iree_host_size_t length,
+     iree_hal_streaming_host_register_flags_t flags,
+     iree_hal_memory_access_t* out_access) {
+   IREE_ASSERT_ARGUMENT(out_access);
+@@ -162,6 +164,7 @@ iree_status_t iree_hip_host_registration_reserve(
+       iree_hip_host_registration_query_access(pointer, length, &access));
+ 
+   iree_hip_host_registration_t candidate = {
++      .context = context,
+       .address = (uintptr_t)pointer,
+       .end = (uintptr_t)pointer + length,
+       .policy = iree_hal_streaming_memory_host_import_policy(access, flags),
+@@ -175,6 +178,7 @@ iree_status_t iree_hip_host_registration_reserve(
+   for (const iree_hip_host_registration_t* existing =
+            iree_hip_host_registration_head;
+        existing; existing = existing->next) {
++    if (existing->context != context) continue;
+     const bool logical_overlap = iree_hip_host_registration_ranges_overlap(
+         candidate.address, candidate.end, existing->address, existing->end);
+     const bool page_overlap = iree_hip_host_registration_ranges_overlap(
+@@ -207,20 +211,20 @@ iree_status_t iree_hip_host_registration_reserve(
+ }
+ 
+ static iree_hip_host_registration_t**
+-iree_hip_host_registration_find_link_locked(const void* pointer) {
++iree_hip_host_registration_find_link_locked(const void* context, const void* pointer) {
+   const uintptr_t address = (uintptr_t)pointer;
+   iree_hip_host_registration_t** link = &iree_hip_host_registration_head;
+-  while (*link && (*link)->address != address) {
++  while (*link && ((*link)->address != address || (*link)->context != context)) {
+     link = &(*link)->next;
+   }
+   return link;
+ }
+ 
+-void iree_hip_host_registration_release(const void* pointer) {
++void iree_hip_host_registration_release(const void* context, const void* pointer) {
+   IREE_ASSERT_ARGUMENT(pointer);
+   iree_slim_mutex_lock(&iree_hip_host_registration_mutex);
+   iree_hip_host_registration_t** link =
+-      iree_hip_host_registration_find_link_locked(pointer);
++      iree_hip_host_registration_find_link_locked(context, pointer);
+   IREE_ASSERT(*link != NULL);
+   iree_hip_host_registration_t* registration = *link;
+   *link = registration->next;
+diff --git a/libhrx/src/binding/hip/host_registration.h b/libhrx/src/binding/hip/host_registration.h
+index 77c9b92d..6485e019 100644
+--- a/libhrx/src/binding/hip/host_registration.h
++++ b/libhrx/src/binding/hip/host_registration.h
+@@ -23,14 +23,14 @@ extern "C" {
+ // after the matching public unregister succeeds. The caller keeps the mappings
+ // and their protection stable throughout that interval.
+ iree_status_t iree_hip_host_registration_reserve(
+-    const void* pointer, iree_host_size_t length,
++    const void* context, const void* pointer, iree_host_size_t length,
+     iree_hal_streaming_host_register_flags_t flags,
+     iree_hal_memory_access_t* out_access);
+ 
+ // Releases the registration beginning at |pointer| after native unregistration
+ // succeeds or after native import fails. The exact registration is guaranteed
+ // to exist by the caller.
+-void iree_hip_host_registration_release(const void* pointer);
++void iree_hip_host_registration_release(const void* context, const void* pointer);
+ 
+ // Releases all logical registrations during explicit HIP runtime teardown.
+ void iree_hip_host_registration_trim(void);
+diff --git a/runtime/src/iree/hal/driver/amd/gpu/device.c b/runtime/src/iree/hal/driver/amd/gpu/device.c
+index ce25fc90..cf9abb94 100644
+--- a/runtime/src/iree/hal/driver/amd/gpu/device.c
++++ b/runtime/src/iree/hal/driver/amd/gpu/device.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ // Copyright 2026 The IREE Authors
+ //
+ // Licensed under the Apache License v2.0 with LLVM Exceptions.
+@@ -1032,7 +1033,17 @@ static iree_status_t iree_hal_amd_gpu_device_create_transfer_queue(
+       .allocations = &device->memory.allocations,
+       .mappings = &device->memory.mappings,
+       .file_staging = transfer->file_staging,
+-      .staging_capacity = 64 * 1024,
++      .staging_capacity = ({
++        uint32_t _cap = 2u * 1024u * 1024u;
++        const char* _env = getenv("HRX_SDMA_STAGING_KB");
++        if (_env && _env[0]) {
++          unsigned long _kb = strtoul(_env, NULL, 10);
++          if (_kb >= 64ul && _kb <= 4096ul && (_kb & (_kb - 1ul)) == 0ul) {
++            _cap = (uint32_t)(_kb * 1024ul);
++          }
++        }
++        _cap;
++      }),
+       .capture_block_size = device->queue_options.capture_block_size,
+       .capture_block_count = device->queue_options.capture_block_count,
+   };

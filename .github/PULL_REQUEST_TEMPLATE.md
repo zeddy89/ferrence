@@ -13,7 +13,7 @@
 ## Hardware & Backends Tested
 
 <!-- List the backend(s) and hardware you built and tested on. -->
-- **Backends tested:** `cuda` / `hip` / `hybrid`
+- **Backends tested:** `cuda` / `hip` / `hybrid` / `hip-hybrid`
 - **Hardware / Drivers:** <!-- e.g. RTX 5070 Ti + Strix Halo 8060S, CUDA 12.x, ROCm 10.x -->
 
 ## Benchmarks & Correctness (if applicable)
