@@ -48,6 +48,8 @@ One position per round is guaranteed by the target. A width of eight tests seven
 
 The runner keeps the live timing table and gamma 1.15. A larger gamma raised acceptance in a separate test but reduced committed tokens per second. The [experiment log](experiments.md#decode-speculation-and-graph-scheduling) also covers shorter shortlists, conditional ranking, branch verification, copy thresholds and wider verification. The engine now batches recovery for the committed prefix, including full acceptance. It limits commits by the first stop and the remaining generation budget.
 
+To separate kernel cost from changes in acceptance, I [replayed the same draft tokens, widths and committed prefixes](results/README.md#same-decisions-at-every-round). All 30 paired requests decoded faster. At that fixed workload, the improvement was 4.04% on Q4, 3.85% on Q5 and 3.64% on Q8.
+
 For repeatable greedy comparisons, [freeze only the timing estimates](results/README.md#static-timing-with-variable-widths). The candidate repeated 27/27 replies to identical inputs within a process. Decode still improved 8.1–10.4% over master, with much of that gain on edit tasks.
 
 ### Task checks and numerical agreement

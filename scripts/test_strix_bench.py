@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from bench_strix import RENAMES, digest, manifest, prime_ple, quality, rename_input, requests_for
+from strix_schedule import CASES, summarize
 from profile_strix import counters, draft_trace, trace, utilization
 from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
 from compare_strix import check_replies, edit_format, main as compare, matches, pairs, rates, repeat_matches
@@ -151,6 +152,22 @@ class BenchmarkTests(unittest.TestCase):
         for missing in (0, 4, 6, 7, 9):
             with self.assertRaises(ValueError):
                 draft_trace(rows[:missing] + rows[missing+1:])
+
+    def test_schedule_rejects_drift_and_counts_only_measured_work(self):
+        rows = [dict(name=case, prompt=128, commits=2, rounds=1, m2_to_8=[1, 0, 0, 0, 0, 0, 0],
+                     decode_s=1, prefill_s=1, draft_differences=0, target_differences=0,
+                     major_faults=0) for _ in range(6) for case in CASES]
+        rows[2 * len(CASES) + 1]["target_differences"] = 1
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            summarize(rows)
+        self.assertIn("baseline 10 rounds 20 commits", output.getvalue())
+        self.assertIn("target_differences=1", output.getvalue())
+        with self.assertRaises(ValueError):
+            summarize(rows[1:])
+        for error in (dict(name="edit"), dict(m2_to_8=[0, 1, 0, 0, 0, 0, 0]),
+                      dict(draft_differences=1), dict(decode_s=float("nan"))):
+            with self.assertRaises(ValueError):
+                summarize(rows[:7] + [dict(rows[7], **error)] + rows[8:])
 
     def test_profile_counter_pairing(self):
         rows = [dict(Kernel_Name="copy(float*)", Agent_Id="0", Dispatch_Id="1",

@@ -232,6 +232,47 @@ cmp "$out/wide-0.ref" "$out/wide-1.ref"
 
 The long replay uses 3,072-token batches and contexts through 36,947. It crosses the drafter ring and hierarchical selection thresholds. The spill replay uses 1,536-token batches through 267,457 tokens. Confirm the tiered KV message reports 262,144 resident rows. Both controls request the full draft history. The wide test alternates 16 and 8 rows across six prompts. It grows prefill scratch after graph capture, then returns to the starting length. `STRIX_EAGER=1` disables target graphs in the replay while keeping the drafter graph.
 
+### Replaying the adaptive decisions
+
+For a comparison at identical decode work, record one sequence on the candidate and replay it on both builds. This test uses actual drafter and target inference and the fixed timing table to choose M. It uses the same five workloads in every pass, with a 384-token limit and no prompt copying. The second pass checks that the ordered control reproduces the candidate's target and draft predictions. The last four passes measure performance in both orders. Use the numerical control builds and `run_test` above.
+
+```bash
+python3 scripts/strix_schedule.py --inputs > "$out/schedule-inputs.jsonl"
+for build in testbase ordered perf
+do
+    src="$out/$build.src/src"
+    if [[ $build == testbase ]]; then
+        sed 's/!df.needs_prefill_taps(remaining)/false/' scripts/strix_schedule.rs > "$src/strix_schedule.rs"
+    else
+        cp scripts/strix_schedule.rs "$src/"
+    fi
+    printf '\n#[cfg(test)]\n#[path = "strix_schedule.rs"]\nmod schedule;\n' >> "$src/server.rs"
+done
+for quant in Q5 Q4 Q8
+do
+    export STRIX_MODEL="${!quant}" STRIX_SCHEDULE="$out/$quant-steps.json"
+    rows="$out/$quant-steps.jsonl"
+    for pass in record ordered testbase-a perf-a perf-b testbase-b
+    do
+        (
+            unset STRIX_REQUESTS STRIX_ALLOW_ATOMICS
+            build=${pass%-?}
+            if [[ $pass == record ]]; then
+                export STRIX_REQUESTS="$out/schedule-inputs.jsonl"
+                build=perf
+            fi
+            if [[ $build == testbase ]]; then export STRIX_ALLOW_ATOMICS=1; fi
+            run_test "$build" server::schedule::matched_rounds
+        ) > "$out/$quant-$pass.log" 2>&1
+        sed -n 's/^.*SCHEDULE \({.*}\)$/\1/p' "$out/$quant-$pass.log" >> "$rows"
+        sha256sum "$STRIX_SCHEDULE"
+    done
+    python3 scripts/strix_schedule.py --results "$rows"
+done
+```
+
+Check that the schedule hash stays constant across passes of each model. The file stores the prompt, first prediction, seven draft IDs and confidence bits per step, target predictions and commit lengths. Keep it local if it contains private prompts or generated text. Each replay runs the neural drafter, supplies the recorded tokens to the verifier and feeds back the recorded prefix, even when predictions change. The parser rejects changes in token counts, verification widths or aggregate recovery work, and any prediction or confidence changes on the ordered builds. Baseline changes are counted separately. Report committed positions including a possible verified stop. Exclude the first output supplied by prompt processing and the warm-up.
+
 ### Draft candidate coverage
 
 Run the test on the candidate after defining `run_test` and exporting the example and draft paths above. It reads candidate IDs back to the CPU every round, so use [these observations](experiments.md#how-much-could-a-different-dflash2-policy-recover) only for coverage. Each output line gives a case name, start count, actual committed tokens, tokens covered by seven proposals, tokens possible with ideal ranking, first mismatches missing from the 16 candidates and the subset beyond the shortlist.
