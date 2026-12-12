@@ -205,17 +205,27 @@ static __global__ void k_tp_pf_exchange_q8_stripe(
     float4* __restrict__ buf, uint32_t* __restrict__ send,
     const uint32_t* __restrict__ recv, int start, int chunk, int n4
 ) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= chunk) return;
+    // Each CTA packs 256 words, with one scale per group of eight words.
+    // One warp exchanges all 32 scales as contiguous PCIe transactions.
+    // The last CTA must participate in the barrier even for a short stripe.
+    __shared__ float scales_in[32], scales_out[32];
+    const int tid = threadIdx.x;
+    const int base = blockIdx.x * blockDim.x;
+    const int i = base + tid;
     const int prev = start - chunk + i;
     const int next = start + i;
+    const int group = base + tid * 8;
+    const int src = start - chunk + group;
+    const int dst = start + group;
+    const bool scale_lane = tid < 32 && group < chunk;
+    const bool receive = i < chunk && prev >= 0 && prev < n4;
     uint32_t peer = 0;
-    float peer_scale = 0.f;
-    if (prev >= 0 && prev < n4) {
-        peer = recv[prev];
-        peer_scale = __uint_as_float(recv[n4 + (prev >> 3)]);
-    }
-    if (next < n4) {
+    if (receive) peer = recv[prev];
+    if (scale_lane && src >= 0 && src < n4)
+        scales_in[tid] = __uint_as_float(recv[n4 + (src >> 3)]);
+    __syncthreads();
+    const float peer_scale = receive ? scales_in[tid >> 3] : 0.f;
+    if (i < chunk && next < n4) {
         const float4 a = buf[next];
         float mag = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
         const unsigned mask = 0xffu << (threadIdx.x & 24);
@@ -229,11 +239,14 @@ static __global__ void k_tp_pf_exchange_q8_stripe(
         const int z = __float2int_rn(a.z * inv);
         const int w = __float2int_rn(a.w * inv);
         send[next] = (x & 255u) | ((y & 255u) << 8) | ((z & 255u) << 16) | ((w & 255u) << 24);
-        if (!(next & 7)) send[n4 + (next >> 3)] = __float_as_uint(scale);
+        if (!(tid & 7)) scales_out[tid >> 3] = scale;
         buf[next] = make_float4(__fmul_rn(x, scale), __fmul_rn(y, scale),
                                 __fmul_rn(z, scale), __fmul_rn(w, scale));
     }
-    if (prev >= 0 && prev < n4) {
+    __syncthreads();
+    if (scale_lane && dst < n4)
+        send[n4 + (dst >> 3)] = __float_as_uint(scales_out[tid]);
+    if (receive) {
         const float4 a = buf[prev];
         // An implicit fused multiply-add here would cause rank divergence.
         buf[prev] = make_float4(

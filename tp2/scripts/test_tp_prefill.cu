@@ -68,39 +68,48 @@ int main() {
     }
     // Arbitrary signs, different per-rank scales, zeros, incomplete stripes.
     // The two rounded sums must be identical even for lossy transport.
-    const int test_n = n - 96;
-    std::vector<float> src[2] = {std::vector<float>(test_n), std::vector<float>(test_n)};
-    std::vector<float> result[2] = {std::vector<float>(test_n), std::vector<float>(test_n)};
-    for (int r = 0; r < 2; ++r) {
-        CHECK(cudaSetDevice(r));
-        for (int i = 0; i < test_n; ++i) {
-            src[r][i] = (i / 32) % 7 == r ? 0.f :
-                float(((i * (301 + 19 * r) + 5) % 65537) - 32768) / (145.3f + r * 173.1f);
-        }
-        CHECK(cudaMemcpy(buf[r], src[r].data(), test_n * sizeof(float), cudaMemcpyHostToDevice));
-    }
-    CHECK(fc_tp_allreduce_prefill_f32(buf[0], buf[1], test_n, &c, st[0], st[1]));
-    for (int r = 0; r < 2; ++r) {
-        CHECK(cudaSetDevice(r));
-        CHECK(cudaStreamSynchronize(st[r]));
-        CHECK(cudaMemcpy(result[r].data(), buf[r], test_n * sizeof(float), cudaMemcpyDeviceToHost));
-    }
-    if (std::memcmp(result[0].data(), result[1].data(), test_n * sizeof(float))) {
-        std::fprintf(stderr, "rank outputs diverged\n");
-        return 1;
-    }
-    for (int base = 0; base < test_n; base += 32) {
-        float bound = 0;
+    // Include a stripe that ends partway through a CTA and one with a
+    // single extra quantization group above the pipeline threshold.
+    for (int test_n : {n - 96, n - 32 * 17, 256 * 2048 + 32}) {
+        std::vector<float> src[2] = {std::vector<float>(n), std::vector<float>(n)};
+        std::vector<float> result[2] = {std::vector<float>(n), std::vector<float>(n)};
         for (int r = 0; r < 2; ++r) {
-            float peak = 0;
-            for (int j = 0; j < 32; ++j) peak = fmaxf(peak, fabsf(src[r][base + j]));
-            bound += peak / 253.f;
+            CHECK(cudaSetDevice(r));
+            for (int i = 0; i < n; ++i) {
+                src[r][i] = (i / 32) % 7 == r ? 0.f :
+                    float(((i * (301 + 19 * r) + 5) % 65537) - 32768) / (145.3f + r * 173.1f);
+            }
+            CHECK(cudaMemcpy(buf[r], src[r].data(), n * sizeof(float), cudaMemcpyHostToDevice));
         }
-        for (int j = 0; j < 32; ++j) {
-            int i = base + j;
-            if (!(fabsf(result[0][i] - (src[0][i] + src[1][i])) <= bound + 1e-5f)) {
-                std::fprintf(stderr, "reduction error exceeded bound at %d\n", i);
+        CHECK(fc_tp_allreduce_prefill_f32(buf[0], buf[1], test_n, &c, st[0], st[1]));
+        for (int r = 0; r < 2; ++r) {
+            CHECK(cudaSetDevice(r));
+            CHECK(cudaStreamSynchronize(st[r]));
+            CHECK(cudaMemcpy(result[r].data(), buf[r], n * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (std::memcmp(result[r].data() + test_n, src[r].data() + test_n, (n - test_n) * sizeof(float))) {
+                std::fprintf(stderr, "reduction changed the tail on rank %d at n=%d\n", r, test_n);
                 return 1;
+            }
+        }
+        if (std::memcmp(result[0].data(), result[1].data(), test_n * sizeof(float))) {
+            std::fprintf(stderr, "rank outputs diverged\n");
+            return 1;
+        }
+        for (int base = 0; base < test_n; base += 32) {
+            float bound = 0;
+            for (int r = 0; r < 2; ++r) {
+                float peak = 0;
+                for (int j = 0; j < 32; ++j) peak = fmaxf(peak, fabsf(src[r][base + j]));
+                bound += peak / 253.f;
+            }
+            for (int j = 0; j < 32; ++j) {
+                int i = base + j;
+                if (!(fabsf(result[0][i] - (src[0][i] + src[1][i])) <= bound + 1e-5f)) {
+                    std::fprintf(stderr, "reduction error exceeded bound at %d\n", i);
+                    return 1;
+                }
             }
         }
     }
