@@ -696,26 +696,60 @@ impl Qwen4Engine {
         Ok(eng)
     }
 
+    fn can_join_graphs(&self) -> bool {
+        cfg!(strix_halo)
+            && self.weights.stage0_dev == self.weights.stage1_dev
+            && !self.hop_ev.is_null()
+            && (self.s0.qsa_scores.is_none() || self.s1.qsa_scores.is_some())
+    }
+
+    // A single-device joined capture uses the second stage throughout.
+    // Otherwise the first graph feeds the second via D2D or a host hop.
+    // In either case wait for any earlier recovery on the other stream.
+    fn launch_stage_graphs(&self, first: *mut c_void, second: *mut c_void) {
+        unsafe {
+            cuda_check(fc_set_device(self.weights.stage0_dev), "graph device");
+            if !first.is_null() {
+                if !self.hop_ev.is_null() {
+                    cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "graph record s1");
+                    cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "graph wait s1");
+                }
+                cuda_check(fc_graph_launch(first, self.s0.stream), "graph s0");
+            }
+            if !self.hop_ev.is_null() {
+                cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "graph record s0");
+                cuda_check(fc_stream_wait_event(self.s1.stream, self.hop_ev), "graph wait s0");
+            } else {
+                cuda_check(fc_stream_sync(self.s0.stream), "graph sync s0");
+                cuda_check(fc_set_device(self.weights.stage1_dev), "graph s1 device");
+            }
+            cuda_check(fc_graph_launch(second, self.s1.stream), "graph s1");
+            cuda_check(fc_stream_sync(self.s1.stream), "graph sync s1");
+        }
+    }
+
     fn capture_decode_graphs(&mut self) {
         let t0 = std::time::Instant::now();
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
         let hop_bytes = self.hp.hc * self.hp.n_embd * 4;
 
+        let joined = self.can_join_graphs();
+        let s0 = if joined { &self.s1 } else { &self.s0 };
         // === Capture Stage 0 Graph (H2D tok/pos/ple -> embed -> layers 0..split -> D2H hop) ===
         cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "set_dev s0");
-        cuda_check(unsafe { fc_stream_sync(self.s0.stream) }, "sync before cap s0");
-        cuda_check(unsafe { fc_stream_begin_capture(self.s0.stream) }, "begin_cap s0");
+        cuda_check(unsafe { fc_stream_sync(s0.stream) }, "sync before cap s0");
+        cuda_check(unsafe { fc_stream_begin_capture(s0.stream) }, "begin_cap s0");
         unsafe {
-            cuda_check(fc_memcpy_h2d_async(self.s0.tok_ids.ptr, self.tok_host_buf.ptr, 4, self.s0.stream), "cap h2d tok");
-            cuda_check(fc_memcpy_h2d_async(self.s0.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s0.stream), "cap h2d pos0");
+            cuda_check(fc_memcpy_h2d_async(s0.tok_ids.ptr, self.tok_host_buf.ptr, 4, s0.stream), "cap h2d tok");
+            cuda_check(fc_memcpy_h2d_async(s0.d_pos.ptr, self.pos_host_buf.ptr, 8, s0.stream), "cap h2d pos0");
             if self.hp.ple_layer.is_some() {
-                cuda_check(fc_memcpy_h2d_async(self.s0.ple_emb.ptr, self.ple_host_buf.ptr, self.hp.n_embd * 4, self.s0.stream), "cap h2d ple");
+                cuda_check(fc_memcpy_h2d_async(s0.ple_emb.ptr, self.ple_host_buf.ptr, self.hp.n_embd * 4, s0.stream), "cap h2d ple");
             }
             cuda_check(fc_embed_lookup_hc(
                 self.weights.tok_embd.ptr(), self.weights.tok_embd.dt(),
-                self.s0.tok_ids.as_i32(), self.s0.res_hc.as_f32_mut(),
-                1, embd, hc, self.s0.stream,
+                s0.tok_ids.as_i32(), s0.res_hc.as_f32_mut(),
+                1, embd, hc, s0.stream,
             ), "cap embed");
         }
         for il in 0..self.weights.split_layer {
@@ -724,30 +758,32 @@ impl Qwen4Engine {
                 Some(self.weights.layers[il + 1].hc_attn_norm.f32_ptr())
             } else { None };
             Self::run_layer_inner(
-                &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
+                s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), 1, 0, true, None, skip_in, next_w,
                 #[cfg(feature = "hybrid_runtime")] None,
             );
         }
-        let same_dev = self.weights.stage0_dev == self.weights.stage1_dev;
-        if !same_dev {
-            unsafe {
-                cuda_check(fc_memcpy_d2h_async(self.hop_buf.ptr, self.s0.res_hc.ptr, hop_bytes, self.s0.stream), "cap hop d2h");
+        if !joined {
+            let same_dev = self.weights.stage0_dev == self.weights.stage1_dev;
+            if !same_dev {
+                unsafe {
+                    cuda_check(fc_memcpy_d2h_async(self.hop_buf.ptr, self.s0.res_hc.ptr, hop_bytes, self.s0.stream), "cap hop d2h");
+                }
             }
-        }
-        cuda_check(unsafe { fc_stream_end_capture(self.s0.stream, &mut self.graph_s0) }, "end_cap s0");
+            cuda_check(unsafe { fc_stream_end_capture(self.s0.stream, &mut self.graph_s0) }, "end_cap s0");
 
-        // === Capture Stage 1 Graph (hop/pos -> layers split..40 -> output HC -> LM head -> argmax -> D2H next_tok) ===
-        cuda_check(unsafe { fc_set_device(self.weights.stage1_dev) }, "set_dev s1");
-        cuda_check(unsafe { fc_stream_sync(self.s1.stream) }, "sync before cap s1");
-        cuda_check(unsafe { fc_stream_begin_capture(self.s1.stream) }, "begin_cap s1");
-        unsafe {
-            if same_dev {
-                cuda_check(fc_memcpy_d2d_async(self.s1.res_hc.ptr, self.s0.res_hc.ptr, hop_bytes, self.s1.stream), "cap hop d2d");
-            } else {
-                cuda_check(fc_memcpy_h2d_async(self.s1.res_hc.ptr, self.hop_buf.ptr, hop_bytes, self.s1.stream), "cap hop h2d");
+            // === Capture Stage 1 Graph (hop/pos -> layers split..40 -> output HC -> LM head -> argmax -> D2H next_tok) ===
+            cuda_check(unsafe { fc_set_device(self.weights.stage1_dev) }, "set_dev s1");
+            cuda_check(unsafe { fc_stream_sync(self.s1.stream) }, "sync before cap s1");
+            cuda_check(unsafe { fc_stream_begin_capture(self.s1.stream) }, "begin_cap s1");
+            unsafe {
+                if same_dev {
+                    cuda_check(fc_memcpy_d2d_async(self.s1.res_hc.ptr, self.s0.res_hc.ptr, hop_bytes, self.s1.stream), "cap hop d2d");
+                } else {
+                    cuda_check(fc_memcpy_h2d_async(self.s1.res_hc.ptr, self.hop_buf.ptr, hop_bytes, self.s1.stream), "cap hop h2d");
+                }
+                cuda_check(fc_memcpy_h2d_async(self.s1.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s1.stream), "cap h2d pos1");
             }
-            cuda_check(fc_memcpy_h2d_async(self.s1.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s1.stream), "cap h2d pos1");
         }
         for il in self.weights.split_layer..self.hp.n_layer {
             let skip_in = il > self.weights.split_layer;
@@ -779,7 +815,11 @@ impl Qwen4Engine {
         }
         cuda_check(unsafe { fc_stream_end_capture(self.s1.stream, &mut self.graph_s1) }, "end_cap s1");
 
-        println!("Captured 2 static CUDA Graphs (Stage0 + Stage1) in {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        if joined {
+            println!("Captured single-device decode graph in {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            println!("Captured 2 static CUDA Graphs (Stage0 + Stage1) in {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -1927,34 +1967,21 @@ impl Qwen4Engine {
             ple::gather_ple_embeddings(&self.gguf, &self.hp, &self.history_tokens, batch_start, ple_slice)?;
         }
 
-        // Fast path: M == 1 static CUDA Graph replay (2 launches total!)
-        if m == 1 && self.use_graphs && !return_logits && !self.graph_s0.is_null() {
+        // The native Strix graph also leaves the full logits on the device.
+        if m == 1 && self.use_graphs && (cfg!(strix_halo) || !return_logits) && !self.graph_s1.is_null() {
             unsafe {
                 *(self.tok_host_buf.ptr as *mut i32) = tokens[0];
                 *(self.pos_host_buf.ptr as *mut i32) = self.pos as i32;
                 *(self.pos_host_buf.ptr as *mut i32).add(1) = self.rope_delta;
-                cuda_check(fc_set_device(self.weights.stage0_dev), "g set s0");
-                if !self.hop_ev.is_null() {
-                    cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "g ev rec s1->s0");
-                    cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "g ev wait s1->s0");
-                }
-                cuda_check(fc_graph_launch(self.graph_s0, self.s0.stream), "launch s0");
-                if !self.hop_ev.is_null() {
-                    cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "ev rec s0");
-                    cuda_check(fc_stream_wait_event(self.s1.stream, self.hop_ev), "ev wait s1");
-                } else {
-                    cuda_check(fc_stream_sync(self.s0.stream), "sync s0");
-                    cuda_check(fc_set_device(self.weights.stage1_dev), "g set s1");
-                }
-                cuda_check(fc_graph_launch(self.graph_s1, self.s1.stream), "launch s1");
-                cuda_check(fc_stream_sync(self.s1.stream), "sync s1");
             }
+            self.launch_stage_graphs(self.graph_s0, self.graph_s1);
             let next_tok = unsafe { *(self.next_tok_host_buf.ptr as *const i32) };
+            let logits = return_logits.then(|| self.read_prefill_logits());
             self.pos += 1;
-            return Ok((next_tok, None));
+            return Ok((next_tok, logits));
         }
 
-        // Eager path (prefill M > 1, or return_logits, or --no-graphs)
+        // Eager path for prefill, uncaptured shapes and --no-graphs.
         let m_i = m as c_int;
         let pos_start = self.pos as c_int;
         unsafe {
@@ -2195,8 +2222,7 @@ impl Qwen4Engine {
             // For a single APU the regular verifier can use s1's scratch
             // throughout. A joined capture leaves graphs_s0[m] null. Keep
             // both streams for M=16, which also uses prefill workspaces.
-            let joined = cfg!(strix_halo) && same_dev && m <= 8
-                && (self.s0.qsa_scores.is_none() || self.s1.qsa_scores.is_some());
+            let joined = m <= 8 && self.can_join_graphs();
             let s0 = if joined { &self.s1 } else { &self.s0 };
             // Stage 0 verify layers
             cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "v8 set s0");
@@ -2855,27 +2881,7 @@ impl Qwen4Engine {
             unsafe {
                 *(self.pos_host_buf.ptr as *mut i32) = pos_start;
                 *(self.pos_host_buf.ptr as *mut i32).add(1) = self.rope_delta;
-                cuda_check(fc_set_device(self.weights.stage0_dev), "vml set s0");
-                if cfg!(strix_halo) && vb.graphs_s0[m].is_null() {
-                    // Stage 0 recovery may still be in flight on its own stream.
-                    cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "join verify record");
-                    cuda_check(fc_stream_wait_event(self.s1.stream, self.hop_ev), "join verify wait");
-                } else {
-                    if !self.hop_ev.is_null() {
-                        cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "vml ev rec s1->s0");
-                        cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "vml ev wait s1->s0");
-                    }
-                    cuda_check(fc_graph_launch(vb.graphs_s0[m], self.s0.stream), "vml s0");
-                    if !self.hop_ev.is_null() {
-                        cuda_check(fc_event_record(self.hop_ev, self.s0.stream), "vml ev rec");
-                        cuda_check(fc_stream_wait_event(self.s1.stream, self.hop_ev), "vml ev wait");
-                    } else {
-                        cuda_check(fc_stream_sync(self.s0.stream), "vml sync s0");
-                        cuda_check(fc_set_device(self.weights.stage1_dev), "vml set s1");
-                    }
-                }
-                cuda_check(fc_graph_launch(vb.graphs_s1[m], self.s1.stream), "vml s1");
-                cuda_check(fc_stream_sync(self.s1.stream), "vml sync s1");
+                self.launch_stage_graphs(vb.graphs_s0[m], vb.graphs_s1[m]);
                 let mut out_ids = vec![0i32; m];
                 std::ptr::copy_nonoverlapping(vb.verify_argmax_host.ptr as *const i32, out_ids.as_mut_ptr(), m);
                 self.pos += m;
