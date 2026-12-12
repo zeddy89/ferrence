@@ -3,11 +3,14 @@ use crate::ffi::{cuda_check, fc_device_count, fc_device_info, DevBuf, FerrenceDe
 use crate::gguf::{GgmlType, GgufModel, Qwen4HParams};
 use anyhow::Result;
 use std::os::raw::c_int;
+#[cfg(ferrence_tp)]
 use std::rc::Rc;
 use std::time::Instant;
 
+#[cfg(ferrence_tp)]
 pub const DEFAULT_KV_VRAM_CAP: usize = 262_144;
 
+#[cfg(ferrence_tp)]
 pub fn compute_kv_vram_ctx(max_ctx: usize) -> usize {
     let cap = std::env::var("FERRENCE_KV_VRAM_CTX")
         .ok()
@@ -108,7 +111,7 @@ pub struct ModelWeights {
 
 pub fn pick_devices() -> (c_int, c_int) {
     let n = unsafe { fc_device_count() };
-    assert!(n >= 1, "No CUDA devices found");
+    assert!(n >= 1, "No {} devices found", crate::ffi::BACKEND);
     if n == 1 {
         return (0, 0);
     }
@@ -447,6 +450,7 @@ impl ModelWeights {
     }
 }
 
+#[cfg(ferrence_tp)]
 pub struct Tp2Weights {
     pub devs: [c_int; 2],
     pub tok_embd: [Rc<GpuTensor>; 2],
@@ -461,6 +465,7 @@ pub struct Tp2Weights {
     pub vocab_split: usize,
 }
 
+#[cfg(ferrence_tp)]
 impl Tp2Weights {
     pub fn load_basalt(b: &BasaltModel, hp: &Qwen4HParams) -> Result<Self> {
         let t0 = Instant::now();

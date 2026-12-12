@@ -6,7 +6,7 @@ use crate::telemetry::{
     format_hms, ActiveRequestInfo, HybridTimingSnapshot, ModelCatalogEntry, RecentRequest,
     TelemetryHandle, HEX_COUNT,
 };
-use crate::tp_engine::{RunEngine, VerifyOutput};
+use crate::runtime::{RunEngine, VerifyOutput};
 
 const WEB_HTML: &str = include_str!("../web/index.html");
 const WEB_CSS: &str = include_str!("../web/app.css");
@@ -1825,7 +1825,7 @@ pub fn serve(
     let mode_str = if eng.is_tp2() {
         "TP=2 NVFP4".to_string()
     } else {
-        "CUDA".to_string()
+        crate::ffi::BACKEND.to_string()
     };
     let primary_id = served_models
         .first()
@@ -2347,10 +2347,7 @@ pub fn serve(
                 slot.df_rounds += 1;
                 slot.df_commits += n_commit;
                 if is_copy { slot.copy_hits += 1; }
-                match (&tree, &mut *eng) {
-                    (Some(t), RunEngine::Tp2(tp)) => tp.commit_tree(t, &visited[..n_commit]),
-                    _ => eng.rollback_verify(m_use, n_commit),
-                }
+                eng.commit_verified(tree.as_ref(), &visited[..n_commit], m_use);
                 {
                     let df = dflash.as_deref_mut().unwrap();
                     df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);

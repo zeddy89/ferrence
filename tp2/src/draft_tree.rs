@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub const K: usize = 16;
 pub const WIDTH: usize = 8;
 pub const SCORE_ROWS: usize = 1 + (WIDTH - 2) * K;
+#[cfg(any(ferrence_tp, test))]
 pub const META_WORDS: usize = 1 + 3 * WIDTH;
 pub type Scores = [[f32; K]; SCORE_ROWS];
 
@@ -42,6 +43,7 @@ impl DraftTree {
 
     // Layout shared with tree_verify.cuh. For GDN, assign each shared
     // ancestor to just one leaf so its output has exactly one writer.
+    #[cfg(any(ferrence_tp, test))]
     pub fn metadata(&self, start: usize) -> [i32; META_WORDS] {
         let mut meta = [0; META_WORDS];
         meta[0] = start as i32;

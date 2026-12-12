@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 use crate::basalt_file::ModelSource;
-use crate::engine::{EnginePrefixState, Qwen4Engine, TOPK_BLOCKS, TOPK_CANDIDATES, TOPK_PER_BLK};
+use crate::runtime::{RunEngine, VerifyOutput};
+use crate::engine::{EnginePrefixState, TOPK_BLOCKS, TOPK_CANDIDATES, TOPK_PER_BLK};
 use crate::ffi::*;
 use crate::gguf::Qwen4HParams;
 use crate::ple;
@@ -719,6 +720,9 @@ impl<'a> Tp2Engine<'a> {
                     m, embd, hc, hp.rms_eps, s.stream,
                 ), "tp ple_gate");
                 if tree {
+                    #[cfg(not(ferrence_cuda))]
+                    unreachable!("tree verifier not enabled for this backend");
+                    #[cfg(ferrence_cuda)]
                     cuda_check(fc_tree_ple(
                         s.res_hc.as_f32_mut(), s.ple_gated.as_f32(), s.ple_normed.as_f32(),
                         pw.ple_conv1d.ptr(), pst, s.d_pos.as_i32(), m, hc_dim, s.stream,
@@ -769,6 +773,9 @@ impl<'a> Tp2Engine<'a> {
                         ), "tp gdn_qkvz_ba");
                     }
                     if tree {
+                        #[cfg(not(ferrence_cuda))]
+                        unreachable!("tree verifier not enabled for this backend");
+                        #[cfg(ferrence_cuda)]
                         cuda_check(fc_tree_conv(
                             qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state, qkv_c_p, s.d_pos.as_i32(),
                             m, qkv_dim, total_qkvz, n_k, hp.rms_eps, s.stream,
@@ -780,6 +787,9 @@ impl<'a> Tp2Engine<'a> {
                     }
                     cuda_check(fc_gdn_beta_alpha(s.ba.as_f32(), gw.ssm_dt.f32_ptr(), gw.ssm_a.f32_ptr(), beta_p, gate_p, m, n_v, s.stream), "tp gdn_ba");
                     if tree {
+                        #[cfg(not(ferrence_cuda))]
+                        unreachable!("tree verifier not enabled for this backend");
+                        #[cfg(ferrence_cuda)]
                         cuda_check(fc_tree_recurrence(
                             qkv_c_p, gate_p, beta_p, ssm_ptr, s.gdn_out.as_f32_mut(),
                             s.d_pos.as_i32(), m, n_k, n_v, s.stream,
@@ -819,6 +829,9 @@ impl<'a> Tp2Engine<'a> {
                         ), "tp attn_qkv");
                     }
                     if tree {
+                        #[cfg(not(ferrence_cuda))]
+                        unreachable!("tree verifier not enabled for this backend");
+                        #[cfg(ferrence_cuda)]
                         cuda_check(fc_tree_attention(
                             s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
                             aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
@@ -1379,7 +1392,7 @@ impl<'a> Tp2Engine<'a> {
                 Some(DevBuf::alloc(dev, 8 * self.hp.hc * self.hp.n_embd * 4))
             } else { None };
             let verify_logits_half = DevBuf::alloc(dev, 8 * v_half * 4);
-            let replay_layers = if self.hp_loc.ssm_d_state == 128 && self.hp.ssm_d_conv == 4 && g_idx > 0 {
+            let replay_layers = if cfg!(ferrence_cuda) && self.hp_loc.ssm_d_state == 128 && self.hp.ssm_d_conv == 4 && g_idx > 0 {
                 let mut rows = Vec::with_capacity(g_idx);
                 for (il, state) in self.layer_states[rank].iter().enumerate() {
                     if let TpLayerState::Gdn { conv_state, ssm_ptr } = state {
@@ -1431,6 +1444,7 @@ impl<'a> Tp2Engine<'a> {
         println!("Captured 14 symmetric TP=2 M=2..8 Verify Graphs in {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
 
+    #[cfg(ferrence_cuda)]
     pub fn can_verify_tree(&self) -> bool {
         self.use_graphs && self.kv_q8 && self.model.is_basalt() && self.verify.is_some()
             && self.ranks[0].max_batch >= 8 && self.hp_loc.ssm_d_state == 128
@@ -1439,6 +1453,7 @@ impl<'a> Tp2Engine<'a> {
             && (self.hp.ple_layer.is_none() || (self.hp.ple_conv_kernel == 4 && self.hp.ple_ngram_size == 3))
     }
 
+    #[cfg(ferrence_cuda)]
     pub fn enable_tree_verify(&mut self) {
         assert!(self.can_verify_tree());
         for rank in 0..2 {
@@ -1599,6 +1614,26 @@ impl<'a> Tp2Engine<'a> {
         self.forward_dflash_inner(tokens, snapshot_for_rollback, all_logits_argmax, true, None, false)
     }
 
+    pub(crate) fn verify_draft(
+        &mut self, block: &[i32], tree: Option<&DraftTree>, topk: bool,
+    ) -> Result<VerifyOutput> {
+        let tokens = match tree {
+            Some(t) => {
+                assert!(t.len == block.len() && t.len >= 4 && !t.is_chain());
+                &t.tokens[..t.len]
+            }
+            None => block,
+        };
+        let ids = self.forward_dflash_inner(tokens, true, true, true, tree, topk)?;
+        if topk {
+            let (v, i) = self.merge_rank_topk(tokens.len());
+            Ok(VerifyOutput::Candidates(v, i))
+        } else {
+            Ok(VerifyOutput::Greedy(ids))
+        }
+    }
+
+    #[cfg(ferrence_cuda)]
     pub fn forward_tree(&mut self, tree: &DraftTree) -> Result<Vec<i32>> {
         assert!((4..=8).contains(&tree.len) && !tree.is_chain());
         self.forward_dflash_inner(&tree.tokens[..tree.len], true, true, true, Some(tree), false)
@@ -1867,6 +1902,7 @@ impl<'a> Tp2Engine<'a> {
         }
     }
 
+    #[cfg(ferrence_cuda)]
     pub fn commit_tree(&mut self, tree: &DraftTree, visited: &[usize]) {
         // 'visited' contains the anchor and the rows that produced the output.
         // The last emitted token is pending, just as it is on the linear path.
@@ -1934,6 +1970,7 @@ impl<'a> Tp2Engine<'a> {
                 cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, s.stream), "tp rb ple");
                 cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, 8192, 9, 8192, s.stream), "tp rb ple adv");
             }
+            #[cfg(ferrence_cuda)]
             if let Some(table) = &vr.replay_layers {
                 let count = table.bytes / std::mem::size_of::<ReplayLayer>();
                 cuda_check(fc_tp_replay(
@@ -2104,6 +2141,10 @@ impl<'a> Tp2Engine<'a> {
             }
         }
         total
+    }
+
+    pub(crate) fn has_live_kv(&self, state: &EnginePrefixState) -> bool {
+        self.live_kv.can_reuse(&state.attn_kv)
     }
 
     pub fn snapshot_prefix(&mut self) -> EnginePrefixState {
@@ -3098,185 +3139,15 @@ impl<'a> Tp2Engine<'a> {
 
 }
 
-
-pub enum VerifyOutput {
-    Greedy(Vec<i32>),
-    Candidates(Vec<f32>, Vec<i32>),
-}
-
-/// Unified runtime engine wrapper dispatching either Pipeline (`--tp 1`) or True Tensor Parallel (`--tp 2`).
-pub enum RunEngine<'a> {
-    Pipeline(Qwen4Engine<'a>),
-    Tp2(Tp2Engine<'a>),
-}
-
-impl<'a> RunEngine<'a> {
-    pub fn verify_draft(&mut self, block: &[i32], tree: Option<&DraftTree>, topk: bool) -> Result<VerifyOutput> {
-        assert!((2..=8).contains(&block.len()));
-        match self {
-            Self::Tp2(e) => {
-                let tokens = match tree {
-                    Some(t) => {
-                        assert!(t.len == block.len() && t.len >= 4 && !t.is_chain());
-                        &t.tokens[..t.len]
-                    }
-                    None => block,
-                };
-                let ids = e.forward_dflash_inner(tokens, true, true, true, tree, topk)?;
-                if topk {
-                    let (v, i) = e.merge_rank_topk(tokens.len());
-                    Ok(VerifyOutput::Candidates(v, i))
-                } else {
-                    Ok(VerifyOutput::Greedy(ids))
-                }
+// Enable the two halves of the optional tree path together. An unavailable
+// selector or verifier leaves normal linear speculation unchanged.
+#[cfg(ferrence_cuda)]
+impl RunEngine<'_> {
+    pub fn try_enable_tree(&mut self, drafter: &mut crate::dflash::DFlash2Drafter) {
+        if let Self::Tp2(tp) = self {
+            if tp.can_verify_tree() && drafter.enable_tree_scores() {
+                tp.enable_tree_verify();
             }
-            Self::Pipeline(e) => {
-                assert!(tree.is_none());
-                let ids = e.forward_dflash_step(block, true, true)?;
-                if topk {
-                    let (v, i) = e.extract_verify_topk(block.len());
-                    Ok(VerifyOutput::Candidates(v, i))
-                } else {
-                    Ok(VerifyOutput::Greedy(ids))
-                }
-            }
-        }
-    }
-
-    pub fn has_live_kv(&self, st: &EnginePrefixState) -> bool {
-        match self {
-            Self::Pipeline(e) => e.live_kv.can_reuse(&st.attn_kv),
-            Self::Tp2(e) => e.live_kv.can_reuse(&st.attn_kv),
-        }
-    }
-
-    /// The rank-0 embedding tensor already lives on the same GPU as DFlash.
-    /// The pipeline drafter runs on the other GPU and needs its own upload.
-    pub fn draft_embedding(&self, model: &ModelSource) -> Result<Rc<GpuTensor>> {
-        match self {
-            Self::Tp2(e) => Ok(e.weights.tok_embd[0].clone()),
-            Self::Pipeline(_) => {
-                let (dtype, bytes) = model.token_embd_bytes()?;
-                Ok(Rc::new(GpuTensor::from_bytes(self.stage1_dev(), dtype, bytes)))
-            }
-        }
-    }
-
-    pub fn hp(&self) -> &Qwen4HParams {
-        match self { Self::Pipeline(e) => &e.hp, Self::Tp2(e) => &e.hp }
-    }
-    pub fn pos(&self) -> usize {
-        match self { Self::Pipeline(e) => e.pos, Self::Tp2(e) => e.pos }
-    }
-    pub fn max_ctx(&self) -> usize {
-        match self { Self::Pipeline(e) => e.max_ctx, Self::Tp2(e) => e.max_ctx }
-    }
-    pub fn max_batch(&self) -> usize {
-        match self { Self::Pipeline(e) => e.max_batch(), Self::Tp2(e) => e.max_batch() }
-    }
-    pub fn kv_q8(&self) -> bool {
-        match self { Self::Pipeline(e) => e.kv_q8, Self::Tp2(e) => e.kv_q8() }
-    }
-    pub fn is_tp2(&self) -> bool {
-        matches!(self, Self::Tp2(_))
-    }
-    pub fn is_tp2_nvfp4(&self) -> bool {
-        match self { Self::Pipeline(_) => false, Self::Tp2(e) => e.model.is_basalt() }
-    }
-    pub fn history_tokens(&self) -> &[i32] {
-        match self { Self::Pipeline(e) => &e.history_tokens, Self::Tp2(e) => e.history_tokens() }
-    }
-    pub fn stage1_dev(&self) -> c_int {
-        match self { Self::Pipeline(e) => e.weights.stage1_dev, Self::Tp2(e) => e.stage1_dev() }
-    }
-    pub fn stage1_stream(&self) -> *mut c_void {
-        match self { Self::Pipeline(e) => e.stage1_stream(), Self::Tp2(e) => e.stage1_stream() }
-    }
-    pub fn lm_head_info(&self) -> (*const c_void, c_int) {
-        match self { Self::Pipeline(e) => e.lm_head_info(), Self::Tp2(e) => e.lm_head_info() }
-    }
-    pub fn target_features_ptr(&self) -> *const f32 {
-        match self { Self::Pipeline(e) => e.target_features_ptr(), Self::Tp2(e) => e.target_features_ptr() }
-    }
-    pub fn reset(&mut self) {
-        match self { Self::Pipeline(e) => e.reset(), Self::Tp2(e) => e.reset() }
-    }
-    pub fn enable_dflash_verify(&mut self, tap_layers: Vec<usize>) {
-        match self { Self::Pipeline(e) => e.enable_dflash_verify(tap_layers), Self::Tp2(e) => e.enable_dflash_verify(tap_layers) }
-    }
-    pub fn forward(&mut self, tokens: &[i32], return_logits: bool) -> Result<(i32, Option<Vec<f32>>)> {
-        match self { Self::Pipeline(e) => e.forward(tokens, return_logits), Self::Tp2(e) => e.forward(tokens, return_logits) }
-    }
-    pub fn forward_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
-        match self { Self::Pipeline(e) => e.forward_prefill_only(tokens), Self::Tp2(e) => e.forward_prefill_only(tokens) }
-    }
-    pub fn prefill(&mut self, tokens: &[i32], return_logits: bool) -> Result<(i32, Option<Vec<f32>>)> {
-        match self { Self::Pipeline(e) => e.prefill(tokens, return_logits), Self::Tp2(e) => e.prefill(tokens, return_logits) }
-    }
-    pub fn forward_dflash_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
-        match self { Self::Pipeline(e) => e.forward_dflash_prefill_only(tokens), Self::Tp2(e) => e.forward_dflash_prefill_only(tokens) }
-    }
-    pub fn forward_dflash_step(&mut self, tokens: &[i32], snapshot_for_rollback: bool, all_logits_argmax: bool) -> Result<Vec<i32>> {
-        match self {
-            Self::Pipeline(e) => e.forward_dflash_step(tokens, snapshot_for_rollback, all_logits_argmax),
-            Self::Tp2(e) => e.forward_dflash_step(tokens, snapshot_for_rollback, all_logits_argmax),
-        }
-    }
-    pub fn rollback_verify(&mut self, block_len: usize, n_commit: usize) {
-        match self { Self::Pipeline(e) => e.rollback_verify(block_len, n_commit), Self::Tp2(e) => e.rollback_verify(block_len, n_commit) }
-    }
-    pub fn extract_prefill_topk(&self) -> (Vec<f32>, Vec<i32>) {
-        match self { Self::Pipeline(e) => e.extract_prefill_topk(), Self::Tp2(e) => e.extract_prefill_topk() }
-    }
-    pub fn extract_verify_topk(&self, m: usize) -> (Vec<f32>, Vec<i32>) {
-        match self { Self::Pipeline(e) => e.extract_verify_topk(m), Self::Tp2(e) => e.extract_verify_topk(m) }
-    }
-    pub fn read_prefill_logits(&self) -> Vec<f32> {
-        match self { Self::Pipeline(e) => e.read_prefill_logits(), Self::Tp2(e) => e.read_prefill_logits() }
-    }
-    pub fn read_verify_logits_row(&self, row: usize) -> Vec<f32> {
-        match self { Self::Pipeline(e) => e.read_verify_logits_row(row), Self::Tp2(e) => e.read_verify_logits_row(row) }
-    }
-    pub fn estimated_snapshot_bytes(&self) -> usize {
-        match self { Self::Pipeline(e) => e.estimated_snapshot_bytes(), Self::Tp2(e) => e.estimated_snapshot_bytes() }
-    }
-    pub fn snapshot_prefix(&mut self) -> EnginePrefixState {
-        match self { Self::Pipeline(e) => e.snapshot_prefix(), Self::Tp2(e) => e.snapshot_prefix() }
-    }
-    pub fn restore_prefix(&mut self, st: &EnginePrefixState, restore_kv: bool) {
-        match self { Self::Pipeline(e) => e.restore_prefix(st, restore_kv), Self::Tp2(e) => e.restore_prefix(st, restore_kv) }
-    }
-    pub fn max_slots(&self) -> usize {
-        match self { Self::Pipeline(_) => 1, Self::Tp2(e) => e.max_slots() }
-    }
-    pub fn slot_ctx_cap(&self) -> usize {
-        match self { Self::Pipeline(e) => e.max_ctx, Self::Tp2(e) => e.slot_ctx_cap() }
-    }
-    pub fn slot_pos(&self, slot: usize) -> usize {
-        match self { Self::Pipeline(e) => e.pos, Self::Tp2(e) => e.slot_pos(slot) }
-    }
-    pub fn sync_slot0_from_single(&mut self) {
-        if let Self::Tp2(e) = self { e.sync_slot0_from_single(); }
-    }
-    pub fn reset_slot(&mut self, slot: usize) {
-        match self { Self::Pipeline(e) => e.reset(), Self::Tp2(e) => e.reset_slot(slot) }
-    }
-    pub fn prefill_slot(&mut self, slot: usize, tokens: &[i32], need_topk: bool) -> Result<(i32, Option<(Vec<f32>, Vec<i32>)>)> {
-        match self {
-            Self::Pipeline(_) => bail!("multi-slot prefill requires --tp 2"),
-            Self::Tp2(e) => e.prefill_slot(slot, tokens, need_topk),
-        }
-    }
-    pub fn forward_batched_slots(&mut self, slots: &[usize], tokens: &[i32], need_topk: &[bool]) -> Result<Vec<(i32, Option<(Vec<f32>, Vec<i32>)>)>> {
-        match self {
-            Self::Pipeline(_) => bail!("multi-slot forward requires --tp 2"),
-            Self::Tp2(e) => e.forward_batched_slots(slots, tokens, need_topk),
-        }
-    }
-    pub fn read_batched_logits_row(&self, row: usize) -> Vec<f32> {
-        match self {
-            Self::Pipeline(_) => panic!("multi-slot logits require --tp 2"),
-            Self::Tp2(e) => e.read_batched_logits_row(row),
         }
     }
 }

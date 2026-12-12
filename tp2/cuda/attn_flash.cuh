@@ -153,11 +153,8 @@ static __device__ __forceinline__ void fc_unpack_i8x4_raw(uint32_t w, float* dst
 }
 
 static __device__ __forceinline__ int fc_dp4a_attn(int a, int b, int c) {
-#ifdef __HIP_PLATFORM_AMD__
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
+    // hip_compat.h maps this to the RDNA signed x signed dot4 intrinsic.
     return __dp4a(a, b, c);
-#endif
 }
 
 static __device__ __forceinline__ float fc_fast_expf(float x) {

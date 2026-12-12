@@ -13,6 +13,8 @@ mod server;
 mod telemetry;
 mod tokenizer;
 mod tools;
+mod runtime;
+#[cfg(ferrence_tp)]
 mod tp_engine;
 mod weights;
 
@@ -23,7 +25,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
-#[command(name = "ferrence", about = "Zero-Python Rust + CUDA 13.4 Qwen4-35B-A3B Inference Engine")]
+#[command(name = "ferrence", about = "Qwen4 inference with CUDA or ROCm HIP")]
 struct Args {
     /// Path to shard 1 GGUF (auto-discovers sibling shards)
     #[arg(long)]
@@ -114,12 +116,15 @@ struct Args {
     test_slots: bool,
 }
 
-use tp_engine::RunEngine;
+use runtime::RunEngine;
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(not(ferrence_tp))]
+    anyhow::ensure!(args.tp == 1 && !args.test_slots && !args.tp_bf16,
+        "The HIP backend supports --tp 1. Tensor parallelism requires a collective transport. For dual AMD use the root crate with --features hip-hybrid.");
     let n = unsafe { ffi::fc_device_count() };
-    println!("Ferrence v0.1.0 — {n} CUDA device(s)");
+    println!("Ferrence v0.1.0 — {n} {} device(s)", ffi::BACKEND);
     for dev in 0..n {
         let mut info = ffi::FerrenceDeviceInfo {
             device_id: 0, name: [0; 128], sm_major: 0, sm_minor: 0,
@@ -127,9 +132,14 @@ fn main() -> Result<()> {
             l2_cache_bytes: 0, persisting_l2_max_bytes: 0,
         };
         ffi::cuda_check(unsafe { ffi::fc_device_info(dev, &mut info) }, "fc_device_info");
+        let compute = if cfg!(feature = "hip") {
+            format!("CUs={}", info.multi_processor_count)
+        } else {
+            format!("sm_{}{}, {} SMs", info.sm_major, info.sm_minor, info.multi_processor_count)
+        };
         println!(
-            "  GPU {}: {} (sm_{}{}, {} SMs, {:.2}/{:.2} GiB free, L2={:.1} MiB, persistL2={:.1} MiB)",
-            info.device_id, info.name_str(), info.sm_major, info.sm_minor, info.multi_processor_count,
+            "  GPU {}: {} ({}, {:.2}/{:.2} GiB free, L2={:.1} MiB, persistL2={:.1} MiB)",
+            info.device_id, info.name_str(), compute,
             info.free_mem_bytes as f64 / 1073741824.0, info.total_mem_bytes as f64 / 1073741824.0,
             info.l2_cache_bytes as f64 / 1048576.0, info.persisting_l2_max_bytes as f64 / 1048576.0,
         );
@@ -141,6 +151,9 @@ fn main() -> Result<()> {
     let model_path = args.model.as_ref().expect("--model is required");
     let t0 = Instant::now();
     let gguf = basalt_file::ModelSource::open(model_path, args.ple.as_deref())?;
+    #[cfg(not(ferrence_cuda))]
+    anyhow::ensure!(args.inspect || !gguf.is_basalt(),
+        "NVFP4 execution requires CUDA. Use a supported GGUF model on HIP.");
     let hp = gguf.hparams()?;
     let tok = gguf.tokenizer()?;
     println!(
@@ -174,6 +187,7 @@ fn main() -> Result<()> {
     };
     let mut eng = match args.tp {
         1 => RunEngine::Pipeline(engine::Qwen4Engine::new(&gguf, hp.clone(), split_layer, args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, reverse_stages, kv_q8)?),
+        #[cfg(ferrence_tp)]
         2 => RunEngine::Tp2(tp_engine::Tp2Engine::new(&gguf, hp.clone(), args.max_ctx, args.max_batch, !args.no_graphs, !args.no_l2_persist, kv_q8, args.tp_bf16, args.max_slots)?),
         other => anyhow::bail!("Unsupported --tp {other} (expected 1 or 2)"),
     };
@@ -183,12 +197,9 @@ fn main() -> Result<()> {
             let mut df = dflash::DFlash2Drafter::load_auto(df_path, &gguf, eng.draft_embedding(&gguf)?, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
             eng.enable_dflash_verify(df.target_layers.clone());
             if !args.no_graphs && df.can_capture() {
+                #[cfg(all(ferrence_cuda, ferrence_tp))]
                 if args.verify_m == "auto" && std::env::var("FERRENCE_DFLASH_TREE").as_deref() == Ok("1") {
-                    if let RunEngine::Tp2(tp) = &mut eng {
-                        if tp.can_verify_tree() && df.enable_tree_scores() {
-                            tp.enable_tree_verify();
-                        }
-                    }
+                    eng.try_enable_tree(&mut df);
                 }
                 let (lm_ptr, lm_dt) = eng.lm_head_info();
                 df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
@@ -491,8 +502,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, ferrence_cuda, ferrence_tp))]
 mod tree_gpu_test;
 
-#[cfg(test)]
+#[cfg(all(test, ferrence_cuda, ferrence_tp))]
 mod quality_gpu_test;

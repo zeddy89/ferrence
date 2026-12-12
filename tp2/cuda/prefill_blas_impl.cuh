@@ -777,9 +777,11 @@ int fc_blas_gemm(
     const __half* w_ptr = ws.w_f16;
     if (ggml_type == FC_TYPE_F16) {
         w_ptr = (const __half*)W;
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     } else if (ggml_type == FC_TYPE_Q8_0_SOA) {
         size_t nb = w_elems >> 5;
         k_pf_dequant_q8_0_soa_f16<<<(unsigned)((nb + 3) / 4), dim3(32, 4), 0, s>>>((const uint8_t*)W, ws.w_f16, N, K);
+#endif
     } else if (ggml_type == FC_TYPE_Q8_0) {
         size_t nb = w_elems >> 5;
         k_pf_dequant_q8_0_f16<<<(unsigned)((nb + 3) / 4), dim3(32, 4), 0, s>>>((const uint8_t*)W, ws.w_f16, nb);

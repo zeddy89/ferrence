@@ -242,7 +242,8 @@ impl DfTensor {
     }
     fn load_mat(g: &GgufModel, name: &str, dev: c_int) -> Result<Self> {
         let (info, slice) = g.tensor_bytes(name)?;
-        if info.dtype == GgmlType::Q8_0 && info.dims.len() == 2 && (info.dims[0] as usize) % 32 == 0 {
+        // HIP GEMV consumes interleaved GGUF blocks, not the CUDA SoA layout.
+        if cfg!(ferrence_cuda) && info.dtype == GgmlType::Q8_0 && info.dims.len() == 2 && (info.dims[0] as usize) % 32 == 0 {
             let k = info.dims[0] as usize;
             let n = info.dims[1] as usize;
             let soa = repack_q8_0_to_soa(slice, n, k);
@@ -265,7 +266,7 @@ impl DfTensor {
             }
         }
         if ty == "Q8_0" {
-            if repack_mat {
+            if cfg!(ferrence_cuda) && repack_mat {
                 let shape = rec["shape"].as_array().ok_or_else(|| anyhow!("{name} shape"))?;
                 let n = shape[0].as_u64().unwrap() as usize;
                 let k = shape[1].as_u64().unwrap() as usize;
@@ -485,7 +486,7 @@ impl DFlash2Drafter {
         let f = |n: usize| DevBuf::alloc(dev, n * 4);
         let n_draft = block_size - 1;
         println!(
-            "Loaded DFlash2 GGUF drafter (Q8_0_SOA) on GPU {} in {:.2}s: {} layers, B={}, mask={}, taps={:?}, top_k={}, rank={}, dv={}{}",
+            "Loaded DFlash2 GGUF drafter on GPU {} in {:.2}s: {} layers, B={}, mask={}, taps={:?}, top_k={}, rank={}, dv={}{}",
             dev, t0.elapsed().as_secs_f64(), n_layer, block_size, mask_token_id, target_layers, sel_top_k, sel_rank, eff_dv,
             if vocab_remap.is_some() { " (remapped)" } else { "" }
         );
@@ -812,6 +813,7 @@ impl DFlash2Drafter {
         self.ctx_len = pos_start + m;
     }
 
+    #[cfg(all(ferrence_tp, ferrence_cuda))]
     pub fn enable_tree_scores(&mut self) -> bool {
         if self.sel_prev.dtype != GgmlType::Q8_0 || self.sel_next.dtype != GgmlType::Q8_0 {
             return false;
@@ -930,6 +932,7 @@ impl DFlash2Drafter {
                 self.draft_out.as_i32_mut(),
                 n_draft, dv, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df cap select");
+            #[cfg(all(ferrence_tp, ferrence_cuda))]
             if let Some((device, host)) = self.tree_bufs.as_ref() {
                 cuda_check(fc_dflash2_tree_scores(
                     self.sel_prev.ptr(), self.sel_next.ptr(), self.sel_gate.as_f32(),

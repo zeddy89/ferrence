@@ -110,6 +110,7 @@ impl KvSnapshot {
 
 /// Split [start, end) at the GPU/host boundary. The tuple holds the length
 /// of the GPU portion and the source/destination offset in the host spill.
+#[cfg(any(ferrence_tp, test))]
 pub fn split_range(start: usize, end: usize, cap: usize) -> (usize, usize) {
     (
         end.min(cap).saturating_sub(start),

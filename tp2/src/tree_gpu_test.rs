@@ -11,7 +11,7 @@ const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
 #[test]
 #[ignore = "needs two idle GPUs and FERRENCE_TEST_MODEL"]
 fn verify_readout_matches_separate_topk() {
-    use crate::tp_engine::{RunEngine, VerifyOutput};
+    use crate::runtime::{RunEngine, VerifyOutput};
     let path = std::env::var("FERRENCE_TEST_MODEL").unwrap();
     let model = ModelSource::open(Path::new(&path), None).unwrap();
     for graphs in [true, false] {
@@ -71,7 +71,7 @@ fn verify_readout_matches_separate_topk() {
 #[ignore = "needs two idle GPUs, FERRENCE_TEST_MODEL and FERRENCE_TEST_DRAFT"]
 fn large_batch_draft_ring() {
     use crate::dflash::DFlash2Drafter;
-    use crate::tp_engine::RunEngine;
+    use crate::runtime::RunEngine;
     let path = std::env::var("FERRENCE_TEST_MODEL").unwrap();
     let draft = std::env::var("FERRENCE_TEST_DRAFT").unwrap();
     let model = ModelSource::open(Path::new(&path), None).unwrap();

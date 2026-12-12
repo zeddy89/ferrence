@@ -6,20 +6,27 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let use_hip = env::var("CARGO_FEATURE_HIP").is_ok();
 
+    // Describe what this build actually compiles. A HIP selection takes
+    // precedence over Cargo's default CUDA feature, as in the root crate.
+    // The collective transport is independent of the CUDA tree extensions.
+    for cfg in ["ferrence_tp", "ferrence_cuda"] {
+        println!("cargo:rustc-check-cfg=cfg({cfg})");
+    }
+    for var in ["HIP_ARCH", "HIPCC", "NVCC"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    println!("cargo:rerun-if-changed=common/dflash_sampling.cuh");
+    println!("cargo:rerun-if-changed=common/dflash_selector.cuh");
     println!("cargo:rerun-if-changed=cuda/ferrence_cuda.h");
     println!("cargo:rerun-if-changed=cuda/prefill_blas_impl.cuh");
-    println!("cargo:rerun-if-changed=cuda/prefill_dense_tc.cuh");
-    println!("cargo:rerun-if-changed=cuda/gdn_chunk_wy.cuh");
-    println!("cargo:rerun-if-changed=cuda/multi_slot.cuh");
     println!("cargo:rerun-if-changed=cuda/attn_flash.cuh");
-    println!("cargo:rerun-if-changed=cuda/attn_wmma.cuh");
     println!("cargo:rerun-if-changed=cuda/dflash_attn_flash.cuh");
-    println!("cargo:rerun-if-changed=cuda/dflash_tree.cuh");
-    println!("cargo:rerun-if-changed=cuda/tree_verify.cuh");
     println!("cargo:rerun-if-changed=cuda/topk_sample.cuh");
-
     if use_hip {
-        let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
+        let hipcc = env::var("HIPCC").unwrap_or_else(|_| {
+            let absolute = "/opt/rocm/bin/hipcc";
+            if PathBuf::from(absolute).exists() { absolute.into() } else { "hipcc".into() }
+        });
         let hip_arch = env::var("HIP_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
         let hip_files = [
             "hip/probe.hip",
@@ -31,6 +38,7 @@ fn main() {
         println!("cargo:rerun-if-changed=hip/hip_compat.h");
         println!("cargo:rerun-if-changed=hip/quant_common.cuh");
         println!("cargo:rerun-if-changed=hip/attn_wmma.cuh");
+        println!("cargo:rerun-if-changed=hip/prefill_wmma.cuh");
         let mut objs = Vec::new();
         for f in &hip_files {
             println!("cargo:rerun-if-changed={f}");
@@ -67,11 +75,20 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-search=native=/usr/lib64");
         println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/rocm/lib");
         println!("cargo:rustc-link-lib=static=ferrence_hip");
         println!("cargo:rustc-link-lib=dylib=amdhip64");
         println!("cargo:rustc-link-lib=dylib=hipblas");
         println!("cargo:rustc-link-lib=dylib=stdc++");
     } else {
+        println!("cargo:rustc-cfg=ferrence_tp");
+        println!("cargo:rustc-cfg=ferrence_cuda");
+        println!("cargo:rerun-if-changed=cuda/prefill_dense_tc.cuh");
+        println!("cargo:rerun-if-changed=cuda/gdn_chunk_wy.cuh");
+        println!("cargo:rerun-if-changed=cuda/multi_slot.cuh");
+        println!("cargo:rerun-if-changed=cuda/attn_wmma.cuh");
+        println!("cargo:rerun-if-changed=cuda/dflash_tree.cuh");
+        println!("cargo:rerun-if-changed=cuda/tree_verify.cuh");
         let nvcc = env::var("NVCC").unwrap_or_else(|_| "/usr/local/cuda/bin/nvcc".to_string());
         let cu_files = [
             "cuda/probe.cu",
