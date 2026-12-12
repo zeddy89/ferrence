@@ -82,3 +82,17 @@ AMD lists [the Radeon 8060S as RDNA 3.5 with 32 MiB of Infinity Cache and 2 MiB 
 - Fedora 45, Linux amdgpu 7.3.6-300.fc45.x86_64, ROCm 10.2.0, HIP 7.17.26434, AMD Clang 24.0.0git and Rust 1.100.0. Stock `libamdhip64` SHA-256 `5f6db6a4649a4f75d1a40f4a21fafa9e1448fdadc0c530726759af3c5dc8869e`.
 - Single-architecture `hip` build, both pipeline stages resident on the 8060S. No host overflow for experts. The primary comparison used a 65,536-token context, maximum batch 512, graphs on, no prefix cache, temperature zero, gamma 1.15 and a 512-token generation cap. Mapped embeddings were warmed on both sides before measurement.
 - The host retained its existing `high` clock policy. Frequency still varied under load. See [measurements by run order](results/README.md#order-and-clocks). No changes to power limits, firmware, clock settings or service configuration were needed.
+
+## Compatibility and boundary checks
+
+All five release builds and test binaries linked on the same Linux host. These are checks of the production code used for the main table. [Build commands](reproduce.md#other-backends). The CUDA toolkit was 13.5. The compiler and linker checks do not establish runtime behavior on an NVIDIA GPU.
+
+| Feature | Additional checks |
+|---|---|
+| Native HIP, gfx1151 | 26 Rust tests passed. The standalone top-16, sparse selection, prefill and attention tests passed. The two opt-in model tests were run separately. |
+| CUDA | 17 CPU tests passed. The binary links CUDA runtime and cuBLAS. |
+| CUDA + HIP | 17 CPU tests and one hybrid placement test passed. Both runtimes linked. |
+| Dual HIP, gfx1201 + gfx1151 | 17 CPU tests and one hybrid placement test passed. The dependency check found HIP and no CUDA runtime. |
+| HIP, gfx1151 and gfx1201 in one binary | 17 CPU tests passed. The probe found the 8060S. The Strix specializations stay off in this build. |
+
+On the native Q5 server, requests with one through ten tokens of space left each generated exactly that many tokens and returned a length stop. The CLI received 2,041 prompt tokens at a 2,048-token limit. Asking for 12 more tokens yielded seven IDs with and without DFlash2. These checks exercise the final speculative window and the first token from prefill.

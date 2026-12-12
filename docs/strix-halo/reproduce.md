@@ -343,7 +343,7 @@ do
 done
 ```
 
-For the copy reference, compile the repository microbenchmark against the clean baseline. Its static headings describe another GPU. The device line and single-device visibility determine where it actually runs.
+For the copy reference, compile the repository microbenchmark against the clean baseline. Its static headings describe another GPU. The device line and single-device visibility determine where it actually runs. Pass the archive with a library search directory and name. Giving hipcc a literal archive after a HIP source made this driver parse the archive as source.
 
 ```bash
 (
@@ -351,7 +351,7 @@ For the copy reference, compile the repository microbenchmark against the clean 
     mapfile -t libs < <(find target/release/build -name libferrence_hip.a -type f)
     test "${#libs[@]}" = 1
     hipcc --offload-arch=gfx1151 -std=c++20 -O3 -I. scripts/microbench_r9700.hip \
-        "${libs[0]}" -o "$out/copy"
+        -L"${libs[0]%/*}" -lferrence_hip -o "$out/copy"
     "$out/copy"
 )
 ```

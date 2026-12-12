@@ -116,3 +116,22 @@ Use a 384-token limit on the same ten tasks, fix M at eight, disable copy drafti
 | [Ordered Q5](fixed.jsonl) | 10/10 | 71.40 → 73.58 | +3.0% | 947 → 1,456 | 61.22 → 52.52 |
 
 The two candidate sessions produced identical replies and round counts on every measured task. The ordered Q5 pair averaged 2.63 commitments per round on each side. To check it, run `python3 scripts/compare_strix.py --details --baseline ordered docs/strix-halo/results/fixed.jsonl`.
+
+### Other Q5 settings
+
+Each row is a separate master → candidate comparison with one repetition. [Commands](../reproduce.md#additional-controls). Except for the sampling check, the suite consists of Python, conversation, a file edit and the same 17,129-token inventory. Use a static timing table with automatic width and a limit of 256 output tokens. Autoregressive decoding omits DFlash2 and uses a 160-token limit. Prefix caching adds three requests. Different output lengths, acceptance and text make these single comparisons sensitive to the prompt.
+
+| Setting | Decode tok/s | Change | Long prefill tok/s | Total wall s | Exact |
+|---|---:|---:|---:|---:|---:|
+| [Prefix cache, 4,096 MiB](cached.jsonl) | 89.23 → 90.56 | +1.5% | 920 → 1,489 | 32.57 → 24.86 | 1/7 |
+| [KV spill at 4,096](spill.jsonl) | 90.93 → 91.59 | +0.7% | 918 → 1,503 | 30.78 → 23.07 | 0/4 |
+| [FP16 KV](fp16.jsonl) | 87.48 → 95.56 | +9.2% | 962 → 1,539 | 30.35 → 22.33 | 1/4 |
+| [Graphs disabled](eager.jsonl) | 90.98 → 89.53 | −1.6% | 922 → 1,499 | 30.69 → 23.35 | 0/4 |
+| [Autoregressive](ar.jsonl) | 53.74 → 53.91 | +0.3% | 916 → 1,510 | 31.41 → 23.67 | 0/4 |
+| [Full draft vocabulary](fullvoc.jsonl) | 88.00 → 87.90 | −0.1% | 928 → 1,503 | 30.94 → 23.53 | 0/4 |
+| [Sampling check](sample.jsonl) | 77.19 → 84.43 | +9.4% | — | 8.12 → 7.10 | 1/4 |
+
+- Both builds found the key in every long and restored prompt. There were no major page faults or UTF-8 replacement characters in the measured responses. Only 3/31 pairs gave identical replies. The loop over one setting at a time carries no guarantee of faster generation on every task.
+- The two cached follow-ups reused 17,128 rows each. The fast restore took 5.31 → 5.13 ms and the full restore after a different request took 15.52 → 15.53 ms. The candidate's four uncached answers and round histograms matched the separate spill run exactly. The cached and spill cases use different settings and are not pooled.
+- With graphs disabled, the Q5 build at `d293e94` used a different drafter path. For conversation the eager run needed 137 verification rounds while both graphed INT8 KV controls took 132. For the 17K case the candidate returned the same text in 130 rounds across all three runs, but used slightly different widths. The target-only graph comparison in the numerical tests keeps the drafter graph enabled.
+- The sampling check used temperature 0.6 for Python and zero for the loop fix, invoice and direct conversation. On the sampled portion alone, decode rose from 91.88 to 98.89 tok/s for 256-token outputs. This tests execution through the sampler. It provides no evidence of a change in the distribution of generated text.
