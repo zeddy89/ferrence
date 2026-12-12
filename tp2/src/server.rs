@@ -670,6 +670,15 @@ fn sync_tel_prefix_cache(tel: &TelemetryHandle, pc: &PrefixCache, queue_depth: u
     g.prefix_cache.misses = pc.misses;
 }
 
+fn sample_experts(eng: &mut RunEngine, tel: &TelemetryHandle, width: usize, batched: bool) {
+    // Never hold the telemetry mutex during the GPU read.
+    if let Some(ids) = eng.sample_router(width) {
+        if let Some(map) = &mut tel.inner.lock().unwrap().expert_activity {
+            map.record(&ids, width, batched, Instant::now());
+        }
+    }
+}
+
 fn pulse_hex_heat(hex_heat: &mut [u8; HEX_COUNT], seed: u64, count: usize) {
     let mut x = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
     for _ in 0..count {
@@ -1657,6 +1666,7 @@ fn run_multi_slot_loop(
                 break;
             }
         };
+        sample_experts(eng, tel, n_slots_step, true);
         let step_s = t_step.elapsed().as_secs_f64().max(1e-5);
         let inst_agg_tps = (n_slots_step as f64 / step_s).min(5000.0);
         ema_agg_tps = if ema_agg_tps <= 0.1 {
@@ -1728,7 +1738,7 @@ fn run_multi_slot_loop(
                 dflash_verify_ms: step_s * 1000.0,
                 temp: lead.req.temp,
             });
-            pulse_hex_heat(&mut g.hex_heat, c8_step_idx.wrapping_add(sum_out as u64), 36);
+            if !eng.is_tp2() { pulse_hex_heat(&mut g.hex_heat, c8_step_idx.wrapping_add(sum_out as u64), 36); }
         }
     }
 
@@ -1861,6 +1871,11 @@ pub fn serve(
         hex_tiers,
         "Idle",
     );
+    if eng.is_tp2() {
+        tel.inner.lock().unwrap().expert_activity = Some(crate::expert_activity::ExpertActivity::new(
+            eng.hp().n_layer, n_expert, eng.hp().n_expert_used,
+        ));
+    }
     println!("Ferrence Dashboard UI ready at http://{display_host}/");
 
     let served_arc = Arc::new(served_models.to_vec());
@@ -2296,6 +2311,7 @@ pub fn serve(
                     emitted.truncate(stop_pos + 1);
                 }
                 let n_commit = emitted.len();
+                sample_experts(eng, &tel, m_use, false);
                 if slot.req.penalties.is_active() {
                     for &tok_out in &emitted {
                         *slot.gen_counts.entry(tok_out).or_insert(0) += 1;
@@ -2358,7 +2374,7 @@ pub fn serve(
                         a.dflash_draft_ms = draft_ms;
                         a.dflash_verify_ms = verify_ms;
                     }
-                    pulse_hex_heat(&mut g.hex_heat, (slot.df_rounds as u64).wrapping_add(pos0 as u64), 28);
+                    if !eng.is_tp2() { pulse_hex_heat(&mut g.hex_heat, (slot.df_rounds as u64).wrapping_add(pos0 as u64), 28); }
                 }
             }
         } else {
@@ -2385,6 +2401,7 @@ pub fn serve(
                     Ok(r) => r,
                     Err(_) => break,
                 };
+                sample_experts(eng, &tel, 1, false);
                 let nxt = if let Some(ref l) = lopt {
                     sample_logits(
                         l,
@@ -2418,7 +2435,7 @@ pub fn serve(
                         a.elapsed_s = slot.t_req_total.elapsed().as_secs_f64();
                         a.decode_tps = ema_dec_tps;
                     }
-                    pulse_hex_heat(&mut g.hex_heat, slot.gen_count as u64, 20);
+                    if !eng.is_tp2() { pulse_hex_heat(&mut g.hex_heat, slot.gen_count as u64, 20); }
                 }
             }
         }

@@ -1,3 +1,4 @@
+use crate::expert_activity::{ExpertActivity, ExpertMap};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs;
@@ -189,6 +190,7 @@ pub struct TelemetrySnapshot {
     pub hybrid: HybridTimingSnapshot,
     pub hex_tiers: Vec<u8>, // 640 entries: 0 = 4080 Hot VRAM, 1 = 8060S Cold APU, 2 = CPU/RAM
     pub hex_heat: Vec<u8>,  // 640 entries: 0..255 live recency glow
+    pub expert_map: Option<ExpertMap>,
     pub hardware: HardwareSnapshot,
     pub logs: Vec<LogEntry>,
     pub warn_count: usize,
@@ -236,6 +238,7 @@ pub struct TelemetryInner {
     pub hybrid: HybridTimingSnapshot,
     pub hex_tiers: [u8; HEX_COUNT],
     pub hex_heat: [u8; HEX_COUNT],
+    pub expert_activity: Option<ExpertActivity>,
     pub hardware: HardwareSnapshot,
     pub logs: VecDeque<LogEntry>,
     pub ticker_line: String,
@@ -377,6 +380,7 @@ impl TelemetryHandle {
             hybrid: hybrid.clone(),
             hex_tiers,
             hex_heat: [0; HEX_COUNT],
+            expert_activity: None,
             hardware: hw,
             logs,
             ticker_line: format!("{}  engine  {}", format_hms(), startup_msg),
@@ -535,6 +539,7 @@ impl TelemetryHandle {
         g.hybrid = hybrid.clone();
         g.hex_tiers = hex_tiers;
         g.hex_heat = [0; HEX_COUNT];
+        g.expert_activity = None;
         let title = format!("Loaded {}", g.model_name);
         let detail = format!("{regime} · {split_note} · DFlash2={} · KV={}", if dflash_enabled { "ON" } else { "OFF" }, g.kv_quant);
         g.event_seq += 1;
@@ -573,6 +578,7 @@ impl TelemetryHandle {
         g.hybrid.hot_hit_pct = 0.0;
         g.hybrid.cold_hit_pct = 0.0;
         g.hex_heat = [0; HEX_COUNT];
+        g.expert_activity = None;
         g.loading_started_at = None;
         g.status_detail = "Unloaded · GPU VRAM released".into();
         g.event_seq += 1;
@@ -632,6 +638,7 @@ impl TelemetryHandle {
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
         let g = self.inner.lock().unwrap();
+        let expert_map = g.expert_activity.as_ref().map(|a| a.snapshot(Instant::now()));
         let avg_decode_tps = if g.time_generating_s > 0.01 {
             g.tokens_written as f64 / g.time_generating_s
         } else {
@@ -685,7 +692,8 @@ impl TelemetryHandle {
             dflash: g.dflash.clone(),
             hybrid: g.hybrid.clone(),
             hex_tiers: g.hex_tiers.to_vec(),
-            hex_heat: g.hex_heat.to_vec(),
+            hex_heat: expert_map.as_ref().map_or_else(|| g.hex_heat.to_vec(), |m| m.grouped(HEX_COUNT)),
+            expert_map,
             hardware: g.hardware.clone(),
             logs: g.logs.iter().cloned().collect(),
             warn_count,
