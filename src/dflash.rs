@@ -471,14 +471,16 @@ impl DFlash2Drafter {
         self.capture_draft_graph_for_slot(0, target_lm_head_ptr, target_lm_head_dt, stream);
     }
 
-    fn capture_draft_graph_for_slot(
-        &mut self,
+    // Keep graph capture and native Strix eager execution on the same
+    // fused normalization, quantization and selector path. Even a small
+    // confidence change can alter verification width and the next reply.
+    fn enqueue_draft_for_slot(
+        &self,
         slot: usize,
         target_lm_head_ptr: *const c_void,
         target_lm_head_dt: c_int,
         stream: *mut c_void,
     ) {
-        let t0 = Instant::now();
         let b = self.block_size as c_int;
         let n_draft = (self.block_size - 1) as c_int;
         let embd = self.embd as c_int;
@@ -488,12 +490,7 @@ impl DFlash2Drafter {
         let dyn_dim = (2 * self.conv_kern * (self.embd / self.conv_group)) as c_int;
         let dv = self.draft_vocab as c_int;
 
-        let mut g: *mut c_void = std::ptr::null_mut();
         unsafe {
-            cuda_check(fc_set_device(self.dev), "df cap set_dev");
-            cuda_check(fc_stream_sync(stream), "df cap sync");
-            cuda_check(fc_stream_begin_capture(stream), "df cap beg");
-
             cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df cap h2d toks");
             cuda_check(fc_memcpy_h2d_async(self.d_meta.ptr, self.meta_host.ptr, 3 * 4, stream), "df cap h2d meta");
             cuda_check(fc_embed_lookup_plain(
@@ -578,6 +575,23 @@ impl DFlash2Drafter {
                 n_draft, dv, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df cap select");
             cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 8, stream), "df cap d2h");
+        }
+    }
+
+    fn capture_draft_graph_for_slot(
+        &mut self,
+        slot: usize,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) {
+        let t0 = Instant::now();
+        let mut g: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            cuda_check(fc_set_device(self.dev), "df cap set_dev");
+            cuda_check(fc_stream_sync(stream), "df cap sync");
+            cuda_check(fc_stream_begin_capture(stream), "df cap beg");
+            self.enqueue_draft_for_slot(slot, target_lm_head_ptr, target_lm_head_dt, stream);
             cuda_check(fc_stream_end_capture(stream, &mut g), "df cap end");
         }
         if slot == 0 {
@@ -665,7 +679,7 @@ impl DFlash2Drafter {
     ) -> ([i32; 7], [f32; 7]) {
         let cur_ctx_len = if slot == 0 { self.ctx_len } else { self.slot1_ctx_len };
         let g = if slot == 0 { self.graph_draft } else { self.graph_draft_slot1 };
-        if !g.is_null() {
+        if cfg!(strix_halo) || !g.is_null() {
             unsafe {
                 let hp = self.blk_toks_host.ptr as *mut i32;
                 *hp = anchor_tok;
@@ -675,14 +689,13 @@ impl DFlash2Drafter {
                 *mp.add(1) = cur_ctx_len as i32;
                 *mp.add(2) = anchor_tok;
                 cuda_check(fc_set_device(self.dev), "df gl set_dev");
-                cuda_check(fc_graph_launch(g, stream), "df gl launch");
-                cuda_check(fc_stream_sync(stream), "df gl sync");
-                let mut res = [0i32; 7];
-                let mut conf = [0.0f32; 7];
-                std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
-                std::ptr::copy_nonoverlapping((self.draft_out_host.ptr as *const f32).add(7), conf.as_mut_ptr(), 7);
-                return (res, conf);
+                if g.is_null() {
+                    self.enqueue_draft_for_slot(slot, target_lm_head_ptr, target_lm_head_dt, stream);
+                } else {
+                    cuda_check(fc_graph_launch(g, stream), "df gl launch");
+                }
             }
+            return self.finish_draft_block_async(stream);
         }
         let b = self.block_size as c_int; // 8
         let n_draft = (self.block_size - 1) as c_int; // 7

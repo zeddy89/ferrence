@@ -71,7 +71,9 @@ fn replay_logits() -> Result<()> {
     eng.enable_dflash_verify(df.target_layers.clone());
     let (lm, dt) = eng.lm_head_info();
     let stream = eng.stage1_stream();
-    df.capture_draft_graph(lm, dt, stream);
+    if graphs {
+        df.capture_draft_graph(lm, dt, stream);
+    }
     // Include both decode-only inputs, an incomplete prefill tile and a ring wrap.
     let prompts = if wide || long {
         // Capture the wide graph on a small prompt, then grow each
