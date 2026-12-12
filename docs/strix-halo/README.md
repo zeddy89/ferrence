@@ -55,6 +55,7 @@ Both builds returned the requested Python loop and TOML file exactly in all 12 t
 Only **36 of 120** live replies matched master exactly, counting text, reasoning, length and finish reason. Master uses atomic additions in expert prefill, and its own outputs vary. Adaptive scheduling can also change which tokens the target processes together. The optimized path sums experts in routing order. On identical requests, master matched itself on [56 of 168 repeat pairs](results/README.md#how-repeatable-are-the-replies) and the candidate matched itself on 93 of 168. The comparisons below isolate arithmetic changes from changing text.
 
 - With the same input tokens and verification schedule, the optimized engine agreed byte for byte with the [ordered control](reproduce.md#numerical-controls) on Q4, Q5 and Q8. Each comparison covered 498 rows of 248,320 FP32 target logits, draft IDs, confidences and predicted tokens. This also checks rows that were later discarded.
+- In [fixed-width HTTP serving](results/README.md#fixed-width-serving) with copy drafting disabled, all 30 ordered comparisons returned identical replies. With the same verification work and outputs, decode rose by 3.2% on Q4, 3.0% on Q5 and 2.8% on Q8.
 - The extended Q5 comparison was identical on another 756 rows, through a 36,947-token prompt, with the control collecting the entire draft history. These comparisons include the first request after loading. The [first-call race](experiments.md#first-request-mismatch) had to be fixed before they passed.
 - The ordered control contains prefill and ring fixes. It isolates the effects of later changes. [Master against itself](quality.md#replaying-identical-token-blocks) changed 38–45 top predictions in 261 grouped-prefill verification rows per quant. The candidate changed 36–50 against master. The same 237 short-prompt rows matched exactly across all comparisons.
 
@@ -71,6 +72,8 @@ In the [fixed-text quality tests](quality.md), the Q4 model assigned slightly lo
 | Q8 | 28.692 | 67.3% | 5.986 | 215.5 | 2.277 |
 
 Each replay starts at 512 context tokens, verifies eight inputs and retains four. The timing pass measured 15 complete intervals after warm-up. A separate serialized pass counted ten rounds with warm-ups. The [profile helper](../../scripts/profile_strix.py) groups the same expert, direct Q6_K and tiled DP4A kernels in each. It multiplies the GCEA read and write request counts by 32 bytes, calibrated with the copy test, and divides by their combined kernel duration. These are cache-side requests. Values above the copy result can occur. The counters do not give a direct reading of physical DRAM traffic. The profiler advised a different clock preset for stable counter collection, so treat rates as diagnostic.
+
+On Q5 the profiler measured the memory unit busy for [94% of the time](results/README.md#memory-activity) in the selected projections, including stalls.
 
 Time outside the union of kernel intervals includes transfers, the host and profiling overhead. These gaps total about 5–7% of elapsed replay time. A separate test with the [alternate runtime](results/README.md#alternate-hip-runtime) improved Q5 decode by 4.7% on six identical replies. Most of the time still went into GPU kernels. Joining both stages into a single HIP graph for M=2 through 8 saved about 1.5% in matched serving tests.
 
@@ -117,6 +120,7 @@ All five release builds and test binaries linked on the same Linux host. These a
 | CUDA | 17 CPU tests passed. The binary links CUDA runtime and cuBLAS. |
 | CUDA + HIP | 17 CPU tests and one hybrid placement test passed. Both runtimes linked. |
 | Dual HIP, gfx1201 + gfx1151 | 17 CPU tests and one hybrid placement test passed. The dependency check found HIP and no CUDA runtime. |
+| Dual HIP, gfx1151 for both stages | All 30 tests passed on the 8060S, including synthetic expert, routing, rebalance and DMA checks. This setup cannot measure inter-device transfers. |
 | HIP, gfx1151 and gfx1201 in one binary | 17 CPU tests passed. The probe found the 8060S. The Strix specializations stay off in this build. |
 
 On the native Q5 server, requests with one through ten tokens of space left each generated exactly that many tokens and returned a length stop. The CLI received 2,041 prompt tokens at a 2,048-token limit. Asking for 12 more tokens yielded seven IDs with and without DFlash2. These checks exercise the final speculative window and the first token from prefill.

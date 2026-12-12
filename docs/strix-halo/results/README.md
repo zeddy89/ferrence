@@ -128,9 +128,13 @@ Use a 384-token limit on the same ten tasks, fix M at eight, disable copy drafti
 | Left build and weights | Exact | Decode tok/s | Change | Long prefill tok/s | Total wall s |
 |---|---:|---:|---:|---:|---:|
 | [Master Q5](fixed-base.jsonl) | 2/10 | 71.04 → 73.62 | +3.6% | 911 → 1,454 | 62.07 → 52.52 |
+| [Ordered Q4](fixed-q4.jsonl) | 10/10 | 71.29 → 73.59 | +3.2% | 1,100 → 1,420 | 57.74 → 52.75 |
 | [Ordered Q5](fixed.jsonl) | 10/10 | 71.40 → 73.58 | +3.0% | 947 → 1,456 | 61.22 → 52.52 |
+| [Ordered Q8](fixed-q8.jsonl) | 10/10 | 60.44 → 62.14 | +2.8% | 1,078 → 1,477 | 65.48 → 59.65 |
 
-The two candidate sessions produced identical replies and round counts on every measured task. The ordered Q5 pair averaged 2.63 commitments per round on each side. To check it, run `python3 scripts/compare_strix.py --details --baseline ordered docs/strix-halo/results/fixed.jsonl`.
+All **30 ordered comparisons** and their three warm-ups matched on reply, length, finish reason, rounds and commitments. Each measured pair decoded faster on the candidate. The ordered pairs committed 2.53, 2.63 and 2.57 tokens per round on Q4, Q5 and Q8 respectively, identical within each pair. This is the part of the speedup measured with the same outputs and batching. Both candidate Q5 sessions also agreed with each other.
+
+Run `python3 scripts/compare_strix.py --details --baseline ordered docs/strix-halo/results/{fixed-q4,fixed,fixed-q8}.jsonl` in Bash to check the three ordered comparisons together.
 
 ### Other Q5 settings
 
@@ -241,3 +245,17 @@ Each trace has one prompt batch and 15 complete replay intervals, measured betwe
 In Q5 prefill, the grouped expert kernels fell from 189.05 to 134.68 ms. The FP16 dense matrix kernel went from 97.23 to 21.94 ms, with conversion work accounted for separately. The optimized build still spent 11.65 ms packing Q8 activations. The time with no kernel running during prefill increased from 8.43 to 11.37 ms even as the total fell. These gaps include the cost of tracing.
 
 With M=8, the optimized projections still occupied 58.7%, 70.7% and 67.9% of the interval on Q4, Q5 and Q8. The separate Q5 counter pass measured 5.105 GB per step and 210.4 GB/s for these kernels, close to the baseline's 5.118 GB and 208.5 GB/s. The change reduces time elsewhere while leaving the main weight traffic nearly unchanged.
+
+### Memory activity
+
+A second Q5 counter pass measured 2,620 projection dispatches per build across the four warm-ups and six replay rounds. These are duration-weighted means of the per-dispatch percentages returned by the installed ROCm profiler.
+
+| Kernel group | Memory unit busy | LDS bank conflict |
+|---|---:|---:|
+| Selected verifier projections | 93.90% → 94.19% | 6.10% → 6.18% |
+| Grouped Q5 gate and up, M=8 | 96.81% → 96.93% | 0.00% → 0.00% |
+| Grouped Q6 down, M=8 | 94.89% → 95.25% | 26.17% → 26.16% |
+
+On gfx1151, the SDK computes `MemUnitBusy` from the maximum `TA_TA_BUSY` count divided by the maximum `GRBM_GUI_ACTIVE` count. This includes stalls. It cannot distinguish DRAM traffic from cache hits. `LDSBankConflict` uses the ratio of summed `SQC_LDS_BANK_CONFLICT` and `SQC_LDS_IDX_ACTIVE` counts. It describes activity in local data share and does not directly predict the time a layout change would save.
+
+During optimized prefill, the grouped WMMA gate and up kernels showed 15.09% bank conflict each, down showed 20.83% and the FP16 dense kernel showed 10.00%. The raw SQ busy and starvation counts have different scales. The analysis leaves them out.

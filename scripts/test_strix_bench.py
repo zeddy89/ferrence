@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from bench_strix import RENAMES, digest, manifest, prime_ple, quality, rename_input, requests_for
-from profile_strix import counters, trace
+from profile_strix import counters, trace, utilization
 from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
 from compare_strix import check_replies, edit_format, main as compare, matches, pairs, rates, repeat_matches
 
@@ -147,6 +147,21 @@ class BenchmarkTests(unittest.TestCase):
         rows[1]["Dispatch_Id"] = "2"
         with self.assertRaises(ValueError):
             counters(rows)
+
+    def test_profile_utilization(self):
+        rows = []
+        for i, duration, mem, lds in [(0, 1, 60, 10), (1, 3, 80, 50)]:
+            for key, val in [("MemUnitBusy", mem), ("LDSBankConflict", lds)]:
+                rows.append(dict(Kernel_Name="k_q6k_direct_xsum_tpl<8>()", Agent_Id="0",
+                                 Dispatch_Id=i, Start_Timestamp=0, End_Timestamp=duration,
+                                 Counter_Name=key, Counter_Value=val))
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            utilization(rows)
+        self.assertIn("75.00%  40.00%  n=    2  Selected projections", out.getvalue())
+        for invalid in (rows[:-1], rows + rows[:1], rows[:-1] + [dict(rows[-1], Counter_Value="nan")],
+                        rows[:2] + [dict(r, Agent_Id="1") for r in rows[2:]]):
+            with self.assertRaises(ValueError):
+                utilization(invalid)
 
     def test_multiple_candidate_passes(self):
         self.path.write_text("test 0 10 12 1.0\n" * 2)

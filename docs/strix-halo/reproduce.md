@@ -344,6 +344,9 @@ do
     rocprofv3 --pmc GCEA_RDRAM_SIZE_REQ_sum GCEA_WDRAM_SIZE_REQ_sum \
         -f csv -d "$out/counters-$build" -- "$out/$build" "${replay[@]}" --replay-rounds 6
     python3 scripts/profile_strix.py "$out/counters-$build"/*/*counter_collection.csv --rounds 6
+    rocprofv3 --pmc MemUnitBusy LDSBankConflict SQ_BUSY_CYCLES SQ_VALU_STARVE \
+        -f csv -d "$out/mem-$build" -- "$out/$build" "${replay[@]}" --replay-rounds 6
+    python3 scripts/profile_strix.py "$out/mem-$build"/*/*counter_collection.csv
 done
 ```
 
@@ -399,5 +402,15 @@ git archive HEAD | tar -xf - -C "$out/matrix"
             cargo test "${args[@]}" -- --exact hybrid::tests::test_variable_layer_nhot_equalizes_and_respects_budget
         fi
     done
+)
+```
+
+For a synthetic hybrid test on the APU alone, keep only the 8060S visible and compile both halves for its architecture. Run the tests serially. This exercises the cold expert path, rebalance and DMA state tests with both device selectors pointing to the same physical device.
+
+```bash
+(
+    cd "$out/matrix"
+    export HIP_HOT_ARCH=gfx1151 HIP_COLD_ARCH=gfx1151 HIP_ARCH=gfx1151
+    cargo test --locked --release --no-default-features --features hip-hybrid -- --test-threads=1
 )
 ```

@@ -7,6 +7,7 @@ from a separate run. Counter collection serializes launches on this platform.
 
 import argparse
 import csv
+import math
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
@@ -60,27 +61,56 @@ def trace(rows, batches, rounds):
             print(f"{ns/scale:7.3f} ms  {k}")
 
 
+def collect(rows, keys):
+    dispatch = defaultdict(dict)
+    for r in rows:
+        field = r["Counter_Name"]
+        if field in keys:
+            k = (r["Agent_Id"], r["Dispatch_Id"], name(r), *timestamps(r))
+            value = float(r["Counter_Value"])
+            if not math.isfinite(value) or value < 0 or field in dispatch[k]:
+                raise ValueError(f"Invalid or repeated {field}")
+            dispatch[k][field] = value
+    if not dispatch or any(len(v) != len(keys) for v in dispatch.values()):
+        raise ValueError(f"Need all counters per dispatch, {keys}")
+    if len({k[0] for k in dispatch}) != 1:
+        raise ValueError("Expose one device for counter collection")
+    for (_, _, kernel, start, end), counts in dispatch.items():
+        if end <= start:
+            raise ValueError("Invalid kernel duration")
+        yield kernel, end - start, counts
+
+
+def utilization(rows):
+    # The SDK reports percentages per dispatch. Use the observed duration
+    # when combining them, so a small split-K launch gets less weight.
+    keys = ("MemUnitBusy", "LDSBankConflict")
+    by_kernel = defaultdict(list)
+    for kernel, ns, counts in collect(rows, keys):
+        if projection(kernel):
+            by_kernel["Selected projections"].append((ns, counts))
+        by_kernel[kernel].append((ns, counts))
+    if "Selected projections" not in by_kernel:
+        raise ValueError("No M8 projection kernels found")
+    print("Memory unit busy, LDS bank conflict, count and kernel")
+    for k, samples in sorted(by_kernel.items()):
+        total = sum(t for t, v in samples)
+        busy, conflict = (sum(v[key] * t for t, v in samples) / total for key in keys)
+        print(f"{busy:6.2f}% {conflict:6.2f}%  n={len(samples):5d}  {k}")
+
+
 def counters(rows, rounds=None):
     # Empirical request units on gfx1151, calibrated with a 256 MiB copy.
     # This measures requests at the counter, including effects of caching.
     keys = ("GCEA_RDRAM_SIZE_REQ_sum", "GCEA_WDRAM_SIZE_REQ_sum")
-    dispatch = defaultdict(dict)
-    for r in rows:
-        if r["Counter_Name"] in keys:
-            k = (r["Agent_Id"], r["Dispatch_Id"], name(r), *timestamps(r))
-            dispatch[k][r["Counter_Name"]] = float(r["Counter_Value"])
-    if not dispatch or any(len(v) != 2 for v in dispatch.values()):
-        raise ValueError(f"Need both counters per dispatch, {keys}")
     rates = defaultdict(list)
     requested = duration = 0
-    for (_, _, kernel, start, end), counts in dispatch.items():
-        if end <= start:
-            raise ValueError("Invalid kernel duration")
+    for kernel, ns, counts in collect(rows, keys):
         size = 32 * sum(counts.values())
-        rates[kernel].append(size / (end - start))
+        rates[kernel].append(size / ns)
         if projection(kernel):
             requested += size
-            duration += end - start
+            duration += ns
     if duration and rounds:
         # Unlike the time trace, this includes all four warm-ups and
         # the last round. Count both reads and writes in decimal GB.
@@ -102,7 +132,10 @@ def main():
     if not rows or args.batches < 1 or (args.rounds is not None and args.rounds < 1):
         parser.error("Need a nonempty trace and at least one prompt batch")
     if "Counter_Name" in rows[0]:
-        counters(rows, args.rounds)
+        if any(r["Counter_Name"] == "MemUnitBusy" for r in rows):
+            utilization(rows)
+        else:
+            counters(rows, args.rounds)
     else:
         trace(rows, args.batches, args.rounds or 16)
 
