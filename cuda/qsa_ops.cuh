@@ -922,13 +922,14 @@ int fc_qsa_score_and_select(
     // The API provides 16 * score_stride floats. Static positions let us
     // pack rows down to the active context without increasing that bound.
     if (score_stride < max_complete) return -1;
-    // Reserve space after each active score row for local winners at
-    // long contexts. Round down in fours so full eight-row waves can
-    // share a tile with one partial wave when the buffer is tight.
+    // After splitting the scan, 40 merges per group on the 8060S
+    // beat both a narrower group and filling the scratch with 128 rows.
+    // Align the start of each long score row to a 256-byte boundary.
     const int parts = top_k_blocks == 512 ? fc_qsa_parts(max_complete, 0) : 1;
-    const int pitch = max_complete + (parts > 1 ? parts * 1024 : 0);
+    const int pitch = parts > 1 ? ((max_complete + parts * 1024 + 63) & ~63) : max_complete;
     const size_t rows = (size_t)FC_QSA_Q_TILE * score_stride / pitch;
-    group = (int)(rows < 128 ? rows : 128) & ~3;
+    const size_t limit = parts > 1 ? 40 : 128;
+    group = (int)(rows < limit ? rows : limit) & ~3;
     score_stride = pitch;
 #endif
     for (int q0 = 0; q0 < M; q0 += group) {

@@ -74,13 +74,21 @@ impl StageScratch {
         let f = |n: usize| DevBuf::alloc(dev, n * 4);
         let m = max_batch;
         let qsa_score_stride = (max_ctx / 4).max(1);
-        // Keep the API's 16-row workspace contract. The native static QSA
-        // kernel packs up to 128 queries plus local winners into this space.
-        // Cap any extra allocation at the 16 MiB used with a 1M context.
+        // The API allocates 16 rows. Repack them for up to 128 short
+        // queries or 40 long ones plus 12 partitions of score/ID pairs.
+        // At 1M context this takes 41.875 MiB per stage with a full batch.
         #[cfg(strix_halo)]
         let qsa_score_stride = {
+            let keys = qsa_score_stride;
             let tiles = m.div_ceil(16).clamp(1, 8);
-            qsa_score_stride.max((qsa_score_stride * tiles).min(262_144))
+            let compact = (keys * tiles).min(262_144);
+            let long = if keys > 65_536 {
+                let pitch = keys.min(262_144).next_multiple_of(64) + 12 * 1024;
+                (m.min(40) * pitch).div_ceil(16)
+            } else {
+                0
+            };
+            keys.max(compact).max(long)
         };
         let hc_dim = hp.hc * hp.n_embd;
         let qkv_dim = (2 * hp.ssm_n_group + hp.ssm_dt_rank) * hp.ssm_d_state;
