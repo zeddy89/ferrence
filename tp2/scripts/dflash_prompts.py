@@ -91,3 +91,34 @@ CONVERSATION = {
         'followed by a short explanation of your mental math.'
     ),
 }
+
+# Stress repetition with raw completions independent of the main suite.
+GUIDES = {
+    "fungi": "woodland fungi of the southern Appalachians\n\nChapter 1. After the rain",
+    "bats": "bats of the Sonoran Desert\n\nChapter 4. Night flight",
+    "reefs": "coral reefs in the Red Sea\n\nChapter 1. At the water's edge",
+    "moss": "peat bogs in the Scottish Highlands\n\nChapter 5. Beneath the moss",
+    "islands": "the volcanic islands of the Atlantic Ocean\n\nChapter 3. A young island",
+    "birds": "the first birds of the Arctic spring\n\nChapter 7. The migration north",
+    "dunes": "the dunes of Lake Michigan\n\nChapter 1. Moving sand",
+    "alpine": "alpine plants of the Himalayas\n\nChapter 2. The treeline",
+    "delta": "migratory fish of the Mississippi Delta\n\nChapter 2. A changing river",
+    "jungle": "forest animals of Central America\n\nChapter 3. The forest floor",
+    "estuaries": "the estuaries of the Bay of Bengal\n\nChapter 4. Where waters meet",
+    "grass": "the tall grass prairie\n\nChapter 1. Waiting for spring",
+}
+PROSE = {
+    **{k: "A field guide to " + v + "\n\n" for k, v in GUIDES.items()},
+    "letter": "Dear June,\n\nI found the notebook you lost on the train. The last page was still wet. ",
+    "repair": "The first rule of fixing an old clock is to listen to it. When I was twelve, ",
+    "glass": "A brief history of glassmaking\n\nThe furnace was already hot before the sun came up. ",
+    "lunar": "By the second month of the expedition, our little lunar garden had started to flower. ",
+    "ocean": "From a distance, the ships appeared to be sailing straight up the face of the wave. ",
+    "music": "Tuning a school piano is a strange way to spend a Saturday morning. ",
+    "journey": "On the third morning of my journey across the Alps, the fog finally lifted. ",
+    "snow": "Snow has a sound of its own, even when it falls on an empty railway platform. ",
+    "tea": "In the back of a small tea shop, between the river and the old schoolhouse, ",
+    "bridge": "By the time Rosa reached the halfway point on the bridge, the ferry had vanished. ",
+    "orchard": "Learning to care for an orchard takes patience. In the first year, ",
+    "sunset": "For seven nights in a row, the sun set twice over the small town of Marshfeld. ",
+}

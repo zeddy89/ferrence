@@ -6,7 +6,7 @@ import json
 import time
 from urllib.request import Request, urlopen
 
-from dflash_prompts import CODING, CONVERSATION
+from dflash_prompts import CODING, CONVERSATION, PROSE
 
 FIELDS = ("name", "city", "state", "country", "email", "phone", "team", "role", "office")
 SOURCE = "".join(
@@ -120,6 +120,7 @@ SUITES = {
     "chat_greedy": (CHAT, (0.0,)),
     "chat_standard": (CHAT, (0.6,)),
     "long": (LONG, (0.0, 0.6)),
+    "prose": (PROSE, (0.0, 0.6)),
     "unseen": ({**CODING, **CONVERSATION}, (0.7,)),
 }
 

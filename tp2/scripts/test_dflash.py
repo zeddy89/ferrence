@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import compare_quality
 
-from compare_dflash import overview, stats, tail, validate
+from compare_dflash import overview, select_pairs, stats, tail, validate
 from bench_dflash import check_branches
 
 try:
@@ -80,6 +80,18 @@ class Measurements(unittest.TestCase):
             a = {key: {**self.first, field: 1}}
             b = {key: {**self.first, field: 2}}
             self.assertRaisesRegex(ValueError, field, validate, a, b)
+
+    def test_filters_pairs_symmetrically_and_checks_inputs_first(self):
+        first, second = self.run
+        variant = {first: dict(self.first, repeat_8gram=.26), second: dict(self.second, repeat_8gram=.25)}
+        for a, b in [(self.run, variant), (variant, self.run)]:
+            left, right = select_pairs(a, b, .25)
+            self.assertEqual(list(left), [second])
+            self.assertEqual(left.keys(), right.keys())
+        self.assertRaises(ValueError, select_pairs, self.run, variant, .2)
+        self.assertRaises(ValueError, select_pairs, self.run, variant, float("nan"))
+        variant[first]["prompt"] = 55
+        self.assertRaisesRegex(ValueError, "prompt", select_pairs, self.run, variant, .25)
 
     def test_rejects_invalid_decode_rates(self):
         for rate in [0.0, -1.0, float("nan"), float("inf")]:

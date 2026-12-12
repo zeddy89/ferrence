@@ -48,6 +48,23 @@ def validate(before, after):
                 raise ValueError(f"Different {field} at {key}")
 
 
+def select_pairs(before, after, max_repeat):
+    """Drop both sides of a pair if either exceeds the repetition threshold."""
+    validate(before, after)
+    if not 0 <= max_repeat <= 1:
+        raise ValueError("Repetition threshold must be between 0 and 1")
+    kept = []
+    for key in before:
+        for run in (before, after):
+            if not 0 <= run[key].get("repeat_8gram", -1) <= 1:
+                raise ValueError(f"Missing or invalid repeat_8gram at {key}")
+        if max(before[key]["repeat_8gram"], after[key]["repeat_8gram"]) <= max_repeat:
+            kept.append(key)
+    if not kept:
+        raise ValueError("No pairs left after filtering")
+    return tuple({k: run[k] for k in kept} for run in (before, after))
+
+
 def overview(runs):
     if not runs:
         raise ValueError("No measured requests")
@@ -126,8 +143,11 @@ def main():
     p.add_argument("after", nargs="?")
     p.add_argument("--overview", action="store_true", help="Show all matched runs in one table")
     p.add_argument("--details", action="store_true", help="Show per-request p10, median and each case")
+    p.add_argument("--suites", nargs="+", help="Restrict analysis to named suites")
+    p.add_argument("--max-repeat", type=float,
+                   help="Only retain pairs where neither repeated 8-gram fraction exceeds this value")
     args = p.parse_args()
-    if args.overview and (args.before or args.after or args.details):
+    if args.overview and (args.before or args.after or args.details or args.max_repeat is not None):
         p.error("Use --overview alone or specify two runs with optional --details")
     if not args.overview and not (args.before and args.after):
         p.error("Specify the two run labels to compare or use --overview")
@@ -138,15 +158,27 @@ def main():
             if not r["rep"]:
                 continue
             name, suite = r["label"].rsplit("-", 1)
+            if args.suites and suite not in args.suites:
+                continue
             key = (suite, r["case"], r["temp"], r["rep"])
             if key in runs[name]:
                 p.error(f"Duplicate {name} {key}")
             runs[name][key] = r
+    if args.suites:
+        found = {k[0] for run in runs.values() for k in run}
+        missing = set(args.suites) - found
+        if missing:
+            p.error(f"Missing suites: {sorted(missing)}")
     try:
         if args.overview:
             overview(runs)
         else:
-            compare(runs[args.before], runs[args.after], args.details)
+            before, after = runs[args.before], runs[args.after]
+            if args.max_repeat is not None:
+                total = len(before)
+                before, after = select_pairs(before, after, args.max_repeat)
+                print(f"Retained {len(before)}/{total} pairs with repetition <= {args.max_repeat:.1%}")
+            compare(before, after, args.details)
     except ValueError as exc:
         p.error(str(exc))
 
