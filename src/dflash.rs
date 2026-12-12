@@ -984,7 +984,7 @@ impl CopyDrafter {
     /// when the surrounding prompt is a good predictor. Only use committed
     /// tokens as evidence. The target still verifies every proposed token.
     #[cfg(strix_halo)]
-    fn aligned_prompt(&self, rem: usize) -> Option<CopyDraft> {
+    fn aligned_prompt(&self, rem: usize, allow_m16: bool) -> Option<CopyDraft> {
         let n = self.tokens.len();
         let width = (n - self.prompt_len).min(24);
         if width < 12 || rem < 3 {
@@ -1023,7 +1023,11 @@ impl CopyDrafter {
         if 100 * best < 85 * width {
             return None;
         }
-        let k = 7.min(rem - 1).min(prompt.len() - end);
+        let available = (rem - 1).min(prompt.len() - end);
+        // Pay for the wider verifier only when the previous copy was
+        // fully accepted and the alignment covers more than a short anchor.
+        let widened_m16 = allow_m16 && self.prev_full_accept && best >= 12 && available >= 15;
+        let k = if widened_m16 { 15 } else { 7.min(available) };
         let mut drafts = prompt[end..end + k].to_vec();
         // Reuse a one-token replacement only after observing it at least
         // twice in the aligned output with no conflicting examples.
@@ -1046,7 +1050,7 @@ impl CopyDrafter {
             confs: vec![0.97; k],
             k,
             match_len: best,
-            widened_m16: false,
+            widened_m16,
         })
     }
 
@@ -1059,10 +1063,8 @@ impl CopyDrafter {
             return None;
         }
         #[cfg(strix_halo)]
-        if !allow_m16 {
-            if let Some(draft) = self.aligned_prompt(rem) {
-                return Some(draft);
-            }
+        if let Some(draft) = self.aligned_prompt(rem, allow_m16) {
+            return Some(draft);
         }
         // If empirical acceptance on this prompt collapsed (e.g., boilerplate false positives),
         // require a longer 7-token anchor before firing.
@@ -1114,6 +1116,8 @@ impl CopyDrafter {
         // Dynamic M=16 widening: only after a fully accepted copy round when 15+ continuation
         // tokens exist and engine supports graphed M=16 verify!
         let widened_m16 = allow_m16 && self.prev_full_accept && avail_full >= 15 && rem >= 16;
+        #[cfg(strix_halo)]
+        let widened_m16 = widened_m16 && best_len >= 12 && best_end + 15 <= self.prompt_len;
         let max_k = if widened_m16 { 15 } else { (rem - 1).min(7) };
         let k = avail_full.min(max_k);
         if k < 2 {
@@ -1194,7 +1198,7 @@ mod copy_draft_tests {
             prompt[i] = 9;
         }
         let mut history = super::CopyDrafter::new(&prompt);
-        assert!(history.aligned_prompt(64).is_none());
+        assert!(history.aligned_prompt(64, false).is_none());
         let mut edited = prompt[..24].to_vec();
         for i in [3, 13, 23] {
             edited[i] = 42;
@@ -1204,14 +1208,44 @@ mod copy_draft_tests {
         assert_eq!(copy.drafts, [124, 125, 126, 127, 42, 129, 130]);
         assert_eq!(history.draft(3, false).unwrap().drafts, [124, 125]);
         assert!(history.draft(2, false).is_none());
-        assert!(history.draft(64, true).is_none());
+        assert_eq!(history.draft(64, true).unwrap().drafts, copy.drafts);
 
         let mut conflict = super::CopyDrafter::new(&prompt);
         edited[13] = 71;
         conflict.push_slice(&edited);
-        assert_eq!(conflict.aligned_prompt(64).unwrap().drafts[4], 9);
+        assert_eq!(conflict.aligned_prompt(64, false).unwrap().drafts[4], 9);
         conflict.push_slice(&[44, 45, 46, 47]);
-        assert!(conflict.aligned_prompt(64).is_none());
+        assert!(conflict.aligned_prompt(64, false).is_none());
+    }
+
+    #[cfg(strix_halo)]
+    #[test]
+    fn wide_copy_needs_a_committed_anchor_and_a_full_prompt_span() {
+        let mut prompt: Vec<i32> = (100..144).collect();
+        for i in [3, 13, 23, 28, 36] {
+            prompt[i] = 9;
+        }
+        let mut history = super::CopyDrafter::new(&prompt);
+        let mut edited = prompt[..24].to_vec();
+        for i in [3, 13, 23] {
+            edited[i] = 42;
+        }
+        history.push_slice(&edited);
+        assert_eq!(history.draft(64, true).unwrap().k, 7);
+        history.record_outcome(7, 7);
+        assert_eq!(history.draft(15, true).unwrap().k, 7);
+        assert_eq!(history.draft(64, false).unwrap().k, 7);
+        let wide = history.draft(16, true).unwrap();
+        assert!(wide.widened_m16);
+        assert_eq!(wide.k, 15);
+        assert_eq!(wide.drafts[4], 42);
+        assert_eq!(wide.drafts[12], 42);
+        history.note_dflash_round();
+        assert_eq!(history.draft(64, true).unwrap().k, 7);
+        history.push_slice(&wide.drafts[..7]);
+        history.record_outcome(7, 7);
+        // Only 13 more tokens are left in the prompt.
+        assert_eq!(history.draft(64, true).unwrap().k, 7);
     }
 
     #[test]

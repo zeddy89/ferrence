@@ -57,6 +57,7 @@ This page covers the root crate. For the standalone CUDA TP2 runtime, see [NVFP4
 | `FERRENCE_WMMA_M` | `2` (`gfx12*`) / `16` (`gfx11*`) | Minimum `M` threshold for native small-M INT8 WMMA Q8_0 dense GEMM (`99` disables) |
 | `FERRENCE_PREFETCH_PLE=1` | `0` | On native Linux gfx1151, read the mapped per-layer embedding table during model load. The OS may reclaim these pages. Allow room for the table in addition to weights and KV. This can increase startup time and reduce disk stalls on early requests. |
 | `FERRENCE_NO_BATCHED_RECOVERY=1` | `0` | Fall back to per-layer speculative rollback on native gfx1151. Useful for numerical comparisons. |
+| `FERRENCE_COPY_M16=1` | `0` | Opt into 16-row copy verification with automatic sizing. On native gfx1151 this needs QSA, a previous fully accepted copy, a match of at least 12 tokens and 15 more prompt tokens. Keep it off for general chat. |
 | `FERRENCE_NO_COPY_DRAFT=1` | `0` | Disable lossless suffix/copy drafter before DFlash2 |
 | `FERRENCE_NO_ASYNC_DRAFT=1` | `0` | Disable overlapping GPU DFlash2 draft launch with SSE emission |
 | `FERRENCE_KV_VRAM_CTX` | `262144` | Tier-0 VRAM KV cap before spilling positions `vram_ctx..max_ctx` to zero-copy host RAM (`0` = keep all KV in VRAM) |
