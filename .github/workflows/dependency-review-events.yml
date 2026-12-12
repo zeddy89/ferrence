@@ -2,15 +2,20 @@ name: Dependency review events
 # Keep the PR number as the concurrency key when workflow_run omits pull_requests.
 run-name: ${{ format('{0}', github.event.pull_request.number) }}
 on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft]
   pull_request_review:
     types: [submitted, edited, dismissed]
 
-# Review events use the PR's workflow definition. Only signal the trusted
+# These events use the PR's workflow definition. Only signal the trusted
 # workflow_run listener, which re-reads the PR and all evidence from GitHub.
 permissions: {}
 jobs:
   refresh:
-    if: github.event.pull_request.user.id == 49699333 && github.event.pull_request.base.ref == 'master'
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event.pull_request.user.id == 49699333 && github.event.pull_request.base.ref == 'master')
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     steps:
