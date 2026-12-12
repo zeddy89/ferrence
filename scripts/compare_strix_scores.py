@@ -27,6 +27,30 @@ def read_scores(path):
     return result
 
 
+def nll_interval(reference, runs):
+    """Bootstrap fixed continuations, keeping both excerpts of each source file together."""
+    import random
+    import re
+    from statistics import quantiles
+
+    groups = {}
+    for i, (name, *_, loss) in enumerate(reference):
+        key = re.sub(r"(\.(?:rs|md))-[12]$", r"\1", name)
+        n, total = groups.get(key, (0, 0.0))
+        groups[key] = n + 1, total + loss - mean(run[i][4] for run in runs)
+    if len(groups) < 2:
+        return None
+    rng = random.Random(18)
+    samples = []
+    pairs = list(groups.values())
+    for _ in range(2000):
+        draw = rng.choices(pairs, k=len(pairs))
+        count, total = map(sum, zip(*draw))
+        samples.append(total / count)
+    cuts = quantiles(samples, n=40, method="inclusive")
+    return len(groups), cuts[0], cuts[-1]
+
+
 def compare(candidate, baseline):
     reference = read_scores(candidate)
     n = len(reference)
@@ -62,6 +86,10 @@ def compare(candidate, baseline):
               f"{mean(changes(a, b) for a, b in combinations(runs, 2)):.2f}")
     print(f"Mean argmax differences from candidate "
           f"{mean(changes(run, reference) for run in runs):.2f}")
+    interval = nll_interval(reference, runs)
+    if interval:
+        count, low, high = interval
+        print(f"Paired NLL change over {count} groups, 95% interval [{low:+.6f}, {high:+.6f}]")
 
 
 def assistant_rows(path):

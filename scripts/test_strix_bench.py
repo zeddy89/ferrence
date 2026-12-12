@@ -92,6 +92,15 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 assistant(self.path, base)
 
+    def test_paired_loss_groups_source_excerpts(self):
+        base = self.path.with_name("before.scores")
+        base.write_text("a.rs-1 0 8 8 1\na.rs-2 0 7 5 2\nb.md-1 0 9 5 1\n"
+                        "a.rs-1 0 8 8 3\na.rs-2 0 7 5 2\nb.md-1 0 9 5 1\n")
+        self.path.write_text("a.rs-1 0 8 8 0\na.rs-2 0 7 5 3\nb.md-1 0 9 5 2\n")
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            compare_scores(self.path, [base])
+        self.assertIn("2 groups, 95% interval [-0.500000, +1.000000]", output.getvalue())
+
     def test_score_repeats_and_alignment(self):
         base = self.path.with_name("base.scores")
         first = "code 0 13 13 0.2\ncode 1 18 19 0.8\n"

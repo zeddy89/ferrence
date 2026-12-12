@@ -58,6 +58,8 @@ Only **36 of 120** live replies matched master exactly, counting text, reasoning
 - The extended Q5 comparison was identical on another 756 rows, through a 36,947-token prompt, with the control collecting the entire draft history. These comparisons include the first request after loading. The [first-call race](experiments.md#first-request-mismatch) had to be fixed before they passed.
 - The ordered control contains prefill and ring fixes. It isolates the effects of later changes. It cannot establish bitwise equivalence to the original atomic reduction.
 
+In the [fixed-text quality tests](quality.md), the Q4 model assigned slightly lower probability to the small set of expected answers. Average loss rose by 0.0046 nats per token, above all six baseline passes. On 5,606 Rust and documentation tokens it fell by 0.0022. The results for Q5 were also mixed. Q8 loss fell on both sets. All six paired intervals included zero.
+
 ## Where the time goes
 
 **Decode is primarily limited by weight traffic in unified memory.** The installed memory configuration implies 256 GB/s at the pins. The 256 MiB streaming-copy test measured 214 GB/s counting both reads and writes. On the original build, selected dense and grouped expert projection kernels ran close to this rate. Their combined dispatch times accounted for 58–70% of the measured M=8 interval.
