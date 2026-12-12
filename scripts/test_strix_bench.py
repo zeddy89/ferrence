@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from bench_strix import requests_for
+from bench_strix import quality, requests_for
 from compare_strix import matches, pairs, rates
 
 
@@ -69,6 +69,18 @@ class BenchmarkTests(unittest.TestCase):
         self.assertTrue(cases[1][1]["prompt"].startswith(cases[0][1]["prompt"]))
         self.assertEqual(cases[0][1], cases[3][1])
         self.assertNotEqual(cases[0][1], next(requests_for(args, 2))[1])
+
+    def test_task_checks(self):
+        changed = "\n".join(f"struct Tile{i} {{ int size; string colour; float weight; }};"
+                            for i in range(24))
+        self.assertTrue(quality("revision", changed)["whole_edit"])
+        wrong = quality("revision", changed.replace("colour", "color", 1))
+        self.assertFalse(wrong["whole_edit"])
+        self.assertEqual(wrong["exact_lines"], 23)
+        self.assertTrue(quality("restore", "JUNIPER-4176")["recall"])
+        self.assertFalse(quality("chat", {"content": ""})["nonempty"])
+        self.assertTrue(quality("chat", {"content": "oops\ufffd"})["invalid_utf8"])
+        self.assertGreater(quality("code", "some text " * 40)["repeated_8grams"], 0.9)
 
     def test_pooled_time_excludes_first_tokens(self):
         row = self.rows[1]

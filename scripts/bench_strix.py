@@ -6,6 +6,7 @@ Run scripts/compare_strix.py on the resulting JSONL to check paired results.
 """
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -55,6 +56,34 @@ def runtime_id(pid):
     return sorted(fingerprint(lib) for lib in libraries)
 
 
+def faults(pid):
+    # /proc/PID/stat fields 10 and 12, ignoring whitespace in the command name.
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[7]), int(fields[9])
+
+
+def quality(name, reply):
+    text = reply if isinstance(reply, str) else reply.get("content") or ""
+    words = text.split()
+    count = max(0, len(words) - 7)
+    distinct = len({tuple(words[i:i + 8]) for i in range(count)})
+    checks = dict(nonempty=bool(words), invalid_utf8="\ufffd" in text,
+                  repeated_8grams=1 - distinct / count if count else 0.0)
+    if name in ("long", "restore"):
+        checks["recall"] = "JUNIPER-4176" in text
+    if name == "edit":
+        lines = [f"def transform_{i:02}(x): return x * {97 if i == 11 else 2*i+1} + {i}"
+                 for i in range(1, 24)]
+    elif name == "revision":
+        lines = [f"struct Tile{i} {{ int size; string colour; float weight; }};" for i in range(24)]
+    else:
+        return checks
+    returned = set(text.splitlines())
+    checks["exact_lines"] = sum(line in returned for line in lines)
+    checks["whole_edit"] = "\n".join(lines) in text
+    return checks
+
+
 def chat(*turns):
     return {"messages": [
         {"role": "user" if i % 2 == 0 else "assistant", "content": content}
@@ -73,6 +102,17 @@ def requests_for(args, rep):
         "math": {"prompt": "Solve the following with detailed steps and verify the answer. Find all integers x, y such that x^2 + 3*y^2 = 2028.\n\nSolution:\n"},
         "edit": chat("Return only the following code with the multiplier on line 11 changed to 97. Preserve every other line exactly.\n\n" +
                      "".join(f"def transform_{i:02}(x): return x * {2*i+1} + {i}\n" for i in range(1, 24))),
+        "parser": chat("Write a Python function parse_duration(s) handling combinations like 2h12m and "
+                       "450ms using an integer millisecond result. Return code only."),
+        "go": chat("Implement a nonrecursive merge of two sorted linked lists in Go. Only supply the "
+                   "types, the function and three small test cases."),
+        "travel": chat("I have five days for a family train trip in southern Germany. What would you suggest?",
+                       "How old are your kids and where do you arrive?",
+                       "Munich, ages four and nine. We need a backup for rainy days. Give us a relaxed plan."),
+        "book": chat("I manage a small independent bookstore and need a short email to regulars about "
+                     "a reading group for science fiction. Make it personal, lively and clear."),
+        "debug": {"prompt": "Explain this Rust borrow-checker error and show two fixes with trade-offs.\n"
+                             "fn insert(v: &mut Vec<usize>) { let first = &v[0]; v.push(9); println!(\"{}\", first); }\n"},
         "sample": {"prompt": code},
         "tiny": {"prompt": "def fibonacci(n):\n    "},
         "sql": {"prompt": "Write an annotated SQL query computing a seven-day rolling average "
@@ -101,13 +141,15 @@ def requests_for(args, rep):
             yield name, cases[name], args.tokens, 0.6 if name == "sample" else 0
 
 
-def measure(base, config, old, name, body, n, temp, rep):
+def measure(base, config, old, name, body, n, temp, rep, pid):
     payload = dict(body, model="strix", temperature=temp, top_k=20, top_p=0.95,
                    max_tokens=n, stream=False)
     path = "/v1/chat/completions" if "messages" in body else "/v1/completions"
+    minor, major = faults(pid)
     start = time.perf_counter()
     resp = call(base, path, payload)
     wall = time.perf_counter() - start
+    minor_now, major_now = faults(pid)
     now = call(base, "/api/metrics")
     if now["requests_served"] != old["requests_served"] + 1:
         raise RuntimeError("Unexpected traffic on the benchmark server")
@@ -129,6 +171,7 @@ def measure(base, config, old, name, body, n, temp, rep):
     pre_ms = timing["prompt_ms"]
     rec = dict(config, case=name, rep=rep, temp=temp, request=digest(payload), sha256=digest(reply),
                finish=choice["finish_reason"], prompt=prompt, output=output, cached=cached, mode=mode,
+               minor_faults=minor_now - minor, major_faults=major_now - major,
                wall_s=wall, limit=n, prompt_ms=pre_ms, restore_ms=timing["cache_restore_ms"],
                prefill=1000 * (prompt - cached) / pre_ms if pre_ms else 0,
                decode=timing["predicted_per_second"], rounds=rounds, commits=commits,
@@ -137,12 +180,11 @@ def measure(base, config, old, name, body, n, temp, rep):
         # The server's histogram only includes M=2..8. Wider copy rounds use M=16.
         if os.getenv("FERRENCE_COPY_M16") != "1" or rounds < sum(hist):
             raise RuntimeError("DFlash round totals and size histogram disagree")
-    if name in ("long", "restore"):
-        rec["recall"] = "JUNIPER-4176" in reply
-    return now, rec
+    rec.update(quality(name, reply))
+    return now, rec, reply
 
 
-def run(args, exe, run_id, output):
+def run(args, exe, run_id, output, replies):
     exe = Path(exe).resolve()
     probe = subprocess.check_output([exe, "--probe"], text=True)
     if probe.count("  GPU ") != 1 or "8060S" not in probe:
@@ -195,7 +237,10 @@ def run(args, exe, run_id, output):
                 cases = requests_for(args, rep) if rep >= 0 else [
                     ("warmup", {"prompt": "A short example of Python code. " * 160}, 48, 0)]
                 for case in cases:
-                    old, rec = measure(base, config, old, *case, rep)
+                    old, rec, reply = measure(base, config, old, *case, rep, proc.pid)
+                    if replies is not None:
+                        json.dump(dict(run=run_id, rep=rep, case=rec["case"], reply=reply), replies)
+                        print(file=replies, flush=True)
                     print(json.dumps(rec, sort_keys=True), file=output, flush=True)
                     print(f"{exe.name} {rep:2d} {rec['case']:8} {rec['prompt']:6} "
                           f"{rec['mode']:14} {rec['prefill']:6.1f} pp {rec['decode']:6.2f} tg "
@@ -216,6 +261,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--dflash", help="Omit for autoregressive decoding")
     parser.add_argument("--output", required=True)
+    parser.add_argument("--replies", help="Optional new JSONL file for inspecting synthetic replies")
     parser.add_argument("--port", type=int, default=18064)
     parser.add_argument("--kv", choices=["q8", "f16"], default="q8")
     parser.add_argument("--ctx", type=int, default=65536)
@@ -245,9 +291,11 @@ def main():
         parser.error("Repeated executable hash. Check builds or use --reps to measure one binary")
     if len({Path(exe).name for exe in args.binary}) != len(args.binary):
         parser.error("Use a unique filename for each executable")
-    with open(args.output, "x") as out:
+    with ExitStack() as stack:
+        out = stack.enter_context(open(args.output, "x"))
+        replies = stack.enter_context(open(args.replies, "x")) if args.replies else None
         for run_id, exe in enumerate(args.binary):
-            run(args, exe, run_id, out)
+            run(args, exe, run_id, out, replies)
 
 
 if __name__ == "__main__":
