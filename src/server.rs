@@ -2184,12 +2184,8 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             let no_copy_draft = std::env::var("FERRENCE_NO_COPY_DRAFT").map_or(false, |v| v == "1");
             let no_async_draft = std::env::var("FERRENCE_NO_ASYNC_DRAFT").map_or(false, |v| v == "1");
             let log_host_gap = std::env::var("FERRENCE_LOG_HOST_GAP").map_or(false, |v| v == "1");
-            let mut copy_drafter = {
-                let mut init_toks = Vec::with_capacity(prompt_ids.len() + 1);
-                init_toks.extend_from_slice(&prompt_ids);
-                init_toks.push(next_tok);
-                crate::dflash::CopyDrafter::new(&init_toks)
-            };
+            let mut copy_drafter = crate::dflash::CopyDrafter::new(&prompt_ids);
+            copy_drafter.push_slice(&[next_tok]);
             let allow_m16_copy = eng.can_verify_m16() && verify_m == "auto" && std::env::var("FERRENCE_COPY_M16").map_or(false, |v| v == "1");
             enum PendingDraft {
                 Copy(crate::dflash::CopyDraft),

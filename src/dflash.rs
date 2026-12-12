@@ -870,7 +870,7 @@ pub struct CopyDraft {
     pub drafts: Vec<i32>,       // 2..=15 draft tokens
     pub confs: Vec<f32>,        // per-token confidence derived from measured acceptance EMA + match length
     pub k: usize,               // number of draft tokens (drafts.len())
-    pub match_len: usize,       // matched suffix length (5..=24)
+    pub match_len: usize,       // matching history tokens (5..=24)
     pub widened_m16: bool,      // true when widened to 15 drafts (M=16) after a full copy accept
 }
 
@@ -891,6 +891,8 @@ impl CopyDraft {
 /// and dynamic M=16 widening after full copy accepts (0 ms GPU time, 100% lossless).
 pub struct CopyDrafter {
     tokens: Vec<i32>,
+    #[cfg(strix_halo)]
+    prompt_len: usize,
     /// Maps bigram `(tok[i-1], tok[i])` -> up to last 16 end positions (`i + 1`) across full 256K history.
     index: std::collections::HashMap<u64, Vec<u32>>,
     /// Smoothed empirical per-token acceptance rate across recent copy rounds.
@@ -914,6 +916,8 @@ impl CopyDrafter {
     pub fn new(initial: &[i32]) -> Self {
         let mut d = Self {
             tokens: Vec::with_capacity(initial.len() + 1024),
+            #[cfg(strix_halo)]
+            prompt_len: initial.len(),
             index: std::collections::HashMap::with_capacity(initial.len().min(65536)),
             accept_ema: 0.86,
             prev_full_accept: false,
@@ -961,6 +965,76 @@ impl CopyDrafter {
         self.prev_full_accept = false;
     }
 
+    /// During an edit, a changed token can break the exact suffix match even
+    /// when the surrounding prompt is a good predictor. Only use committed
+    /// tokens as evidence. The target still verifies every proposed token.
+    #[cfg(strix_halo)]
+    fn aligned_prompt(&self, rem: usize) -> Option<CopyDraft> {
+        let n = self.tokens.len();
+        let width = (n - self.prompt_len).min(24);
+        if width < 12 || rem < 3 {
+            return None;
+        }
+        let prompt = &self.tokens[..self.prompt_len];
+        let tail = &self.tokens[n - width..];
+        let mut best = 0;
+        let mut end = 0;
+        // Six bigrams at most. The index bounds each bucket to 16 positions,
+        // so work per round is independent of the prompt length.
+        'search: for back in (0..width - 1).step_by(4) {
+            let key = Self::bigram_key(self.tokens[n - back - 2], self.tokens[n - back - 1]);
+            let Some(bucket) = self.index.get(&key) else {
+                continue;
+            };
+            for &pos in bucket.iter().rev() {
+                let at = pos as usize + back;
+                if at == end || at < width || at + 2 > prompt.len() {
+                    continue;
+                }
+                let score = prompt[at - width..at]
+                    .iter()
+                    .zip(tail)
+                    .filter(|(a, b)| a == b)
+                    .count();
+                if score > best {
+                    best = score;
+                    end = at;
+                    if score == width {
+                        break 'search;
+                    }
+                }
+            }
+        }
+        if 100 * best < 85 * width {
+            return None;
+        }
+        let k = 7.min(rem - 1).min(prompt.len() - end);
+        let mut drafts = prompt[end..end + k].to_vec();
+        // Reuse a one-token replacement only after observing it at least
+        // twice in the aligned output with no conflicting examples.
+        if best < width {
+            let span = 48.min(end).min(n - self.prompt_len);
+            let aligned = prompt[end - span..end].iter().zip(&self.tokens[n - span..]);
+            for token in &mut drafts {
+                let mut examples = aligned
+                    .clone()
+                    .filter_map(|(&from, &to)| (from == *token).then_some(to));
+                if let (Some(a), Some(b)) = (examples.next(), examples.next()) {
+                    if a == b && a != *token && examples.all(|v| v == a) {
+                        *token = a;
+                    }
+                }
+            }
+        }
+        Some(CopyDraft {
+            drafts,
+            confs: vec![0.97; k],
+            k,
+            match_len: best,
+            widened_m16: false,
+        })
+    }
+
     /// Look up the longest recent suffix match across the ENTIRE context (no 16K cutoff).
     /// - `rem`: remaining tokens allowed by `max_tokens` (so max drafts <= `rem - 1`).
     /// - `allow_m16`: true when the engine supports graphed M=16 verify (all-hot single GPU).
@@ -968,6 +1042,12 @@ impl CopyDrafter {
         let n = self.tokens.len();
         if n < Self::MIN_MATCH + 2 || rem < 3 {
             return None;
+        }
+        #[cfg(strix_halo)]
+        if !allow_m16 {
+            if let Some(draft) = self.aligned_prompt(rem) {
+                return Some(draft);
+            }
         }
         // If empirical acceptance on this prompt collapsed (e.g., boilerplate false positives),
         // require a longer 7-token anchor before firing.
@@ -1070,6 +1150,34 @@ mod copy_draft_tests {
         // Short history (< MIN_MATCH) returns None
         let short = vec![1, 2, 3, 4, 9, 1, 2, 3, 4];
         assert!(copy_draft_suffix(&short, 7).is_none());
+    }
+
+    #[cfg(strix_halo)]
+    #[test]
+    fn prompt_alignment_uses_only_consistent_committed_edits() {
+        let mut prompt: Vec<i32> = (100..132).collect();
+        for i in [3, 13, 23, 28] {
+            prompt[i] = 9;
+        }
+        let mut history = super::CopyDrafter::new(&prompt);
+        assert!(history.aligned_prompt(64).is_none());
+        let mut edited = prompt[..24].to_vec();
+        for i in [3, 13, 23] {
+            edited[i] = 42;
+        }
+        history.push_slice(&edited);
+        let copy = history.draft(64, false).unwrap();
+        assert_eq!(copy.drafts, [124, 125, 126, 127, 42, 129, 130]);
+        assert_eq!(history.draft(3, false).unwrap().drafts, [124, 125]);
+        assert!(history.draft(2, false).is_none());
+        assert!(history.draft(64, true).is_none());
+
+        let mut conflict = super::CopyDrafter::new(&prompt);
+        edited[13] = 71;
+        conflict.push_slice(&edited);
+        assert_eq!(conflict.aligned_prompt(64).unwrap().drafts[4], 9);
+        conflict.push_slice(&[44, 45, 46, 47]);
+        assert!(conflict.aligned_prompt(64).is_none());
     }
 
     #[test]
