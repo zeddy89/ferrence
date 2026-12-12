@@ -25,9 +25,10 @@ int main() {
     int *selected, *pos;
     check(hipMalloc(&q, max_m * 4 * 128 * sizeof(uint16_t)));
     check(hipMalloc(&k, stride * 128 * sizeof(uint16_t)));
-    check(hipMalloc(&scores, 16 * stride * sizeof(float)));
+    check(hipMalloc(&scores, (16 * stride + 256) * sizeof(float)));
     check(hipMalloc(&selected, max_m * top * sizeof(int)));
     check(hipMalloc(&pos, sizeof(int)));
+    check(hipMemset(scores + 16 * stride, 0x55, 256 * sizeof(float)));
 
     // Each tile uses a distinct coordinate. All four heads read it, so
     // the exact score is four times the positive BF16 value in that column.
@@ -48,9 +49,9 @@ int main() {
             }
         }
         check(hipMemcpy(k, keys.data(), keys.size() * 2, hipMemcpyHostToDevice));
-        for (int ctx : {2045, 2051, 3075, 17129, 32765, 65535, 196604, 262143, 524282, 1048560}) {
+        for (int ctx : {2045, 2051, 3075, 17129, 32765, 65535, 196604, 262143, 524282, 1048447, 1048560}) {
             for (int m : {1, 3, 4, 5, 8, 9, 16, 17, 64, 129}) {
-                if (m > 16 && ctx > 65535) continue;
+                if ((ctx + m) / 4 > stride) continue;
                 if ((ctx + m) / 4 <= top) continue;
                 check(hipMemcpy(pos, &ctx, sizeof(ctx), hipMemcpyHostToDevice));
                 for (bool dynamic : {false, true}) {
@@ -106,6 +107,14 @@ int main() {
     check(hipEventDestroy(end));
     check(hipFree(q));
     check(hipFree(k));
+    int guard[256];
+    check(hipMemcpy(guard, scores + 16 * stride, sizeof(guard), hipMemcpyDeviceToHost));
+    for (int word : guard) {
+        if (word != 0x55555555) {
+            std::fprintf(stderr, "QSA exceeded its 16-row score workspace\n");
+            return 1;
+        }
+    }
     check(hipFree(scores));
     check(hipFree(selected));
     check(hipFree(pos));

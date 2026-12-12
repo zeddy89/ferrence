@@ -116,10 +116,14 @@ static __device__ __forceinline__ void fc_qsa_select_wave32(
     }
 }
 
-// Use a second score row per query when at most eight of the API's
-// sixteen rows are active. Each part emits 512 scores and 512 indices.
-// Index -> float is exact up to 2^24, including a one-million-token KV.
-static __device__ __forceinline__ int fc_qsa_parts(int n, int m) {
+// Each part emits 512 scores and 512 indices. Index -> float is exact
+// up to 2^24, including a one-million-token KV. A zero row count denotes
+// prefill where more queries are already available to fill the device.
+static __host__ __device__ __forceinline__ int fc_qsa_parts(int n, int m) {
+    if (m == 0) {
+        if (n < 49152 || n > (1 << 24)) return 1;
+        return n < 131072 ? 8 : 12;
+    }
     if (n < 8192 || n > (1 << 24)) return 1;
     if (n < 16384) return 4;
     if (n < 49152) return 8;
@@ -129,15 +133,17 @@ static __device__ __forceinline__ int fc_qsa_parts(int n, int m) {
 
 // A global winner must be among the best 512 of its own contiguous
 // part. Compact in original order so a tie still favors the earliest ID.
-static __global__ void k_strix_qsa_parts(float* scratch, int m, const int32_t* pos, int stride) {
+static __global__ void k_strix_qsa_parts(
+    float* scratch, int m, const int32_t* pos, int start, int stride, size_t offset
+) {
     const int row = blockIdx.y, part = blockIdx.x;
-    const int n = (pos[0] + row + 1) >> 2;
+    const int n = ((pos ? pos[0] : start) + row + 1) >> 2;
     const int parts = fc_qsa_parts(n, m);
     if (parts == 1 || part >= parts) return;
     const int begin = (n * part) / parts;
     const int end = (n * (part + 1)) / parts;
     const float* scores = scratch + (size_t)row * stride;
-    float* aux = scratch + (size_t)(m + row) * stride + part * 512;
+    float* aux = scratch + (size_t)row * stride + offset + part * 512;
     __shared__ int local[512];
     fc_qsa_select_wave32(scores + begin, local, end - begin, 512);
     __syncthreads();

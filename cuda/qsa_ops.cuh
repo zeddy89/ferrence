@@ -342,16 +342,16 @@ __global__ void k_qsa_select_top512(
     const float* sc_row = scores_in + (size_t)qi * score_stride;
 
 #if defined(FC_STRIX_HALO)
-    if constexpr (USE_DPOS) {
-        if (M_total <= 8 && top_k_blocks == 512) {
-            const int parts = fc_qsa_parts(N, M_total);
-            if (parts > 1) {
-                const float* aux = sc_row + (size_t)M_total * score_stride;
-                fc_qsa_select_wave32(aux, dst, parts * 512, 512);
-                __syncthreads();
-                for (int j = tid; j < 512; j += 256) dst[j] = (int)aux[parts * 512 + dst[j]];
-                return;
-            }
+    if (top_k_blocks == 512 && (USE_DPOS ? M_total <= 8 : batch_max_complete <= (1 << 24))) {
+        const int parts = fc_qsa_parts(N, USE_DPOS ? M_total : 0);
+        if (parts > 1) {
+            const size_t offset = USE_DPOS ? (size_t)M_total * score_stride : batch_max_complete;
+            const float* aux = sc_row + offset;
+            __shared__ int indices[512];
+            fc_qsa_select_wave32(aux, indices, parts * 512, 512);
+            __syncthreads();
+            for (int j = tid; j < 512; j += 256) dst[j] = (int)aux[parts * 512 + indices[j]];
+            return;
         }
     }
     fc_qsa_select_wave32(sc_row, dst, N, top_k_blocks);
@@ -897,7 +897,7 @@ int fc_qsa_score_and_select(
         }
         if (M <= 8 && top_k_blocks == 512 && score_stride >= 8192) {
             k_strix_qsa_parts<<<dim3(M > 4 ? 16 : 32, M), 256, 0, s>>>(
-                scores_scratch, M, d_pos, score_stride);
+                scores_scratch, M, d_pos, 0, score_stride, (size_t)M * score_stride);
         }
 #else
         k_qsa_score_blocks<true><<<128, 256, 0, s>>>(
@@ -920,10 +920,13 @@ int fc_qsa_score_and_select(
     // The API provides 16 * score_stride floats. Static positions let us
     // pack rows down to the active context without increasing that bound.
     if (score_stride < max_complete) return -1;
-    const int available = score_stride / max_complete;
-    const int tiles = available < 8 ? available : 8;
-    group *= tiles;
-    score_stride = max_complete;
+    // Reserve space after each active score row for local winners at
+    // long contexts. Keep whole groups of four register queries.
+    const int parts = top_k_blocks == 512 ? fc_qsa_parts(max_complete, 0) : 1;
+    const int pitch = max_complete + (parts > 1 ? parts * 1024 : 0);
+    const size_t rows = (size_t)FC_QSA_Q_TILE * score_stride / pitch;
+    group = (int)(rows < 128 ? rows : 128) & ~3;
+    score_stride = pitch;
 #endif
     for (int q0 = 0; q0 < M; q0 += group) {
         const int q_cnt = (q0 + group <= M) ? group : (M - q0);
@@ -931,6 +934,10 @@ int fc_qsa_score_and_select(
         k_strix_qsa_scores<4><<<dim3(128, (q_cnt + 3) / 4), dim3(32, 4), 0, s>>>(
             idx_q_bf16, idx_k_cache, scores_scratch, q0, q_cnt,
             pos_start, nullptr, score_stride, top_k_blocks);
+        if (parts > 1) {
+            k_strix_qsa_parts<<<dim3(parts, q_cnt), 256, 0, s>>>(
+                scores_scratch, 0, nullptr, pos_start + q0, score_stride, max_complete);
+        }
 #else
         const int tile_max_c = (pos_start + q0 + q_cnt) >> 2;
         int n_cta = (tile_max_c + 7) >> 3;

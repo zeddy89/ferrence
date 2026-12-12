@@ -75,8 +75,8 @@ impl StageScratch {
         let m = max_batch;
         let qsa_score_stride = (max_ctx / 4).max(1);
         // Keep the API's 16-row workspace contract. The native static QSA
-        // kernel packs independent 16-query tiles into this capacity. Never
-        // grow past the 16 MiB already used by a one-million-token context.
+        // kernel packs up to 128 queries plus local winners into this space.
+        // Cap any extra allocation at the 16 MiB used with a 1M context.
         #[cfg(strix_halo)]
         let qsa_score_stride = {
             let tiles = m.div_ceil(16).clamp(1, 8);
