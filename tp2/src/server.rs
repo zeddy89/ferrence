@@ -916,6 +916,7 @@ struct ActiveSlot {
     parser: Qwen4OutputParser,
     raw_text: String,
     raw_comp_text: String,
+    utf8: crate::tokenizer::Utf8StreamDecoder,
     gen_count: usize,
     sent_role: bool,
     hit_eos: bool,
@@ -946,9 +947,13 @@ impl ActiveSlot {
             self.hit_eos = true;
             return false;
         }
-        let raw_piece = tok.decode_token(t);
-        let (piece, stopped) = apply_stop_check(&mut self.raw_text, &raw_piece, &self.req.stops);
+        let raw_piece = self.utf8.push_token(tok, t);
         self.gen_count += 1;
+        self.emit_piece(&raw_piece)
+    }
+
+    fn emit_piece(&mut self, raw_piece: &str) -> bool {
+        let (piece, stopped) = apply_stop_check(&mut self.raw_text, raw_piece, &self.req.stops);
 
         if self.req.is_chat {
             if !piece.is_empty() {
@@ -990,6 +995,10 @@ impl ActiveSlot {
     }
 
     fn finish_and_send(mut self, tel: &TelemetryHandle) {
+        let tail = self.utf8.finish();
+        if !tail.is_empty() && !self.client_disconnected {
+            self.emit_piece(&tail);
+        }
         if self.req.is_chat {
             let tail_evs = self.parser.finish();
             if self.req.is_stream && !self.client_disconnected && !tail_evs.is_empty() {
@@ -1597,6 +1606,7 @@ fn run_multi_slot_loop(
                 parser,
                 raw_text: String::new(),
                 raw_comp_text: String::new(),
+                utf8: crate::tokenizer::Utf8StreamDecoder::new(),
                 gen_count: 0,
                 sent_role: false,
                 hit_eos: false,
@@ -2138,6 +2148,7 @@ pub fn serve(
             parser,
             raw_text: String::new(),
             raw_comp_text: String::new(),
+            utf8: crate::tokenizer::Utf8StreamDecoder::new(),
             gen_count: 0,
             sent_role: false,
             hit_eos: false,
