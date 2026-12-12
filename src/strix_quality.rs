@@ -90,3 +90,6 @@ fn score_continuations() -> Result<()> {
     println!("tokens={n} hits={hits} mean_nll={:.8}", loss / n as f64);
     Ok(())
 }
+
+#[path = "strix_reference.rs"]
+mod reference;

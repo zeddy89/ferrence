@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from bench_strix import manifest, prime_ple, quality, requests_for
-from compare_strix_scores import compare as compare_scores
+from profile_strix import counters, trace
+from compare_strix_scores import assistant, compare as compare_scores
 from compare_strix import main as compare, matches, pairs, rates
 
 
@@ -35,6 +36,21 @@ class BenchmarkTests(unittest.TestCase):
         self.path.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
         return list(pairs(self.path, "base"))
 
+    def test_assistant_reference(self):
+        base = self.path.with_name("before.txt")
+        base.write_text("QUALITY 0 3 2 0.2 3 0.1\nQUALITY 5 2 2 0.05 1 0.03\n")
+        self.path.write_text("QUALITY 5 2 1 0.10 1 0.04\nQUALITY 0 3 3 0.2 3 0.2\n")
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            assistant(self.path, base)
+        self.assertIn("5 scored tokens, 4 with reference loss", output.getvalue())
+        self.assertIn("80.000000", output.getvalue())
+        self.assertIn("+0.010000", output.getvalue())
+        for bad in ("QUALITY 0 3 2 nan 3 0.1", "QUALITY 0 3 2 0 3 0",
+                    "QUALITY 0 4 4 0 3 0\nQUALITY 5 2 2 0 1 0", "QUALITY 0 3 2 0 3 0\n" * 2):
+            self.path.write_text(bad)
+            with self.assertRaises(ValueError):
+                assistant(self.path, base)
+
     def test_score_repeats_and_alignment(self):
         base = self.path.with_name("base.scores")
         first = "code 0 13 13 0.2\ncode 1 18 19 0.8\n"
@@ -51,6 +67,31 @@ class BenchmarkTests(unittest.TestCase):
             base.write_text(first + wrong)
             with self.assertRaises(ValueError):
                 compare_scores(self.path, [base])
+
+    def test_profile_intervals_include_gaps_without_double_counting_overlap(self):
+        # One prefill, four warm-ups and two measured rounds. The second
+        # measured round closes the first, then has no closing timestamp.
+        rows = [dict(Kernel_Name="embed_lookup", Start_Timestamp=i * 10**7,
+                     End_Timestamp=i * 10**7 + 4 * 10**6) for i in range(7)]
+        rows += [dict(Kernel_Name="background", Start_Timestamp=52_000_000,
+                      End_Timestamp=58_000_000)]
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            trace(rows, 1, 2)
+        self.assertIn("M8 n=1 launches=2.0 elapsed=10.000 kernel_sum=10.000 no_kernel=2.000",
+                      output.getvalue())
+        with self.assertRaises(ValueError):
+            trace(rows, 1, 3)
+
+    def test_profile_counter_pairing(self):
+        rows = [dict(Kernel_Name="copy(float*)", Agent_Id="0", Dispatch_Id="1",
+                     Start_Timestamp=0, End_Timestamp=32, Counter_Value=100,
+                     Counter_Name=f"GCEA_{rw}DRAM_SIZE_REQ_sum") for rw in "RW"]
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            counters(rows)
+        self.assertIn("200.0 GB/s", output.getvalue())
+        rows[1]["Dispatch_Id"] = "2"
+        with self.assertRaises(ValueError):
+            counters(rows)
 
     def test_multiple_candidate_passes(self):
         self.path.write_text("test 0 10 12 1.0\n" * 2)
