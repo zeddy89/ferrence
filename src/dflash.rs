@@ -162,6 +162,11 @@ impl DFlash2Drafter {
         let conv_group = g.kv_u32("dflash.conv_group_size")? as usize;
         let sel_rank = g.kv_u32("dflash.selector_rank")? as usize;
         let sel_top_k = g.kv_u32("dflash.selector_top_k")? as usize;
+        #[cfg(strix_halo)]
+        anyhow::ensure!(
+            sel_top_k == 16 && n_vocab >= 16 && (draft_vocab == 0 || draft_vocab >= 16),
+            "Strix DFlash2 requires a top-16 selector and at least 16 vocabulary entries"
+        );
         let swa_window = g.kv_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
         let causal = match g.kv.get("dflash.attention.causal") {
             Some(crate::gguf::GgufValue::Bool(b)) => *b,
