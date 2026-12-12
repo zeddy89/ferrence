@@ -148,18 +148,26 @@ static __global__ void k_strix_pack_q8(
 
 // Each wave keeps four WMMA tiles in registers. Narrow projections
 // retain the original four-way split along K and reduction order.
-template<bool Split>
+template<bool Split, bool Hc = false>
 static __global__ void __launch_bounds__(128) k_strix_gemm_q8(
     const uint8_t* __restrict__ w, const uint32_t* __restrict__ x,
-    float* __restrict__ out, int m, int n, int nb
+    float* __restrict__ out, int m, int n, int blocks,
+    const float* __restrict__ xn = nullptr
 ) {
+    static_assert(!(Hc && Split));
+    const int nb = Hc ? 8 : blocks;
     const int lane = threadIdx.x;
     const int wave = threadIdx.y;
     const int r = lane & 15;
     const int side = lane >> 4;
     const uint32_t* scales = x + (size_t)m * nb * 8;
     int bm, bn;
-    if constexpr (Split) {
+    if constexpr (Hc) {
+        // Same 32x32 tile for each residual stream. Keep gate values in
+        // LDS so the gated mean needs no global [m, 4, 2048] intermediate.
+        bm = blockIdx.y * 32;
+        bn = blockIdx.x * 32 + wave * 2048;
+    } else if constexpr (Split) {
         bm = blockIdx.y * 32;
         bn = blockIdx.x * 32;
     } else if (nb <= 16) {
@@ -171,11 +179,11 @@ static __global__ void __launch_bounds__(128) k_strix_gemm_q8(
     }
     // Non-split waves are independent. Skip complete tiles beyond a
     // partial final group before accessing either operand.
-    if constexpr (!Split) {
+    if constexpr (!Split && !Hc) {
         if (bm >= m || bn >= n) return;
     }
     float acc[2][2][8] = {};
-#pragma unroll 1
+#pragma unroll (Hc ? 8 : 1)
     for (int b = Split ? wave : 0; b < nb; b += Split ? 4 : 1) {
         fc_i32x4 x0[2], x1[2];
         float d[2][8];
@@ -192,7 +200,7 @@ static __global__ void __launch_bounds__(128) k_strix_gemm_q8(
         }
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int col = min(n - 1, bn + j * 16 + r);
+            const int col = Hc ? bn + j * 16 + r : min(n - 1, bn + j * 16 + r);
             const auto* q = w + ((size_t)col * nb + b) * 34;
             const float dw = fc_load_f16_unaligned(q);
             const auto w0 = fc_wmma_load_i32x4(q + 2);
@@ -207,7 +215,34 @@ static __global__ void __launch_bounds__(128) k_strix_gemm_q8(
             }
         }
     }
-    if constexpr (Split) {
+    if constexpr (Hc) {
+        __shared__ float gates[4][32][32];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    gates[wave][16 * i + 2 * l + side][16 * j + r] = acc[i][j][l];
+                }
+            }
+        }
+        __syncthreads();
+        const int col = blockIdx.x * 32 + lane;
+#pragma unroll
+        for (int i = wave; i < 32; i += 4) {
+            const int row = bm + i;
+            if (row < m) {
+                float sum = 0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float x = xn[((size_t)row * 4 + c) * 2048 + col];
+                    sum = fmaf(x, fc_sigmoid(gates[c][i][lane]), sum);
+                }
+                out[(size_t)row * 2048 + col] = 0.25f * sum;
+            }
+        }
+    } else if constexpr (Split) {
         __shared__ float part[4][2][2][16][16];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {

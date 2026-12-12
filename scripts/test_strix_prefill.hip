@@ -270,7 +270,51 @@ static void test_experts() {
     check(hipFree(x));
 }
 
+static void test_hc(int m) {
+    constexpr int d = 2048, n = 4 * d, k = 256;
+    std::vector<uint8_t> weights(n * k / 32 * 34);
+    std::vector<float> input(m * k), norm(m * n);
+    std::mt19937 rng(17 + m);
+    for (auto& v : weights) v = (uint8_t)rng();
+    for (size_t i = 1; i < weights.size(); i += 34) weights[i] = 0x13 + (rng() & 3);
+    for (auto& v : input) v = (int32_t)rng() * 4e-11f;
+    for (auto& v : norm) v = (int32_t)rng() * 1e-9f;
+    std::fill_n(input.begin(), k, 0.f);
+    auto* w = allocate<uint8_t>(weights.size());
+    auto* lo = allocate<float>(input.size());
+    auto* xn = allocate<float>(norm.size());
+    auto* gate = allocate<float>(norm.size());
+    auto* mixed = allocate<float>(m * d + 32);
+    check(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(lo, input.data(), input.size() * 4, hipMemcpyHostToDevice));
+    check(hipMemcpy(xn, norm.data(), norm.size() * 4, hipMemcpyHostToDevice));
+    auto reference = [&]() {
+        check(fc_blas_gemm(w, FC_TYPE_Q8_0, lo, gate, m, n, k, nullptr));
+        k_pf_hc_apply_gate_mean<<<dim3(d / 256, m), 256>>>(gate, xn, mixed, m, d, 4);
+    };
+    auto fused = [&]() {
+        check(fc_blas_hc_up_pre_mix(w, FC_TYPE_Q8_0, lo, xn, mixed, m, d, 4, k, nullptr));
+    };
+    std::vector<uint32_t> ref(m * d + 32), got(ref.size());
+    check(hipMemset(mixed, 0x51, ref.size() * 4));
+    const float old_ms = time_ms(reference);
+    check(hipMemcpy(ref.data(), mixed, ref.size() * 4, hipMemcpyDeviceToHost));
+    check(hipMemset(mixed, 0x51, ref.size() * 4));
+    const float new_ms = time_ms(fused);
+    check(hipMemcpy(got.data(), mixed, got.size() * 4, hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (ref[i] != got[i] || (i >= m * d) != (got[i] == 0x51515151u)) {
+            std::fprintf(stderr, "HC M=%d offset=%zu want=%08x got=%08x\n", m, i, ref[i], got[i]);
+            std::exit(1);
+        }
+    }
+    std::printf("HC M=%d reference_ms=%.5f candidate_ms=%.5f\n", m, old_ms, new_ms);
+    for (auto* p : {lo, xn, gate, mixed}) check(hipFree(p));
+    check(hipFree(w));
+}
+
 int main() {
+    for (int m : {32, 51, 127, 239, 512, 1024, 1536}) test_hc(m);
     test_experts<FC_TYPE_Q4_K>();
     test_experts<FC_TYPE_Q5_K>();
     test_experts<FC_TYPE_Q8_0>();

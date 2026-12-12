@@ -1449,6 +1449,19 @@ int fc_blas_hc_up_pre_mix(
     int M, int embd, int hc, int lr, void* stream
 ) {
     int dev = 0; cudaGetDevice(&dev);
+#if defined(FC_STRIX_HALO)
+    if (M >= 32 && embd == 2048 && hc == 4 && lr == 256 && up_type == FC_TYPE_Q8_0 &&
+        ((uintptr_t)lo & 15) == 0) {
+        auto* pack = reinterpret_cast<uint32_t*>(ensure_pf_qx(dev, (size_t)M * 8));
+        if (!pack) return (int)hipErrorOutOfMemory;
+        const dim3 block(32, 4);
+        const auto s = (cudaStream_t)stream;
+        k_strix_pack_q8<<<dim3(2, (M + 3) / 4), block, 0, s>>>((const float4*)lo, pack, M, 8);
+        k_strix_gemm_q8<false, true><<<dim3(64, (M + 31) / 32), block, 0, s>>>(
+            (const uint8_t*)W_up, pack, mixed, M, hc * embd, 8, xn);
+        return (int)cudaGetLastError();
+    }
+#endif
     FcPrefillWs& ws = ensure_pf_ws(dev, 0, 0, (size_t)M * hc * embd);
     int rc = fc_blas_gemm(W_up, up_type, lo, ws.tmp_f32, M, hc * embd, lr, stream);
     if (rc != 0) return rc;
