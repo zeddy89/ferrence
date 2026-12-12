@@ -37,6 +37,8 @@ done
 
 Check the probe for the 8060S before proceeding. The [model hashes](results/models.sha256) use basenames so they can be checked with `sha256sum -c` in a directory containing the two shards per target and the drafter. The single-device HIP path uses both pipeline stages on this APU. Stock ROCm is the primary runtime. Record any environment overrides and check that the same runtime actually loaded for each pair. For a new run use an empty output directory. Benchmark logs and reply files are created exclusively.
 
+The executable SHA-256 identifies the measured file on that machine. A clean rebuild of the same production code produced a different file hash. The host `.text` and `.rodata` sections and all four GPU `.text` sections matched byte for byte. The GPU images differed in symbol and hash tables, with one different `__hip_cuid_` identifier in each. Check the source revision, compilation flags and [logit hashes](quality.md#ordered-replay-hashes) separately. Use fresh build directories even when comparing two nearby revisions.
+
 ## Matched HTTP requests
 
 ```bash

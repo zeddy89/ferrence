@@ -86,6 +86,10 @@ The next two prompts have 1,117 and 2,533 tokens. They force grouped prefill. Ev
 
 These comparisons **fail** a strict absolute tolerance of 0.001. Repeating the unmodified arithmetic can fail it by a similar amount. The first prediction changed on the 1,117-token input for Q4 between candidate and both baseline passes, and for Q5 between the baseline passes themselves. Do not use the ordered results to claim token identity with master.
 
+### Expert reduction in isolation
+
+The [prefill kernel test](../../scripts/test_strix_prefill.hip) compares the individual weighted results for each route with the original WMMA projection, before any summation. All of those FP32 values matched exactly. The test then compares the router-ordered sum with the original atomic sum over 97 rows and 2,048 columns, including duplicate experts and masked routes. In the release retest the largest absolute differences were 1.19e-7 for Q5_K down weights, 2.38e-7 for Q6_K and 1.19e-7 for Q8_0. These are individual operator errors. Later normalization, quantization and expert selection can amplify a small difference, as the full-model self-comparison shows.
+
 ### Ordered replay hashes
 
 Restoring a fixed addition order and synchronizing the workspace clears made it possible to check later kernel changes exactly. For the ordinary and long traces, the candidate and ordered control produced identical SHA-256 digests. The wide trace compares eager and graphed target verification in the candidate. Every verified row has 248,320 finite FP32 logits and the reported token is a maximum.
