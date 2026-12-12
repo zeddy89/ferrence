@@ -197,7 +197,7 @@ fn main() -> Result<()> {
             let mut df = dflash::DFlash2Drafter::load_auto(df_path, &gguf, eng.draft_embedding(&gguf)?, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
             eng.enable_dflash_verify(df.target_layers.clone());
             if !args.no_graphs && df.can_capture() {
-                #[cfg(all(ferrence_cuda, ferrence_tp))]
+                #[cfg(ferrence_tp_tree)]
                 if args.verify_m == "auto" && std::env::var("FERRENCE_DFLASH_TREE").as_deref() == Ok("1") {
                     eng.try_enable_tree(&mut df);
                 }
@@ -502,7 +502,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, ferrence_cuda, ferrence_tp))]
+#[cfg(all(test, ferrence_tp_tree))]
 mod tree_gpu_test;
 
 #[cfg(all(test, ferrence_cuda, ferrence_tp))]

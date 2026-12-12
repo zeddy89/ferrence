@@ -813,7 +813,7 @@ impl DFlash2Drafter {
         self.ctx_len = pos_start + m;
     }
 
-    #[cfg(all(ferrence_tp, ferrence_cuda))]
+    #[cfg(ferrence_tp_tree)]
     pub fn enable_tree_scores(&mut self) -> bool {
         if self.sel_prev.dtype != GgmlType::Q8_0 || self.sel_next.dtype != GgmlType::Q8_0 {
             return false;
@@ -932,7 +932,7 @@ impl DFlash2Drafter {
                 self.draft_out.as_i32_mut(),
                 n_draft, dv, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df cap select");
-            #[cfg(all(ferrence_tp, ferrence_cuda))]
+            #[cfg(ferrence_tp_tree)]
             if let Some((device, host)) = self.tree_bufs.as_ref() {
                 cuda_check(fc_dflash2_tree_scores(
                     self.sel_prev.ptr(), self.sel_next.ptr(), self.sel_gate.as_f32(),

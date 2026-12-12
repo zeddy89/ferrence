@@ -26,7 +26,7 @@ impl FerrenceDeviceInfo {
 
 // Optional verifier kernels, independent of the linear verifier and the
 // collective transport. Do not require these symbols from a HIP library.
-#[cfg(all(ferrence_tp, ferrence_cuda))]
+#[cfg(ferrence_tp_tree)]
 extern "C" {
     pub fn fc_dflash2_tree_scores(
         prev: *const c_void, next: *const c_void, gate: *const f32,
@@ -50,12 +50,16 @@ extern "C" {
         meta: *const i32, m: c_int, heads: c_int, kv_heads: c_int,
         rope_dim: c_int, base: f32, eps: f32, stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_tree_compact(
+        buffers: *const c_void, count: c_int, start: c_int, path: u32, stream: *mut c_void,
+    ) -> c_int;
+}
+
+#[cfg(ferrence_tp_replay)]
+extern "C" {
     pub fn fc_tp_replay(
         table: *const c_void, count: c_int, m: c_int, nk: c_int, nv: c_int,
         stride: c_int, stream: *mut c_void,
-    ) -> c_int;
-    pub fn fc_tree_compact(
-        buffers: *const c_void, count: c_int, start: c_int, path: u32, stream: *mut c_void,
     ) -> c_int;
 }
 

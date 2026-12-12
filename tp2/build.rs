@@ -8,8 +8,9 @@ fn main() {
 
     // Describe what this build actually compiles. A HIP selection takes
     // precedence over Cargo's default CUDA feature, as in the root crate.
-    // The collective transport is independent of the CUDA tree extensions.
-    for cfg in ["ferrence_tp", "ferrence_cuda"] {
+    // Keep the linear collective transport, tree verifier and batched
+    // recovery independent. A backend can implement them incrementally.
+    for cfg in ["ferrence_cuda", "ferrence_tp", "ferrence_tp_tree", "ferrence_tp_replay"] {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
     for var in ["HIP_ARCH", "HIPCC", "NVCC"] {
@@ -83,6 +84,8 @@ fn main() {
     } else {
         println!("cargo:rustc-cfg=ferrence_tp");
         println!("cargo:rustc-cfg=ferrence_cuda");
+        println!("cargo:rustc-cfg=ferrence_tp_tree");
+        println!("cargo:rustc-cfg=ferrence_tp_replay");
         println!("cargo:rerun-if-changed=cuda/prefill_dense_tc.cuh");
         println!("cargo:rerun-if-changed=cuda/gdn_chunk_wy.cuh");
         println!("cargo:rerun-if-changed=cuda/multi_slot.cuh");

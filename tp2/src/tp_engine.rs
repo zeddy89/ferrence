@@ -251,6 +251,7 @@ struct GdnVerifyRec {
 }
 
 // ABI shared with FcTreeRows in tree_verify.cuh.
+#[cfg(ferrence_tp_tree)]
 #[repr(C)]
 struct TreeRows {
     data: *mut c_void,
@@ -261,6 +262,7 @@ struct TreeRows {
 
 // Borrowed device addresses, one record per recurrent layer. The buffers
 // belong to this engine and remain at stable addresses for graph replay.
+#[cfg(ferrence_tp_replay)]
 #[repr(C)]
 struct ReplayLayer {
     state: *mut f32,
@@ -273,8 +275,10 @@ struct ReplayLayer {
 }
 
 struct TpVerifyRankBufs {
+    #[cfg(ferrence_tp_replay)]
     replay_layers: Option<DevBuf>,
     tree_graphs: [*mut c_void; 9],
+    #[cfg(ferrence_tp_tree)]
     tree_rows: Option<DevBuf>,
     gdn_snap: DevBuf,
     spec_ssm_ptrs: Vec<Option<*mut f32>>,
@@ -719,9 +723,9 @@ impl<'a> Tp2Engine<'a> {
                     m, embd, hc, hp.rms_eps, s.stream,
                 ), "tp ple_gate");
                 if tree {
-                    #[cfg(not(ferrence_cuda))]
+                    #[cfg(not(ferrence_tp_tree))]
                     unreachable!("tree verifier not enabled for this backend");
-                    #[cfg(ferrence_cuda)]
+                    #[cfg(ferrence_tp_tree)]
                     cuda_check(fc_tree_ple(
                         s.res_hc.as_f32_mut(), s.ple_gated.as_f32(), s.ple_normed.as_f32(),
                         pw.ple_conv1d.ptr(), pst, s.d_pos.as_i32(), m, hc_dim, s.stream,
@@ -772,9 +776,9 @@ impl<'a> Tp2Engine<'a> {
                         ), "tp gdn_qkvz_ba");
                     }
                     if tree {
-                        #[cfg(not(ferrence_cuda))]
+                        #[cfg(not(ferrence_tp_tree))]
                         unreachable!("tree verifier not enabled for this backend");
-                        #[cfg(ferrence_cuda)]
+                        #[cfg(ferrence_tp_tree)]
                         cuda_check(fc_tree_conv(
                             qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state, qkv_c_p, s.d_pos.as_i32(),
                             m, qkv_dim, total_qkvz, n_k, hp.rms_eps, s.stream,
@@ -786,9 +790,9 @@ impl<'a> Tp2Engine<'a> {
                     }
                     cuda_check(fc_gdn_beta_alpha(s.ba.as_f32(), gw.ssm_dt.f32_ptr(), gw.ssm_a.f32_ptr(), beta_p, gate_p, m, n_v, s.stream), "tp gdn_ba");
                     if tree {
-                        #[cfg(not(ferrence_cuda))]
+                        #[cfg(not(ferrence_tp_tree))]
                         unreachable!("tree verifier not enabled for this backend");
-                        #[cfg(ferrence_cuda)]
+                        #[cfg(ferrence_tp_tree)]
                         cuda_check(fc_tree_recurrence(
                             qkv_c_p, gate_p, beta_p, ssm_ptr, s.gdn_out.as_f32_mut(),
                             s.d_pos.as_i32(), m, n_k, n_v, s.stream,
@@ -828,9 +832,9 @@ impl<'a> Tp2Engine<'a> {
                         ), "tp attn_qkv");
                     }
                     if tree {
-                        #[cfg(not(ferrence_cuda))]
+                        #[cfg(not(ferrence_tp_tree))]
                         unreachable!("tree verifier not enabled for this backend");
-                        #[cfg(ferrence_cuda)]
+                        #[cfg(ferrence_tp_tree)]
                         cuda_check(fc_tree_attention(
                             s.q_full.as_f32(), s.k_tmp.as_f32(), s.v_tmp.as_f32(),
                             aw.attn_q_norm.f32_ptr(), aw.attn_k_norm.f32_ptr(),
@@ -1391,7 +1395,8 @@ impl<'a> Tp2Engine<'a> {
                 Some(DevBuf::alloc(dev, 8 * self.hp.hc * self.hp.n_embd * 4))
             } else { None };
             let verify_logits_shard = DevBuf::alloc(dev, 8 * vocab[rank] * 4);
-            let replay_layers = if cfg!(ferrence_cuda) && self.hp_loc.ssm_d_state == 128 && self.hp.ssm_d_conv == 4 && g_idx > 0 {
+            #[cfg(ferrence_tp_replay)]
+            let replay_layers = if self.hp_loc.ssm_d_state == 128 && self.hp.ssm_d_conv == 4 && g_idx > 0 {
                 let mut rows = Vec::with_capacity(g_idx);
                 for (il, state) in self.layer_states[rank].iter().enumerate() {
                     if let TpLayerState::Gdn { conv_state, ssm_ptr } = state {
@@ -1413,8 +1418,11 @@ impl<'a> Tp2Engine<'a> {
                 Some(DevBuf::upload(dev, bytes))
             } else { None };
             rbufs.push(TpVerifyRankBufs {
+                #[cfg(ferrence_tp_replay)]
                 replay_layers,
-                tree_graphs: [std::ptr::null_mut(); 9], tree_rows: None,
+                tree_graphs: [std::ptr::null_mut(); 9],
+                #[cfg(ferrence_tp_tree)]
+                tree_rows: None,
                 gdn_snap, spec_ssm_ptrs, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
                 ple_snap, ple_saved_normed, verify_logits_shard,
                 graphs: [std::ptr::null_mut(); 9],
@@ -1443,7 +1451,7 @@ impl<'a> Tp2Engine<'a> {
         println!("Captured 14 symmetric TP=2 M=2..8 Verify Graphs in {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
 
-    #[cfg(ferrence_cuda)]
+    #[cfg(ferrence_tp_tree)]
     pub fn can_verify_tree(&self) -> bool {
         self.use_graphs && self.kv_q8 && self.model.is_basalt() && self.verify.is_some()
             && self.ranks[0].max_batch >= 8 && self.hp_loc.ssm_d_state == 128
@@ -1452,7 +1460,7 @@ impl<'a> Tp2Engine<'a> {
             && (self.hp.ple_layer.is_none() || (self.hp.ple_conv_kernel == 4 && self.hp.ple_ngram_size == 3))
     }
 
-    #[cfg(ferrence_cuda)]
+    #[cfg(ferrence_tp_tree)]
     pub fn enable_tree_verify(&mut self) {
         assert!(self.can_verify_tree());
         for rank in 0..2 {
@@ -1632,7 +1640,7 @@ impl<'a> Tp2Engine<'a> {
         }
     }
 
-    #[cfg(ferrence_cuda)]
+    #[cfg(ferrence_tp_tree)]
     pub fn forward_tree(&mut self, tree: &DraftTree) -> Result<Vec<i32>> {
         assert!((4..=8).contains(&tree.len) && !tree.is_chain());
         self.forward_dflash_inner(&tree.tokens[..tree.len], true, true, true, Some(tree), false)
@@ -1901,7 +1909,7 @@ impl<'a> Tp2Engine<'a> {
         }
     }
 
-    #[cfg(ferrence_cuda)]
+    #[cfg(ferrence_tp_tree)]
     pub fn commit_tree(&mut self, tree: &DraftTree, visited: &[usize]) {
         // 'visited' contains the anchor and the rows that produced the output.
         // The last emitted token is pending, just as it is on the linear path.
@@ -1969,7 +1977,7 @@ impl<'a> Tp2Engine<'a> {
                 cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, s.stream), "tp rb ple");
                 cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, 8192, 9, 8192, s.stream), "tp rb ple adv");
             }
-            #[cfg(ferrence_cuda)]
+            #[cfg(ferrence_tp_replay)]
             if let Some(table) = &vr.replay_layers {
                 let count = table.bytes / std::mem::size_of::<ReplayLayer>();
                 cuda_check(fc_tp_replay(
@@ -3130,7 +3138,7 @@ impl<'a> Tp2Engine<'a> {
 
 // Enable the two halves of the optional tree path together. An unavailable
 // selector or verifier leaves normal linear speculation unchanged.
-#[cfg(ferrence_cuda)]
+#[cfg(ferrence_tp_tree)]
 impl RunEngine<'_> {
     pub fn try_enable_tree(&mut self, drafter: &mut crate::dflash::DFlash2Drafter) {
         if let Self::Tp2(tp) = self {
@@ -3141,7 +3149,7 @@ impl RunEngine<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ferrence_tp_replay))]
 #[test]
 #[ignore = "needs two idle GPUs and FERRENCE_TEST_MODEL"]
 fn rollback_layers_match_separate_kernels() {

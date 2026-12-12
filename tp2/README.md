@@ -29,7 +29,16 @@ HIP_ARCH=gfx1151 cargo build --release --locked --no-default-features --features
 
 In this crate HIP selects the linear `--tp 1` GGUF pipeline. It rejects NVFP4 execution, `--tp 2`, `--tp-bf16` and the multi-slot self-test before allocating weights. HIP retains ordinary interleaved Q8_0 blocks. Both backends share the DFlash2 candidate, probability and feature-copy layouts in [common](common/). The tree verifier, fused recovery and compressed prefill transfers currently require CUDA.
 
-For a future HIP collective transport, `build.rs` sets `ferrence_tp` independently from `ferrence_cuda`. The [runtime dispatcher](src/runtime.rs) controls TP availability. [Native bindings](src/ffi.rs) separate required TP functions from optional CUDA verification and replay kernels. A new transport can implement the linear path first. The [native checks](../scripts/check_backends.sh) build servers and tests with real SDKs and check their dynamic dependencies. Compile and link coverage does not certify numerical parity on an AMD device.
+The [build script](build.rs) selects native capabilities for the [runtime dispatcher](src/runtime.rs) and [bindings](src/ffi.rs). These are internal compile settings. Only enable a capability when its implementation is linked.
+
+| Capability | What a backend must provide |
+|---|---|
+| `ferrence_tp` | Linear TP support, including the collective transport, rank-local projection, recurrent state, attention, cache and slot operations in `src/ffi.rs`. The current TP loader also requires the NVFP4 format. |
+| `ferrence_tp_tree` | Conditional scores, independent branch state, position-aware attention and compaction. Without it the drafter uses the existing linear verifier. |
+| `ferrence_tp_replay` | Batched recurrent recovery. The per-layer recovery loop works independently of tree support. |
+| `ferrence_cuda` | CUDA weight layouts and NVFP4 execution. Keep the ordinary interleaved Q8_0 layout for HIP. |
+
+The [native checks](../scripts/check_backends.sh) link servers and tests with real SDKs and inspect their dynamic dependencies. The HIP job additionally type-checks the TP dispatcher with both optional kernel sets disabled. It does not link or execute that future transport. To exercise the shared kernels on a GPU without model weights, follow the compiler examples in [test_dflash_portable.cpp](scripts/test_dflash_portable.cpp).
 
 ## Serve
 

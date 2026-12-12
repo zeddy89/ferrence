@@ -50,7 +50,7 @@ impl<'a> RunEngine<'a> {
         visited: &[usize],
         block_len: usize,
     ) {
-        #[cfg(all(ferrence_tp, ferrence_cuda))]
+        #[cfg(ferrence_tp_tree)]
         if let (Some(t), Self::Tp2(tp)) = (tree, &mut *self) {
             return tp.commit_tree(t, visited);
         }
@@ -204,7 +204,7 @@ impl<'a> RunEngine<'a> {
     pub fn extract_prefill_topk(&self) -> (Vec<f32>, Vec<i32>) {
         dispatch!(self, e => e.extract_prefill_topk())
     }
-    #[cfg(all(test, ferrence_cuda, ferrence_tp))]
+    #[cfg(all(test, ferrence_tp_tree))]
     pub fn extract_verify_topk(&self, m: usize) -> (Vec<f32>, Vec<i32>) {
         dispatch!(self, e => e.extract_verify_topk(m))
     }
