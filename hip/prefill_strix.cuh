@@ -462,8 +462,11 @@ static __global__ void __launch_bounds__(256) k_strix_expert_projection(
     const int r = lane & 15, side = lane >> 4;
     const int col = (blockIdx.x * 8 + wave) * 16 + r;
     w += ((size_t)e * inter + col) * stride;
-    __shared__ fc_i32x4 qx[8][2][32];
-    __shared__ float2 scale[8][32];
+    // Adjacent chunks now start four LDS banks apart in both arrays.
+    // Keep the 16-byte halves together across chunks so each wave can
+    // fetch the same operand from all eight scales without a 1 KiB stride.
+    __shared__ fc_i32x4 qx[2][8][33];
+    __shared__ float2 scale[8][34];
     const int local = wave * 4 + (lane >> 3);
     const int chunk = lane & 7;
     for (int start = 0; start < rows; start += 32) {
@@ -480,8 +483,8 @@ static __global__ void __launch_bounds__(256) k_strix_expert_projection(
             }
             const auto* p = x + (size_t)t * nb + 8 * b + chunk;
             const auto* qs = (const uint8_t*)p->qs;
-            qx[chunk][0][local] = fc_wmma_load_i32x4(qs);
-            qx[chunk][1][local] = fc_wmma_load_i32x4(qs + 16);
+            qx[0][chunk][local] = fc_wmma_load_i32x4(qs);
+            qx[1][chunk][local] = fc_wmma_load_i32x4(qs + 16);
             scale[chunk][local] = __half22float2(p->ds);
             __syncthreads();
 #pragma unroll (Type == FC_TYPE_Q6_K ? 4 : 8)
@@ -508,7 +511,7 @@ static __global__ void __launch_bounds__(256) k_strix_expert_projection(
                         const float d = global * (float)scales[2 * j + half_block];
 #pragma unroll
                         for (int i = 0; i < 2; ++i) {
-                            const auto dot = fc_wmma_iu8(qx[j][half_block][16 * i + r], q, {}, side);
+                            const auto dot = fc_wmma_iu8(qx[half_block][j][16 * i + r], q, {}, side);
 #pragma unroll
                             for (int k = 0; k < 8; ++k) {
 #pragma clang fp reassociate(off)
@@ -545,8 +548,8 @@ static __global__ void __launch_bounds__(256) k_strix_expert_projection(
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     fc_i32x8 dot = {};
-                    dot = fc_wmma_iu8(qx[j][0][16 * i + r], lo, dot, side);
-                    dot = fc_wmma_iu8(qx[j][1][16 * i + r], hi, dot, side);
+                    dot = fc_wmma_iu8(qx[0][j][16 * i + r], lo, dot, side);
+                    dot = fc_wmma_iu8(qx[1][j][16 * i + r], hi, dot, side);
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
                         const float2 s = scale[j][16 * i + 2 * k + side];
