@@ -136,6 +136,21 @@ Each row is a separate master → candidate comparison with one repetition. [Com
 - With graphs disabled, the Q5 build at `d293e94` used a different drafter path. For conversation the eager run needed 137 verification rounds while both graphed INT8 KV controls took 132. For the 17K case the candidate returned the same text in 130 rounds across all three runs, but used slightly different widths. The target-only graph comparison in the numerical tests keeps the drafter graph enabled.
 - The sampling check used temperature 0.6 for Python and zero for the loop fix, invoice and direct conversation. On the sampled portion alone, decode rose from 91.88 to 98.89 tok/s for 256-token outputs. This tests execution through the sampler. It provides no evidence of a change in the distribution of generated text.
 
+### Wider copy verification on Q5
+
+Compare the same binary with [eight rows](wp8.jsonl) and [up to sixteen](wp16.jsonl). The [six requests](../reproduce.md#additional-controls) use a 512-token cap and static timings. They ran once in each mode, eight first. The engine selected 16 only after fully accepting a previous copy and finding a strong prompt match. The count is total rounds minus the sum of the M=2 through M=8 histogram.
+
+| Task | Decode tok/s | Commits per round | Wide rounds | Exact |
+|---|---:|---:|---:|---|
+| Python | 102.79 → 102.78 | 3.19 → 3.19 | 0 | Yes |
+| Conversation | 69.20 → 69.23 | 1.86 → 1.86 | 0 | Yes |
+| Change multiplier | 206.00 → 222.09 | 6.67 → 10.24 | 23 | Yes |
+| TOML | 200.10 → 219.73 | 6.62 → 10.60 | 9 | Yes |
+| Struct revisions | 155.90 → 192.36 | 4.73 → 7.41 | 22 | No |
+| Inventory | 64.54 → 64.52 | 1.93 → 1.93 | 0 | Yes |
+
+The three edits pooled at 178.32 → 206.76 tok/s. All six requests pooled at 99.38 → 102.64 tok/s and took 38.98 → 38.06 seconds. Both struct revisions had all 24 corrected lines and started repeating the list. The fraction of repeated eight-word sequences rose from 21.3% to 31.8%. Keep this mode opt-in. The two controlled single sessions do not establish a general advantage.
+
 ### Longer answers on Q5
 
 [Three additional requests](answers5.jsonl) used live adaptation and a 4,096-token budget. All six responses included visible answers. Both versions finished the two garden-planning responses. The candidate used 2,091 tokens on the thinking version, compared with 1,161 on master. Pooled decode rose from 78.07 to 80.09 tok/s, yet the three requests took **86.36 s**, up from **77.02 s**, because the outputs grew from 5,956 to 6,889 tokens. None of the three pairs matched verbatim.
