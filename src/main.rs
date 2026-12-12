@@ -489,7 +489,9 @@ fn main() -> Result<()> {
                         break;
                     }
                 }
-                let n_commit = n_match + 1;
+                let n_commit = dflash::committed_prefix(
+                    &target_next[..=n_match], rem, &[hp.eos_token_id],
+                );
                 let tr0 = Instant::now();
                 eng.rollback_verify(m_use, n_commit);
                 // Inject accepted n_commit features into DFlash2 KV cache
@@ -497,7 +499,7 @@ fn main() -> Result<()> {
                 rb_ms_sum += tr0.elapsed().as_secs_f64() * 1000.0;
 
                 rounds += 1;
-                total_accepted_drafts += n_match;
+                total_accepted_drafts += n_commit - 1;
                 total_drafted += m_use - 1;
 
                 let mut hit_eos = false;

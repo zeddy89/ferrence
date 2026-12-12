@@ -811,6 +811,16 @@ pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> 
     choose_verify_m_with_table(mode, gamma, confs, rem, &default_verify_t_ms())
 }
 
+/// Only rows through the first stop inside the response budget can
+/// advance the target, drafter and reusable prefix.
+pub fn committed_prefix(tokens: &[i32], remaining: usize, stops: &[i32]) -> usize {
+    let budget = remaining.min(tokens.len());
+    tokens[..budget]
+        .iter()
+        .position(|t| stops.contains(t))
+        .map_or(budget, |i| i + 1)
+}
+
 /// Lossless suffix/copy drafter over prompt + generated token history (0 GPU time!).
 /// Scans backwards over the last 16K tokens for the longest suffix match (>= 5 tokens)
 /// that has at least 2 continuation tokens, preferring the most recent longest match.
@@ -1140,6 +1150,25 @@ impl CopyDrafter {
 #[cfg(test)]
 mod copy_draft_tests {
     use super::copy_draft_suffix;
+
+    #[test]
+    fn commit_limits_apply_together() {
+        let stops = [7, 9];
+        for len in 1..=16 {
+            for budget in 1..=16 {
+                for pos in 0..=len {
+                    let mut tokens = vec![0; len];
+                    if pos < len {
+                        tokens[pos] = stops[pos % 2];
+                    }
+                    assert_eq!(
+                        super::committed_prefix(&tokens, budget, &stops),
+                        len.min(budget).min(pos + 1)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_copy_draft_suffix_longest_and_recent() {

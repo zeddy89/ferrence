@@ -2700,16 +2700,10 @@ Connection: close
                     }
                     target_next[..n_match + 1].to_vec()
                 };
-                // Protect prefix cache (never commit speculative drafts past first EOS/stop token or max_tokens!)
-                if let Some(eos_idx) = emitted.iter().position(|&t| t == eos_id || t == 248046 || t == 248044) {
-                    emitted.truncate(eos_idx + 1);
-                } else {
-                    let max_emit = req.max_tokens.saturating_sub(gen_count).max(1);
-                    if emitted.len() > max_emit {
-                        emitted.truncate(max_emit);
-                    }
-                }
-                let n_commit = emitted.len();
+                let n_commit = crate::dflash::committed_prefix(
+                    &emitted, rem, &[eos_id, 248046, 248044],
+                );
+                emitted.truncate(n_commit);
                 df_rounds += 1;
                 df_commits += n_commit;
                 if used_copy_draft {
