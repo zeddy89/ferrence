@@ -1,0 +1,39 @@
+name: Pull request quality
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: low
+          fail-on-scopes: runtime, development, unknown
+
+  host:
+    name: Host quality checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify both Rust lockfiles without building GPU kernels
+        run: |
+          for manifest in Cargo.toml tp2/Cargo.toml; do
+            cargo metadata --locked --format-version 1 --manifest-path "$manifest" \
+              --filter-platform x86_64-unknown-linux-gnu > /dev/null
+          done
+      - name: Run CPU tests for Strix and TP2 benchmark tools
+        run: |
+          python3 -B scripts/test_strix_bench.py
+          python3 -B tp2/scripts/test_dflash.py

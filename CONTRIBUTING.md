@@ -64,6 +64,22 @@ Kernel and runtime PRs follow a **correctness first, controlled A/B second** rul
 - **Keep the repo clean:** Never commit local `models.json`, `*.live.txt` runtime profiles, binaries, or model weights.
 - **Update docs when behavior changes:** Keep [docs/cli-and-tuning.md](docs/cli-and-tuning.md) and [docs/api-and-dashboard.md](docs/api-and-dashboard.md) in sync with any CLI, env var, or API changes.
 
+### Dependency updates
+
+Dependabot checks both Cargo projects, the dashboard test package and GitHub
+Actions weekly. GitHub also opens security updates when fixes are available.
+Pull requests run dependency review, host tests, native builds and dashboard checks.
+
+On `master`, the **Codex dependency review** status stays pending for Dependabot
+until Codex approves the current commit and posts `Codex approved dependency update <full SHA>`
+through the owner's Codex GitHub connection. The workflow checks the app identity,
+comment and matching review. A new commit needs a fresh approval.
+
+The owner's scheduled Codex task reviews and merges eligible updates after checks
+pass. It sends GitHub the reviewed commit SHA so a concurrent push stops the merge.
+GitHub's general auto-merge setting stays off. The verification workflow can publish
+a status but cannot approve or merge. If the task is offline, updates wait for it.
+
 ---
 
 ## License
