@@ -203,6 +203,23 @@ def private_model(model, directory):
     return Path(directory) / first.name
 
 
+def prime_ple(model):
+    """Read the standalone PLE shard in both builds, outside all request timers."""
+    path = Path(model)
+    suffix = "-00001-of-00002.gguf"
+    if not path.name.endswith(suffix):
+        raise ValueError("--prime-ple requires a two-shard GGUF")
+    shard = path.with_name(path.name[:-len(suffix)] + "-00002-of-00002.gguf")
+    with shard.open("rb") as stream:
+        header = stream.read(4096)
+        if (header[:4] != b"GGUF" or int.from_bytes(header[8:16], "little") != 1
+                or b"per_layer_token_embd.weight" not in header):
+            raise ValueError("Expected a single PLE tensor in the second shard")
+        buf = bytearray(8 * 1024 * 1024)
+        while stream.readinto(buf):
+            pass
+
+
 def run(args, exe, run_id, output, replies):
     exe = Path(exe).resolve()
     probe = subprocess.check_output([exe, "--probe"], text=True)
@@ -225,6 +242,7 @@ def run(args, exe, run_id, output, replies):
                   schema=2, kv=args.kv, cases=args.cases, repetitions=args.reps,
                   flags={key: os.environ[key] for key in (
                       "FERRENCE_NO_ASYNC_DRAFT", "FERRENCE_COPY_M16", "FERRENCE_KV_VRAM_CTX",
+                      "FERRENCE_NO_QSA", "FERRENCE_WMMA_M",
                       "FERRENCE_NO_BATCHED_RECOVERY", "FERRENCE_PREFETCH_PLE") if key in os.environ},
                   model=Path(args.model).name, draft=Path(args.dflash).name if args.dflash else None,
                   vocab=args.vocab, ctx=args.ctx, batch=args.batch, cache_mb=args.cache_mb,
@@ -233,6 +251,7 @@ def run(args, exe, run_id, output, replies):
                   copy=os.getenv("FERRENCE_NO_COPY_DRAFT") != "1")
     log_path = f"{args.output}.{run_id}.log"
     config["cold_reflink"] = args.cold_reflink is not None
+    config["prime_ple"] = args.prime_ple
     with ExitStack() as stack:
         log = stack.enter_context(open(log_path, "x"))
         if args.cold_reflink is not None:
@@ -258,6 +277,10 @@ def run(args, exe, run_id, output, replies):
                 raise RuntimeError(f"Startup timed out, see {log_path}")
             config["startup_s"] = time.monotonic() - begin
             config["runtime"] = runtime_id(proc.pid)
+            if args.prime_ple:
+                start = time.monotonic()
+                prime_ple(cmd[cmd.index("--model") + 1])
+                config["prime_s"] = time.monotonic() - start
             old = call(base, "/api/metrics")
             for rep in range(-1, args.reps):
                 cases = requests_for(args, rep) if rep >= 0 else [
@@ -285,6 +308,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="+")
     parser.add_argument("--model", required=True)
+    parser.add_argument("--prime-ple", action="store_true",
+                        help="Warm the second GGUF shard after server startup. "
+                             "Requires a standalone PLE shard and enough available RAM")
     parser.add_argument("--cold-reflink", metavar="DIR",
                         help="Start each target from a private cold GGUF clone in DIR. "
                              "Requires GNU cp and a shared reflink-capable filesystem")

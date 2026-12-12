@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from bench_strix import quality, requests_for
+from bench_strix import prime_ple, quality, requests_for
 from compare_strix import matches, pairs, rates
 
 
@@ -76,6 +76,18 @@ class BenchmarkTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.read()
                 self.rows[1][key] = old
+
+    def test_priming_requires_standalone_ple(self):
+        with self.assertRaisesRegex(ValueError, "two-shard"):
+            prime_ple(self.path)
+        first = self.path.with_name("weights-00001-of-00002.gguf")
+        second = first.with_name("weights-00002-of-00002.gguf")
+        second.write_bytes(b"GGUF" + bytes(32))
+        with self.assertRaisesRegex(ValueError, "single PLE"):
+            prime_ple(first)
+        second.write_bytes(b"GGUF" + bytes(4) + (1).to_bytes(8, "little") +
+                           b"per_layer_token_embd.weight" + bytes(8192))
+        prime_ple(first)
 
     def test_cold_and_cached_workloads(self):
         args = SimpleNamespace(cases=["long"], rows=16, cache_mb=1024, tokens=64)
