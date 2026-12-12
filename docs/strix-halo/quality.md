@@ -92,7 +92,7 @@ The [prefill kernel test](../../scripts/test_strix_prefill.hip) compares the ind
 
 ### Ordered replay hashes
 
-Restoring a fixed addition order and synchronizing the workspace clears made it possible to check later kernel changes exactly. For the ordinary and long traces, the candidate and ordered control produced identical SHA-256 digests. The wide trace compares eager and graphed target verification in the candidate. Every verified row has 248,320 finite FP32 logits and the reported token is a maximum.
+Restoring a fixed addition order and synchronizing the workspace clears made it possible to check later kernel changes exactly. For the ordinary, long and spill traces, the candidate and ordered control produced identical SHA-256 digests. The wide trace compares eager and graphed target verification in the candidate. Every verified row has 248,320 finite FP32 logits and the reported token is a maximum.
 
 | Test | Rows | SHA-256 |
 |---|---:|---|
@@ -100,4 +100,7 @@ Restoring a fixed addition order and synchronizing the workspace clears made it 
 | Q5 | 498 | `b470f30d431e3c0d242634e6615fe9980a2269a6fcca2865c1ac3ecb70da700d` |
 | Q8 | 498 | `23f82a4ca6d882bc03a315c8c1db010474d83da0301ab097269fe86371b27864` |
 | Long Q5 | 756 | `7825d7ce6a1a3880d2b5b41b838fda06c4135a477fe6b1e00d5696108296efe0` |
+| Spill Q5 | 756 | `58c519812c7ad3ee2e0f0276dabb13607997498aeb5edf0a225d2872cc7867a6` |
 | Wide Q5 | 768 | `d3541c030f293ec3b0177398f9ec53074adf3ea4295f5eacd12101db7191dbef` |
+
+The spill run keeps the first 262,144 KV positions on the device and maps the rest of a 327,680-token context in host RAM. Both logs confirmed this split. Of the 756 rows, 123 follow a 267,457-token prompt, so these check verification, rollback and continued decoding after both prefill and the KV boundary. The first 633 follow the same five shorter prompts as the long run, at a different batch size. The two 750,931,128-byte spill traces matched in full.

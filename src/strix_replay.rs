@@ -28,12 +28,23 @@ fn replay_logits() -> Result<()> {
     let tok = BpeTokenizer::from_gguf(&model)?;
     // 3,072 exceeds the 35B drafter's 2,112-row ring. The longer run
     // also crosses the hierarchical selector boundary at 32,768 tokens.
-    let long = env::var("STRIX_LONG_REPLAY").as_deref() == Ok("1");
+    // The spill run also crosses the static split and the default
+    // 262,144-token boundary between resident KV and host-mapped KV.
+    let mode = env::var("STRIX_LONG_REPLAY");
+    let spill = mode.as_deref() == Ok("spill");
+    let long = spill || mode.as_deref() == Ok("1");
     let wide = env::var("STRIX_WIDE_REPLAY").as_deref() == Ok("1");
     let graphs = env::var("STRIX_EAGER").as_deref() != Ok("1");
     let full_taps = env::var("STRIX_FULL_TAPS").as_deref() == Ok("1");
-    let batch = if long || wide { 3072 } else { 512 };
-    let ctx = 65536;
+    assert!(!(long && wide));
+    let batch = if spill {
+        1536
+    } else if long || wide {
+        3072
+    } else {
+        512
+    };
+    let ctx = if spill { 327680 } else { 65536 };
     let mut eng = Qwen4Engine::new(
         model.clone(),
         hp.clone(),
@@ -67,6 +78,8 @@ fn replay_logits() -> Result<()> {
         // prefill workspace across requests before reusing the graph.
         let lengths = if wide {
             [37, 257, 961, 2143, 4097, 37]
+        } else if spill {
+            [37, 89, 225, 257, 3093, 267457]
         } else {
             [37, 89, 225, 257, 3093, 36947]
         };

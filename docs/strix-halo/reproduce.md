@@ -202,6 +202,14 @@ STRIX_LONG_REPLAY=1 STRIX_FULL_TAPS=1 STRIX_TRACE="$out/long-ordered.ref" \
 STRIX_LONG_REPLAY=1 STRIX_TRACE="$out/long-perf.ref" \
     run_test perf strix_replay::replay_logits
 cmp "$out/long-ordered.ref" "$out/long-perf.ref"
+for build in ordered perf
+do
+    taps=0
+    if [[ $build == ordered ]]; then taps=1; fi
+    FERRENCE_KV_VRAM_CTX=262144 STRIX_LONG_REPLAY=spill STRIX_FULL_TAPS="$taps" \
+        STRIX_TRACE="$out/spill-$build.ref" run_test "$build" strix_replay::replay_logits
+done
+cmp "$out/spill-ordered.ref" "$out/spill-perf.ref"
 for eager in 0 1
 do
     STRIX_WIDE_REPLAY=1 STRIX_EAGER="$eager" STRIX_TRACE="$out/wide-$eager.ref" \
@@ -210,7 +218,7 @@ done
 cmp "$out/wide-0.ref" "$out/wide-1.ref"
 ```
 
-The long replay uses 3,072-token batches and contexts through 36,947. It crosses the drafter ring and hierarchical selection thresholds. The wide test alternates 16 and 8 rows across six prompts. It grows prefill scratch after graph capture, then returns to the starting length. `STRIX_EAGER=1` disables target graphs in the replay while keeping the drafter graph.
+The long replay uses 3,072-token batches and contexts through 36,947. It crosses the drafter ring and hierarchical selection thresholds. The spill replay uses 1,536-token batches through 267,457 tokens. Confirm the tiered KV message reports 262,144 resident rows. Both controls request the full draft history. The wide test alternates 16 and 8 rows across six prompts. It grows prefill scratch after graph capture, then returns to the starting length. `STRIX_EAGER=1` disables target graphs in the replay while keeping the drafter graph.
 
 ### Draft candidate coverage
 
