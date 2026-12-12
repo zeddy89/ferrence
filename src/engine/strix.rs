@@ -1,0 +1,265 @@
+//! The two stage streams can replay their own recurrent layers independently.
+use super::*;
+
+// Same layout as FcReplayLayer in hip/qwen4_ops.hip. The verifier and engine
+// own every referenced allocation. The table is immutable after upload.
+#[repr(C)]
+struct ReplayLayer {
+    state: *mut f32,
+    conv: *mut f32,
+    spec_state: *const f32,
+    spec_conv: *const f32,
+    raw: *const f32,
+    qkv: *const f32,
+    gate: *const f32,
+    beta: *const f32,
+}
+
+extern "C" {
+    fn fc_strix_recover(
+        layers: *const ReplayLayer,
+        count: c_int,
+        prefix: c_int,
+        nk: c_int,
+        nv: c_int,
+        stride: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+}
+
+pub(super) struct Recovery {
+    stages: [Option<DevBuf>; 2],
+}
+
+impl Recovery {
+    pub(super) fn new(engine: &Qwen4Engine, vb: &VerifyRollbackBufs) -> Option<Self> {
+        let hp = &engine.hp;
+        if hp.ssm_d_state != 128
+            || hp.ssm_d_conv != 4
+            || hp.ssm_n_group == 0
+            || hp.ssm_n_group > hp.ssm_dt_rank
+            || std::env::var("FERRENCE_NO_BATCHED_RECOVERY").as_deref() == Ok("1")
+        {
+            return None;
+        }
+
+        let mut layers = [Vec::new(), Vec::new()];
+        for (il, layer) in engine.layer_states.iter().enumerate() {
+            if let LayerState::Gdn {
+                conv_state,
+                ssm_ptr,
+            } = layer
+            {
+                let stage = usize::from(il >= engine.weights.split_layer);
+                layers[stage].push(ReplayLayer {
+                    state: *ssm_ptr,
+                    conv: conv_state.as_f32_mut(),
+                    spec_state: vb.spec_ssm_ptrs[il]?,
+                    spec_conv: vb.conv_snaps[il].as_ref()?.as_f32(),
+                    raw: vb.saved_qkv_raw[il].as_ref()?.as_f32(),
+                    qkv: vb.saved_qkv_conv[il].as_ref()?.as_f32(),
+                    gate: vb.saved_gate[il].as_ref()?.as_f32(),
+                    beta: vb.saved_beta[il].as_ref()?.as_f32(),
+                });
+            }
+        }
+        Some(Self {
+            stages: [
+                Self::upload(engine.s0.dev, &layers[0]),
+                Self::upload(engine.s1.dev, &layers[1]),
+            ],
+        })
+    }
+
+    fn upload(dev: c_int, layers: &[ReplayLayer]) -> Option<DevBuf> {
+        if layers.is_empty() {
+            return None;
+        }
+        // repr(C), eight pointers, no padding.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(layers.as_ptr().cast(), std::mem::size_of_val(layers))
+        };
+        Some(DevBuf::upload(dev, bytes))
+    }
+
+    pub(super) fn apply(&self, engine: &Qwen4Engine, prefix: usize) {
+        let hp = &engine.hp;
+        let stride = (2 * hp.ssm_n_group + hp.ssm_dt_rank) * 128 + hp.ssm_d_inner;
+        for (stage, table) in [&engine.s0, &engine.s1].into_iter().zip(&self.stages) {
+            let Some(table) = table else { continue };
+            let count = table.bytes / std::mem::size_of::<ReplayLayer>();
+            unsafe {
+                cuda_check(fc_set_device(stage.dev), "recovery device");
+                cuda_check(
+                    fc_strix_recover(
+                        table.ptr.cast(),
+                        count as c_int,
+                        prefix as c_int,
+                        hp.ssm_n_group as c_int,
+                        hp.ssm_dt_rank as c_int,
+                        stride as c_int,
+                        stage.stream,
+                    ),
+                    "batched GDN recovery",
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(buf: &DevBuf) -> Vec<u32> {
+        let mut v = vec![0u32; buf.bytes / 4];
+        unsafe {
+            cuda_check(
+                fc_memcpy_d2h(v.as_mut_ptr().cast(), buf.ptr, buf.bytes),
+                "read state",
+            );
+        }
+        v
+    }
+
+    #[test]
+    fn recover_all_prefixes_and_full_commit() {
+        const NK: usize = 2;
+        const NV: usize = 4;
+        const DIM: usize = (2 * NK + NV) * 128;
+        const STRIDE: usize = DIM + NV * 128;
+        let dev = 0;
+        let mut stream = std::ptr::null_mut();
+        unsafe {
+            cuda_check(fc_set_device(dev), "device");
+            cuda_check(fc_stream_create(&mut stream), "stream");
+        }
+        let mut seed = 1729u32;
+        let mut input = |len| {
+            let mut values = Vec::with_capacity(len * 4);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                values.extend_from_slice(&((seed as i32 as f32) * 2e-11).to_ne_bytes());
+            }
+            DevBuf::upload(dev, &values)
+        };
+        let mut layers = vec![];
+        let mut data = vec![];
+        for _ in 0..3 {
+            let state = input(NV * 128 * 128);
+            let conv = input(DIM * 3);
+            let expected_state = DevBuf::alloc(dev, state.bytes);
+            let expected_conv = DevBuf::alloc(dev, conv.bytes);
+            let spec_state = input(NV * 128 * 128);
+            let spec_conv = input(DIM * 3);
+            let raw = input(MAX_VERIFY_M * STRIDE);
+            let qkv = input(MAX_VERIFY_M * DIM);
+            let gate = input(MAX_VERIFY_M * NV);
+            let beta = input(MAX_VERIFY_M * NV);
+            layers.push(ReplayLayer {
+                state: state.as_f32_mut(),
+                conv: conv.as_f32_mut(),
+                spec_state: spec_state.as_f32(),
+                spec_conv: spec_conv.as_f32(),
+                raw: raw.as_f32(),
+                qkv: qkv.as_f32(),
+                gate: gate.as_f32(),
+                beta: beta.as_f32(),
+            });
+            data.push([
+                state,
+                conv,
+                expected_state,
+                expected_conv,
+                spec_state,
+                spec_conv,
+                raw,
+                qkv,
+                gate,
+                beta,
+            ]);
+        }
+        let table = Recovery::upload(dev, &layers).unwrap();
+        let out = DevBuf::alloc(dev, MAX_VERIFY_M * NV * 128 * 4);
+        // Chain prefixes so the reference includes the previously committed state.
+        for m in (1..MAX_VERIFY_M).chain([0]) {
+            unsafe {
+                for [state, conv, expected, expected_conv, spec, spec_conv, raw, qkv, gate, beta] in
+                    &data
+                {
+                    let (s, c) = if m == 0 {
+                        (spec, spec_conv)
+                    } else {
+                        (state, conv)
+                    };
+                    cuda_check(
+                        fc_memcpy_d2d_async(expected.ptr, s.ptr, s.bytes, stream),
+                        "copy state",
+                    );
+                    cuda_check(
+                        fc_memcpy_d2d_async(expected_conv.ptr, c.ptr, c.bytes, stream),
+                        "copy conv",
+                    );
+                    if m > 0 {
+                        cuda_check(
+                            fc_conv_state_advance(
+                                expected_conv.as_f32_mut(),
+                                raw.as_f32(),
+                                m as _,
+                                DIM as _,
+                                3,
+                                STRIDE as _,
+                                stream,
+                            ),
+                            "advance conv",
+                        );
+                        cuda_check(
+                            fc_gdn_recurrence(
+                                qkv.as_f32(),
+                                gate.as_f32(),
+                                beta.as_f32(),
+                                expected.as_f32_mut(),
+                                out.as_f32_mut(),
+                                m as _,
+                                NK as _,
+                                NV as _,
+                                128,
+                                stream,
+                            ),
+                            "replay state",
+                        );
+                    }
+                }
+                cuda_check(
+                    fc_strix_recover(
+                        table.ptr.cast(),
+                        layers.len() as _,
+                        m as _,
+                        NK as _,
+                        NV as _,
+                        STRIDE as _,
+                        stream,
+                    ),
+                    "batched replay",
+                );
+                cuda_check(fc_stream_sync(stream), "sync");
+            }
+            for [state, conv, expected, expected_conv, ..] in &data {
+                for (kind, x, y) in [("state", state, expected), ("conv", conv, expected_conv)] {
+                    let a = read(x);
+                    let b = read(y);
+                    if let Some(i) = a.iter().zip(&b).position(|(u, v)| u != v) {
+                        panic!(
+                            "{kind} m={m} element {i}: {} != {}",
+                            f32::from_bits(a[i]),
+                            f32::from_bits(b[i])
+                        );
+                    }
+                }
+            }
+        }
+        unsafe {
+            cuda_check(fc_stream_destroy(stream), "destroy stream");
+        }
+    }
+}

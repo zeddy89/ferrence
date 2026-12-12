@@ -557,6 +557,95 @@ __global__ void k_gdn_recurrence_128_io(
     }
 }
 
+#if defined(FC_STRIX_HALO)
+// Matches ReplayLayer in src/engine/strix.rs. All addresses remain stable
+// for the life of the verifier, including across checkpoint restores.
+struct FcReplayLayer {
+    float* state;
+    float* conv;
+    const float* spec_state;
+    const float* spec_conv;
+    const float* raw;
+    const float* qkv;
+    const float* gate;
+    const float* beta;
+};
+
+// Replay only committed GDN updates. One launch per stage reads the
+// saved QKV rows and emits state without recomputing discarded outputs.
+// The eight-lane reduction order must match k_gdn_recurrence_128_io.
+static __global__ void k_strix_replay(
+    const FcReplayLayer* layers, int m, int nk, int nv, int stride
+) {
+    const auto& layer = layers[blockIdx.z];
+    const int h = blockIdx.x;
+    const int col = (blockIdx.y * 4 + threadIdx.y) * 4 + threadIdx.x / 8;
+    const int lane = threadIdx.x & 7;
+    const int dim = (2 * nk + nv) * 128;
+    float* state = layer.state + (h * 128 + col) * 128 + lane;
+    float acc[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = state[8 * r];
+    for (int t = 0; t < m; ++t) {
+        const float* row = layer.qkv + t * dim;
+        const float* key = row + (nk + h % nk) * 128 + lane;
+        const float value = row[(2 * nk + h) * 128 + col];
+        const float g = expf(layer.gate[t * nv + h]);
+        float dot = 0.f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) dot += acc[r] * key[8 * r];
+#pragma unroll
+        for (int off = 4; off; off >>= 1) dot += __shfl_xor(dot, off, 8);
+        const float delta = (value - g * dot) * layer.beta[t * nv + h];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            // Match the gfx1151 contraction order under -ffast-math.
+            acc[r] = fmaf(g, acc[r], key[8 * r] * delta);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 16; ++r) state[8 * r] = acc[r];
+
+    // No recurrence uses the raw convolution history. Each participating
+    // thread advances one channel in increasing order, including m < 3.
+    const int ch = ((blockIdx.y * nv + h) * 4 + threadIdx.y) * 32 + threadIdx.x;
+    if (ch < dim) {
+        float* hist = layer.conv + 3 * ch;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int t = m + j - 3;
+            hist[j] = t < 0 ? hist[t + 3] : layer.raw[t * stride + ch];
+        }
+    }
+}
+
+static __global__ void k_strix_commit(const FcReplayLayer* layers, int n_state, int n_conv) {
+    const auto& layer = layers[blockIdx.y];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_state) {
+        ((float4*)layer.state)[i] = ((const float4*)layer.spec_state)[i];
+    }
+    if (i < n_conv) {
+        ((float4*)layer.conv)[i] = ((const float4*)layer.spec_conv)[i];
+    }
+}
+
+extern "C" int fc_strix_recover(
+    const FcReplayLayer* layers, int count, int m, int nk, int nv, int stride, void* stream
+) {
+    if (m == 0) {
+        const int n_state = nv * 128 * 128 / 4;
+        const int n_conv = (2 * nk + nv) * 128 * 3 / 4;
+        k_strix_commit<<<dim3(n_state / 256, count), 256, 0, (cudaStream_t)stream>>>(
+            layers, n_state, n_conv);
+    } else {
+        k_strix_replay<<<dim3(nv, 8, count), dim3(32, 4), 0, (cudaStream_t)stream>>>(
+            layers, m, nk, nv, stride);
+    }
+    return (int)cudaGetLastError();
+}
+#endif
+
 // Step 4: GDN output RMSNorm * sigmoid(z)
 // Grid: (n_v_heads=32, M), Block: (32)
 __global__ void k_gdn_norm_sigmoid_gate(

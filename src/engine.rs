@@ -6,6 +6,8 @@ use anyhow::Result;
 use std::os::raw::{c_int, c_void};
 use std::sync::Arc;
 
+#[cfg(strix_halo)]
+mod strix;
 
 struct StageScratch {
     dev: c_int,
@@ -205,6 +207,8 @@ impl Drop for HybridVerifyGraphSet {
 }
 
 pub struct VerifyRollbackBufs {
+    #[cfg(strix_halo)]
+    recovery: Option<strix::Recovery>,
     gdn_snap_s0: DevBuf,
     gdn_snap_s1: DevBuf,
     spec_ssm_ptrs: Vec<Option<*mut f32>>,
@@ -2099,6 +2103,8 @@ impl Qwen4Engine {
         let target_features = DevBuf::alloc(s1d, self.s0.max_batch * tap_layers.len() * self.hp.n_embd * 4);
 
         self.verify = Some(VerifyRollbackBufs {
+            #[cfg(strix_halo)]
+            recovery: None,
             gdn_snap_s0, gdn_snap_s1, spec_ssm_ptrs, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
             ple_snap, ple_saved_normed, verify_logits, verify_argmax, verify_argmax_host, target_features, tap_layers,
             graphs_s0: [std::ptr::null_mut(); MAX_VERIFY_M + 1],
@@ -2106,6 +2112,11 @@ impl Qwen4Engine {
             #[cfg(feature = "hybrid_runtime")]
             hyb_graphs: (0..9).map(|_| None).collect(),
         });
+        #[cfg(strix_halo)]
+        {
+            let recovery = strix::Recovery::new(self, self.verify.as_ref().unwrap());
+            self.verify.as_mut().unwrap().recovery = recovery;
+        }
         if self.use_graphs {
             self.capture_verify8_graphs();
         }
@@ -3043,10 +3054,16 @@ impl Qwen4Engine {
         out
     }
 
-    /// Exact rollback after an M=8 verify step when only `n_commit` (1..=8) tokens were accepted!
+    /// Keep one verified prefix and discard any uncommitted rows.
     pub fn rollback_verify(&mut self, block_len: usize, n_commit: usize) {
+        assert!((1..=block_len).contains(&n_commit));
         let vb = self.verify.as_ref().unwrap();
         if n_commit == block_len {
+            #[cfg(strix_halo)]
+            if let Some(ref recovery) = vb.recovery {
+                recovery.apply(self, 0); // Copy speculative SSM and convolution state.
+                return;
+            }
             // All accepted: commit speculative GDN + conv states into main states async!
             unsafe {
                 cuda_check(fc_set_device(self.weights.stage0_dev), "cm s0");
@@ -3087,6 +3104,11 @@ impl Qwen4Engine {
             if let (Some(ref ps), Some(ref pcs), Some(ref psv)) = (&vb.ple_snap, &self.ple_conv_state, &vb.ple_saved_normed) {
                 cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, self.s0.stream), "rb ple");
                 cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, hc_dim, ple_hist, hc_dim, self.s0.stream), "rb ple adv");
+            }
+            #[cfg(strix_halo)]
+            if let Some(ref recovery) = vb.recovery {
+                recovery.apply(self, n_commit);
+                return;
             }
             for il in 0..self.weights.split_layer {
                 if let LayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[il] {
