@@ -172,13 +172,13 @@ async function checkTP2(browser) {
   state.data.requests_served = 145872;
   state.data.warn_count = 176;
   await waitFor('tab-log-badge', '176 warn');
-  for (const width of [320, 390, 536, 640, 695, 768, 800, 1150, 1440]) {
+  for (const width of [320, 390, 536, 640, 690, 691, 695, 768, 800, 890, 891, 1150, 1440]) {
     await page.setViewportSize({ width, height: 844 });
     for (const name of ['requests', 'dflash', 'experts', 'hardware', 'logs']) {
       await click('tab-' + name);
       const overflow = await page.evaluate(() => {
         const nodes = document.querySelectorAll('.stat, .tabbar, .instruments .panel, .topbar, .flash .caption');
-        return [document.body, ...nodes].filter(n => n.scrollWidth > n.clientWidth + 1).map(n => n.className);
+        return [document.body, ...nodes].filter(n => n.scrollWidth > n.clientWidth + 1).map(n => [n.className, n.scrollWidth, n.clientWidth]);
       });
       assert.deepEqual(overflow, [], name + ' overflow at ' + width + 'px');
     }
