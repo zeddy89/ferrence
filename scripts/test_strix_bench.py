@@ -98,6 +98,17 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(cases[0][1], cases[3][1])
         self.assertNotEqual(cases[0][1], next(requests_for(args, 2))[1])
 
+    def test_direct_replies(self):
+        args = SimpleNamespace(cases=["chat", "brief", "invoice", "fix"], tokens=64)
+        chat, brief, invoice, fix = list(requests_for(args, 0))
+        self.assertEqual(chat[1]["messages"], brief[1]["messages"])
+        for row in brief, invoice, fix:
+            self.assertFalse(row[1]["chat_template_kwargs"]["enable_thinking"])
+        self.assertTrue(quality("invoice", '{"total_cents":1125,"paid":["B2","C3"]}')["invoice_ok"])
+        self.assertFalse(quality("invoice", "invalid")["invoice_ok"])
+        self.assertTrue(quality("fix", "for i in range(len(values) - 1, -1, -1):")["repair_ok"])
+        self.assertFalse(quality("fix", "for i in range(len(values) - 1, 0, -1):")["repair_ok"])
+
     def test_task_checks(self):
         changed = "\n".join(f"struct Tile{i} {{ int size; string colour; float weight; }};"
                             for i in range(24))

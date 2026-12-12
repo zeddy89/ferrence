@@ -73,6 +73,13 @@ def quality(name, reply):
                   repeated_8grams=1 - distinct / count if count else 0.0)
     if name in ("long", "restore"):
         checks["recall"] = "JUNIPER-4176" in text
+    if name == "invoice":
+        try:
+            checks["invoice_ok"] = json.loads(text) == {"paid": ["B2", "C3"], "total_cents": 1125}
+        except ValueError:
+            checks["invoice_ok"] = False
+    if name == "fix":
+        checks["repair_ok"] = text.strip() == "for i in range(len(values) - 1, -1, -1):"
     if name == "edit":
         lines = [f"def transform_{i:02}(x): return x * {97 if i == 11 else 2*i+1} + {i}"
                  for i in range(1, 24)]
@@ -126,6 +133,18 @@ def requests_for(args, rep):
         "french": chat("En français, explique le fonctionnement du cycle de l’eau à un enfant de neuf ans. "
                        "Propose deux expériences faciles."),
     }
+    # Exercise visible answers even under short output caps. The ordinary
+    # chat case retains the server's default reasoning behavior.
+    direct = {"chat_template_kwargs": {"enable_thinking": False}}
+    cases["brief"] = dict(cases["chat"], **direct)
+    cases["invoice"] = dict(chat(
+        "Paid invoices are B2 for $7.50 and C3 for $3.75. A1 for $14.00 is unpaid. "
+        'Return only a JSON object with keys "paid" (a sorted array of paid IDs) and '
+        '"total_cents" (an integer for the paid invoices).'), **direct)
+    cases["fix"] = dict(chat(
+        "This Python loop should visit every index in reverse, including zero. "
+        "Correct just the stop argument. Return only the corrected line, without markdown.\n"
+        "for i in range(len(values) - 1, 0, -1):"), **direct)
     for name in args.cases:
         if name == "long":
             rows = [f"Row {j}: apples {(j*47)%200}, oranges {(j*31)%300}, pears {(j*7)%70}.\n"
