@@ -83,6 +83,11 @@ static void test(int m, int n, int k, int type) {
         auto& ws = ensure_pf_ws(0, (size_t)n * k, (size_t)m * k, 0);
         k_pf_dequant_q6_k_f16<<<n * k / 1024, dim3(32, 4)>>>(w, ws.w_f16, n * k / 256);
         k_pf_f32_to_f16<<<m * k / 1024, 256>>>(x, ws.x_f16, m * k);
+        if (m < 32) {
+            k_hip_wmma_dense_f16<<<dim3(n / 16, (m + 15) / 16), dim3(32, 4)>>>(
+                ws.w_f16, ws.x_f16, y, m, n, k);
+            return;
+        }
         k_hip_wmma_dense_f16_64x64<<<dim3((m + 63) / 64, n / 64), dim3(32, 4)>>>(
             ws.w_f16, ws.x_f16, y, m, n, k);
     };
@@ -314,6 +319,7 @@ static void test_hc(int m) {
 }
 
 int main() {
+    for (int m : {16, 17, 22, 31}) test(m, 12288, 2048, FC_TYPE_Q6_K);
     for (int m : {32, 51, 127, 239, 512, 1024, 1536}) test_hc(m);
     test_experts<FC_TYPE_Q4_K>();
     test_experts<FC_TYPE_Q5_K>();

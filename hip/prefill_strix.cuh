@@ -90,9 +90,74 @@ static __global__ void __launch_bounds__(512) k_strix_gemm_f16(
     }
 }
 
+// The small FP16 reference splits K=2048 into four interleaved sums.
+// Decode just one WMMA weight fragment into registers at a time. This
+// avoids writing and reloading the entire 48 MiB expanded weight matrix.
+static __global__ void __launch_bounds__(128) k_strix_q6_short(
+    const uint8_t* __restrict__ w, const __half* __restrict__ x,
+    float* __restrict__ out, int m
+) {
+    constexpr int n = 12288, k = 2048;
+    const int lane = threadIdx.x, wave = threadIdx.y;
+    const int r = lane & 15, side = lane >> 4;
+    const int col = blockIdx.x * 16 + r, base = blockIdx.y * 16;
+    const int off = 16 * wave;
+    w += (size_t)col * 8 * 210;
+    x += min(m - 1, base + r) * k;
+    fc_f32x8 sum = {};
+#pragma unroll 1
+    for (int b = 0; b < 8; ++b) {
+        const auto* block = w + b * 210;
+        const auto* scales = (const int8_t*)(block + 192);
+        const float global = fc_load_f16_unaligned(block + 208);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const auto low = fc_wmma_load_i32x4(block + 64 * j + off);
+            const auto high = fc_wmma_load_i32x4(block + 128 + 32 * j + (off & 31));
+#pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                const int v = j * 128 + 64 * z + off;
+                const int shift = 2 * ((wave >> 1) + 2 * z);
+                const auto packed = ((low >> (4 * z)) & 0x0f0f0f0f) |
+                                    (((high >> shift) & 0x03030303) << 4);
+                const float scale = global * float(scales[v / 16]);
+                fc_pf_f16x16 fragment;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const int q = (packed[i >> 2] >> ((i & 3) * 8)) & 63;
+                    fragment[i] = (_Float16)(float(q - 32) * scale);
+                }
+                sum = fc_wmma_f16(fc_wmma_load_f16x16(x + b * 256 + v), fragment, sum, side);
+            }
+        }
+    }
+    __shared__ float part[4][16][18];
+#pragma unroll
+    for (int l = 0; l < 8; ++l) part[wave][2 * l + side][r] = sum[l];
+    __syncthreads();
+    if (!wave) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int i = 2 * l + side;
+            if (base + i < m) {
+                out[(base + i) * n + col] = part[0][i][r] + part[1][i][r]
+                                          + part[2][i][r] + part[3][i][r];
+            }
+        }
+    }
+}
+
 static inline int fc_strix_q6_gemm(
     int dev, const void* w, const float* x, float* out, int m, int n, int k, cudaStream_t s
 ) {
+    if (m < 32) {
+        auto& ws = ensure_pf_ws(dev, 0, (size_t)m * k, 0);
+        if (!ws.x_f16) return (int)hipErrorOutOfMemory;
+        k_pf_f32_to_f16<<<m * k / 1024, 256, 0, s>>>(x, ws.x_f16, (size_t)m * k);
+        k_strix_q6_short<<<dim3(n / 16, (m + 15) / 16), dim3(32, 4), 0, s>>>(
+            (const uint8_t*)w, ws.x_f16, out, m);
+        return (int)cudaGetLastError();
+    }
     const size_t elems = (size_t)n * k;
     const int padded = (m + 127) / 128 * 128;
     FcPrefillWs& ws = ensure_pf_ws(dev, elems, (size_t)padded * k, 0);

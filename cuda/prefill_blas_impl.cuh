@@ -1326,7 +1326,7 @@ int fc_blas_gemm(
     cudaStream_t s = (cudaStream_t)stream;
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #if defined(FC_STRIX_HALO)
-    if (ggml_type == FC_TYPE_Q6_K && M >= 32 && N == 12288 && K == 2048) {
+    if (ggml_type == FC_TYPE_Q6_K && M >= 16 && N == 12288 && K == 2048) {
         return fc_strix_q6_gemm(dev, W, x, y, M, N, K, s);
     }
 #endif
