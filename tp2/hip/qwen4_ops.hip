@@ -1693,7 +1693,8 @@ int fc_attn_prep_qk_store_kv_q8(
     k_attn_prep_qk_store_kv_q8<false><<<grid, 64, 0, (cudaStream_t)stream>>>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (FcKvRowQ8*)k_cache_q8, (FcKvRowQ8*)v_cache_q8,
-        pos_start, nullptr, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        pos_start, nullptr, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_q8, v_cache_q8)
     );
     return (int)cudaGetLastError();
 }
@@ -1710,7 +1711,8 @@ int fc_attn_prep_qk_store_kv_dpos_m_q8(
     k_attn_prep_qk_store_kv_q8<true><<<grid, 64, 0, (cudaStream_t)stream>>>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out,
         (FcKvRowQ8*)k_cache_q8, (FcKvRowQ8*)v_cache_q8,
-        0, d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps
+        0, d_pos, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps,
+        fc_kv_lookup_host(k_cache_q8, v_cache_q8)
     );
     return (int)cudaGetLastError();
 }

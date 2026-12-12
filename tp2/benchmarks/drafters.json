@@ -1,0 +1,74 @@
+{
+  "radix": {
+    "repository": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
+    "revision": "90c21e219ee542ceaf02bb5e55adaf34688e7c56",
+    "file": "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+    "size": 431124512,
+    "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+    "format": "Q8_0 GGUF"
+  },
+  "dymoo": {
+    "repository": "dymoo/Qwen4-35B-A3B-DFlash2",
+    "revision": "708b723b9230719d50621876677a5f0c99dd85eb",
+    "file": "gguf/Qwen4-35B-A3B-DFlash2-attn_mix-Q8_0.gguf",
+    "size": 431124064,
+    "sha256": "89282031f49476e02d004559fad160a18e222f79d3306cf66e3f1818ba25ac7e",
+    "format": "limited screening only"
+  },
+  "san-digital": {
+    "repository": "san-digital/Qwen4-35B-A3B-tokspur-DFlash2",
+    "revision": "61ca6a6f57dd466f61e921e46714a936dec6d168",
+    "file": "Qwen4-35B-A3B-tokspur-DFlash2-Q8_0.gguf",
+    "size": 431125312,
+    "sha256": "14a9173e035975418c41fb03602c235ccbe28c8ad846fdb4f608803ef76e2fe7",
+    "format": "Q8_0 GGUF"
+  },
+  "inco": {
+    "repository": "foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF",
+    "revision": "7e270957d5d36ccf73e4fce9814a2575bc881e23",
+    "file": "incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+    "size": 431124608,
+    "sha256": "3e70d2780128a34add6a43692abc4e9dd2bf40bccfdd60b9d603cdd7b23eb21a",
+    "format": "Q8_0 GGUF"
+  },
+  "shunmoridev": {
+    "repository": "shunmoridev/Qwen4-35B-A3B-DFlash2-OnPolicy-Distill",
+    "revision": "85c302b03cbc4ccfd607fa64af0f0a9691f819a1",
+    "file": "model.safetensors",
+    "size": 790326328,
+    "sha256": "8f0a2e99f477b5b44cddc02a69003b057ce8b279335942472b235e9c894e09d6",
+    "format": "convert_dflash.py"
+  },
+  "BlackwellBoy": {
+    "repository": "BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2",
+    "revision": "14b71c5b52cdb86c9b292becf24962f246e67927",
+    "file": "model.safetensors",
+    "size": 790326352,
+    "sha256": "3d235e14ccbd6d54ec4b82250d795a66e4ef271d169ec9c2f12001dcb8b47f16",
+    "format": "convert_dflash.py"
+  },
+  "momokokong": {
+    "repository": "momokokong/Qwen4-35B-A3B-Dflash2-TC-v1",
+    "revision": "ebf05aa89a34623563b950db74524a3b23811bae",
+    "file": "model.safetensors",
+    "size": 790326352,
+    "sha256": "52bd6a963f0a958ee312988fe5992b524235eff58135782eb41c2d20dbfad481",
+    "format": "convert_dflash.py"
+  },
+  "dari-ai": {
+    "repository": "dari-ai/Qwen4-35B-A3B-DFlash2-Agent",
+    "revision": "3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9",
+    "file": "model.safetensors",
+    "size": 790326328,
+    "sha256": "c2f9f5cf51477acd210f79da64de2cba8053b784979bc8e3d4995cefc96e8b39",
+    "format": "convert_dflash.py"
+  },
+  "OceanZ": {
+    "repository": "OceanZ/Qwen4-35B-A3B-DFlash2",
+    "revision": "bea668255ea067f610a8a9325f9b6b2b7e9e2f24",
+    "file": "model.safetensors",
+    "size": 790326328,
+    "sha256": "6e9dabea1616ab79cf83247374582824651f59f4979ecfc52c9a0d25ad035790",
+    "format": "convert_dflash.py"
+  }
+}

@@ -2,6 +2,8 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 
+pub const BACKEND: &str = if cfg!(feature = "hip") { "HIP" } else { "CUDA" };
+
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct FerrenceDeviceInfo {
@@ -20,6 +22,45 @@ impl FerrenceDeviceInfo {
     pub fn name_str(&self) -> String {
         unsafe { CStr::from_ptr(self.name.as_ptr()) }.to_string_lossy().into_owned()
     }
+}
+
+// Optional verifier kernels, independent of the linear verifier and the
+// collective transport. Do not require these symbols from a HIP library.
+#[cfg(ferrence_tp_tree)]
+extern "C" {
+    pub fn fc_dflash2_tree_scores(
+        prev: *const c_void, next: *const c_void, gate: *const f32,
+        ids: *const i32, unary: *const f32, meta: *const i32, scores: *mut f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_ple(
+        res: *mut f32, gated: *const f32, normed: *const f32, weights: *const c_void,
+        state: *const f32, meta: *const i32, m: c_int, dim: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_conv(
+        x: *const f32, w: *const f32, state: *const f32, out: *mut f32,
+        meta: *const i32, m: c_int, dim: c_int, stride: c_int, nk: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_recurrence(
+        qkv: *const f32, gate: *const f32, beta: *const f32, state: *const f32,
+        out: *mut f32, meta: *const i32, m: c_int, nk: c_int, nv: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_attention(
+        q_full: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32,
+        q: *mut f32, gate: *mut f32, kc: *mut c_void, vc: *mut c_void, out: *mut c_void,
+        meta: *const i32, m: c_int, heads: c_int, kv_heads: c_int,
+        rope_dim: c_int, base: f32, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_compact(
+        buffers: *const c_void, count: c_int, start: c_int, path: u32, stream: *mut c_void,
+    ) -> c_int;
+}
+
+#[cfg(ferrence_tp_replay)]
+extern "C" {
+    pub fn fc_tp_replay(
+        table: *const c_void, count: c_int, m: c_int, nk: c_int, nv: c_int,
+        stride: c_int, stream: *mut c_void,
+    ) -> c_int;
 }
 
 extern "C" {
@@ -113,23 +154,27 @@ extern "C" {
         m: c_int, embd: c_int, hc: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    #[cfg(ferrence_tp)]
     pub fn fc_hc_combine_norm_f32(
         res_hc: *mut f32, block_out: *const f32, inject: *const f32,
         w_norm: *const f32, xn_out: *mut f32,
         m: c_int, embd: c_int, hc: c_int, eps: f32,
         stream: *mut c_void,
     ) -> c_int;
+    #[cfg(ferrence_tp)]
     pub fn fc_hc_combine_norm_fp8(
         res_hc: *mut f32, block_out: *const f32, inject: *const f32,
         w_norm: *const f32, qx_xn_fp8: *mut c_void,
         m: c_int, embd: c_int, hc: c_int, eps: f32,
         stream: *mut c_void,
     ) -> c_int;
+    #[cfg(ferrence_tp)]
     pub fn fc_hc_norm_fp8(
         res_hc: *const f32, w_norm: *const f32, qx_xn_fp8: *mut c_void,
         m: c_int, embd: c_int, hc: c_int, eps: f32,
         stream: *mut c_void,
     ) -> c_int;
+    #[cfg(ferrence_tp)]
     pub fn fc_blas_hc_mix_fp8(
         w_down_fp8: *const c_void, w_inject_bf16: *const c_void, w_up_fp8: *const c_void,
         qx_xn_fp8: *const c_void, inject_out: *mut f32, cur_out: *mut f32,
@@ -451,6 +496,11 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+}
+
+// Only the tensor-parallel backend loads this ABI.
+#[cfg(ferrence_tp)]
+extern "C" {
     pub fn fc_tp_init_comm(
         dev0: c_int, dev1: c_int, n_sites: c_int, max_n: c_int, max_pf_n: c_int,
         out: *mut FcTpComm,
@@ -495,12 +545,16 @@ extern "C" {
         count: c_int,
         vram_ctx: c_int,
     ) -> c_int;
+}
+
+extern "C" {
     pub fn fc_host_register_mapped(ptr: *mut c_void, bytes: usize) -> c_int;
     pub fn fc_host_get_device_pointer(out_dev: *mut *mut c_void, host_ptr: *mut c_void) -> c_int;
     pub fn fc_host_unregister(ptr: *mut c_void) -> c_int;
 
 }
 
+#[cfg(ferrence_tp)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FcTpComm {
@@ -515,6 +569,7 @@ pub struct FcTpComm {
     pub ev_pf: [*mut c_void; 2],
 }
 
+#[cfg(ferrence_tp)]
 impl Default for FcTpComm {
     fn default() -> Self {
         Self {
@@ -531,7 +586,7 @@ impl Default for FcTpComm {
 pub fn cuda_check(rc: c_int, ctx: &str) {
     if rc != 0 {
         let msg = unsafe { CStr::from_ptr(fc_last_error_string()) }.to_string_lossy();
-        panic!("CUDA error in {ctx}: rc={rc} ({msg})");
+        panic!("{BACKEND} error in {ctx}: rc={rc} ({msg})");
     }
 }
 
@@ -630,6 +685,7 @@ impl Drop for PinnedHostBuf {
     }
 }
 
+#[cfg(ferrence_tp)]
 extern "C" {
     pub fn fc_ple_dilated_conv_add_slots(
         res_hc: *mut f32, gated: *const f32, normed: *const f32, w_conv_f16: *const c_void,
@@ -656,6 +712,9 @@ extern "C" {
         out_ptr: *mut c_void, slot_pos: *const i32, slot_kv_base: *const i32,
         m: c_int, n_head: c_int, n_head_kv: c_int, kv_q8: c_int, out_q8_1: c_int, stream: *mut c_void,
     ) -> c_int;
+}
+
+extern "C" {
     pub fn fc_df_update_ctx_rows(
         dst_head: *mut c_void, src_head: *const c_void, dst_remap: *mut i32,
         dst_slots: *const i32, src_ids: *const i32,

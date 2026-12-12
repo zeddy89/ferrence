@@ -33,8 +33,32 @@ int fc_device_info(int dev, FerrenceDeviceInfo* out) {
 }
 
 int fc_set_device(int dev) { return (int)hipSetDevice(dev); }
+// Pipeline mode falls back to host staging when peer access is unavailable.
+int fc_enable_peer(int dev, int peer) {
+    hipError_t rc = hipSetDevice(dev);
+    if (rc != hipSuccess) return (int)rc;
+    int supported = 0;
+    rc = hipDeviceCanAccessPeer(&supported, dev, peer);
+    if (rc != hipSuccess) return (int)rc;
+    if (!supported) return (int)hipErrorPeerAccessUnsupported;
+    rc = hipDeviceEnablePeerAccess(peer, 0);
+    if (rc == hipErrorPeerAccessAlreadyEnabled) {
+        (void)hipGetLastError();
+        return 0;
+    }
+    return (int)rc;
+}
+
 int fc_malloc(void** ptr, size_t bytes) { return (int)hipMalloc(ptr, bytes); }
 int fc_free(void* ptr) { return (int)hipFree(ptr); }
+int fc_host_register_mapped(void* ptr, size_t bytes) {
+    return (int)hipHostRegister(ptr, bytes, hipHostRegisterMapped);
+}
+int fc_host_get_device_pointer(void** out_dev, void* host_ptr) {
+    return (int)hipHostGetDevicePointer(out_dev, host_ptr, 0);
+}
+int fc_host_unregister(void* ptr) { return (int)hipHostUnregister(ptr); }
+
 int fc_malloc_host(void** ptr, size_t bytes) { return (int)hipHostMalloc(ptr, bytes, hipHostMallocDefault); }
 int fc_free_host(void* ptr) { return (int)hipHostFree(ptr); }
 int fc_memcpy_h2d(void* dst, const void* src, size_t bytes) { return (int)hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice); }

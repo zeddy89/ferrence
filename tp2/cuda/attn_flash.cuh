@@ -153,11 +153,8 @@ static __device__ __forceinline__ void fc_unpack_i8x4_raw(uint32_t w, float* dst
 }
 
 static __device__ __forceinline__ int fc_dp4a_attn(int a, int b, int c) {
-#ifdef __HIP_PLATFORM_AMD__
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
+    // hip_compat.h maps this to the RDNA signed x signed dot4 intrinsic.
     return __dp4a(a, b, c);
-#endif
 }
 
 static __device__ __forceinline__ float fc_fast_expf(float x) {
@@ -175,8 +172,12 @@ static __device__ __forceinline__ int fc_attn_choose_decode_splits(int total_k) 
     return n_splits;
 }
 
+static __device__ __forceinline__ int fc_verify_splits(int total_k) {
+    return min((total_k + 31) >> 5, FC_ATTN_NS_MAX);
+}
+
 // ======================== Q8_0 KV STORE (RMSNorm + Partial IMRoPE + Q8_0 Pack) ========================
-template<bool USE_DPOS>
+template<bool USE_DPOS, bool TREE = false>
 __global__ void k_attn_prep_qk_store_kv_q8(
     const float* __restrict__ q_full,
     const float* __restrict__ k_in,
@@ -196,7 +197,9 @@ __global__ void k_attn_prep_qk_store_kv_q8(
     const int tok  = blockIdx.y;
     const int tid  = threadIdx.x;
     const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
-    const int pos  = pos_start + tok;
+    // Siblings occupy separate KV rows but share the same RoPE position.
+    const int slot = pos_start + tok;
+    const int pos = TREE ? pos_start + __popc(d_pos[1 + tok]) - 1 : slot;
     const int half_rot = rope_dim >> 1;
 
     __shared__ float s_buf[256];
@@ -245,8 +248,8 @@ __global__ void k_attn_prep_qk_store_kv_q8(
         const int lane = tid & 31;
         const float* k_src = k_in + ((size_t)tok * n_head_kv + kh) * head_dim;
         const float* v_src = v_in + ((size_t)tok * n_head_kv + kh) * head_dim;
-        FcKvRowQ8* k_dst = fc_kv_row_mut(k_cache_q8, (FcKvRowQ8*)sp.k_spill, sp.vram_ctx, pos, n_head_kv, kh, 1);
-        FcKvRowQ8* v_dst = fc_kv_row_mut(v_cache_q8, (FcKvRowQ8*)sp.v_spill, sp.vram_ctx, pos, n_head_kv, kh, 1);
+        FcKvRowQ8* k_dst = fc_kv_row_mut(k_cache_q8, (FcKvRowQ8*)sp.k_spill, sp.vram_ctx, slot, n_head_kv, kh, 1);
+        FcKvRowQ8* v_dst = fc_kv_row_mut(v_cache_q8, (FcKvRowQ8*)sp.v_spill, sp.vram_ctx, slot, n_head_kv, kh, 1);
 
         float ss = 0.0f;
         for (int i = tid; i < head_dim; i += blockDim.x) {
@@ -630,7 +633,8 @@ __global__ void k_attn_gqa_splitk_p2(
     int n_splits = n_splits_override;
     if (n_splits <= 0) {
         const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
-        n_splits = fc_attn_choose_decode_splits(pos_start + M);
+        n_splits = n_splits_override < 0 ? fc_verify_splits(pos_start + M)
+                                         : fc_attn_choose_decode_splits(pos_start + M);
     }
 
     float g_m = -FLT_MAX;
@@ -1037,9 +1041,17 @@ static inline int fc_launch_attn_decode_flash(
     const FcKvSpillArg sp = fc_kv_lookup_host(k_cache, v_cache);
     dim3 g1(n_head_kv, FC_ATTN_NS_MAX);
 #ifndef __HIP_PLATFORM_AMD__
-    if (M >= 4 && M <= 8) {
+    // Use the same Q precision for short and long verification blocks.
+    constexpr bool fixed_tiles = USE_DPOS && KV_Q8;
+    if (M >= (fixed_tiles ? 2 : 4) && M <= 8) {
         dim3 b_wmma(32, 4);
         switch (M) {
+            case 2:
+                k_attn_gqa_wmma_decode_p1<2, USE_DPOS, KV_Q8><<<g1, b_wmma, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp);
+                break;
+            case 3:
+                k_attn_gqa_wmma_decode_p1<3, USE_DPOS, KV_Q8><<<g1, b_wmma, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp);
+                break;
             case 4:
                 k_attn_gqa_wmma_decode_p1<4, USE_DPOS, KV_Q8><<<g1, b_wmma, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], pos_start, d_pos, n_head, n_head_kv, sp);
                 break;
@@ -1059,7 +1071,7 @@ static inline int fc_launch_attn_decode_flash(
         dim3 g2(n_head, M);
         k_attn_gqa_splitk_p2<USE_DPOS, OUT_Q8_1><<<g2, 32, 0, stream>>>(
             g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
-            gate, out_ptr, M, pos_start, d_pos, 0, n_head
+            gate, out_ptr, M, pos_start, d_pos, fixed_tiles ? -1 : 0, n_head
         );
         return (int)cudaGetLastError();
     }

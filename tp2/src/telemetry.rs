@@ -1,3 +1,4 @@
+use crate::expert_activity::{ExpertActivity, ExpertMap};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs;
@@ -97,6 +98,7 @@ pub struct DFlashSnapshot {
     pub total_rounds: u64,
     pub total_commits: u64,
     pub copy_draft_hits: u64,
+    pub copy_commits: u64,
     pub avg_accept: f64,
     pub last_draft_ms: f64,
     pub last_verify_ms: f64,
@@ -188,6 +190,7 @@ pub struct TelemetrySnapshot {
     pub hybrid: HybridTimingSnapshot,
     pub hex_tiers: Vec<u8>, // 640 entries: 0 = 4080 Hot VRAM, 1 = 8060S Cold APU, 2 = CPU/RAM
     pub hex_heat: Vec<u8>,  // 640 entries: 0..255 live recency glow
+    pub expert_map: Option<ExpertMap>,
     pub hardware: HardwareSnapshot,
     pub logs: Vec<LogEntry>,
     pub warn_count: usize,
@@ -235,6 +238,7 @@ pub struct TelemetryInner {
     pub hybrid: HybridTimingSnapshot,
     pub hex_tiers: [u8; HEX_COUNT],
     pub hex_heat: [u8; HEX_COUNT],
+    pub expert_activity: Option<ExpertActivity>,
     pub hardware: HardwareSnapshot,
     pub logs: VecDeque<LogEntry>,
     pub ticker_line: String,
@@ -367,6 +371,7 @@ impl TelemetryHandle {
                 total_rounds: 0,
                 total_commits: 0,
                 copy_draft_hits: 0,
+                copy_commits: 0,
                 avg_accept: 0.0,
                 last_draft_ms: 0.0,
                 last_verify_ms: 0.0,
@@ -375,6 +380,7 @@ impl TelemetryHandle {
             hybrid: hybrid.clone(),
             hex_tiers,
             hex_heat: [0; HEX_COUNT],
+            expert_activity: None,
             hardware: hw,
             logs,
             ticker_line: format!("{}  engine  {}", format_hms(), startup_msg),
@@ -512,6 +518,7 @@ impl TelemetryHandle {
             total_rounds: 0,
             total_commits: 0,
             copy_draft_hits: 0,
+            copy_commits: 0,
             avg_accept: 0.0,
             last_draft_ms: 0.0,
             last_verify_ms: 0.0,
@@ -532,6 +539,7 @@ impl TelemetryHandle {
         g.hybrid = hybrid.clone();
         g.hex_tiers = hex_tiers;
         g.hex_heat = [0; HEX_COUNT];
+        g.expert_activity = None;
         let title = format!("Loaded {}", g.model_name);
         let detail = format!("{regime} · {split_note} · DFlash2={} · KV={}", if dflash_enabled { "ON" } else { "OFF" }, g.kv_quant);
         g.event_seq += 1;
@@ -570,6 +578,7 @@ impl TelemetryHandle {
         g.hybrid.hot_hit_pct = 0.0;
         g.hybrid.cold_hit_pct = 0.0;
         g.hex_heat = [0; HEX_COUNT];
+        g.expert_activity = None;
         g.loading_started_at = None;
         g.status_detail = "Unloaded · GPU VRAM released".into();
         g.event_seq += 1;
@@ -629,6 +638,7 @@ impl TelemetryHandle {
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
         let g = self.inner.lock().unwrap();
+        let expert_map = g.expert_activity.as_ref().map(|a| a.snapshot(Instant::now()));
         let avg_decode_tps = if g.time_generating_s > 0.01 {
             g.tokens_written as f64 / g.time_generating_s
         } else {
@@ -682,7 +692,8 @@ impl TelemetryHandle {
             dflash: g.dflash.clone(),
             hybrid: g.hybrid.clone(),
             hex_tiers: g.hex_tiers.to_vec(),
-            hex_heat: g.hex_heat.to_vec(),
+            hex_heat: expert_map.as_ref().map_or_else(|| g.hex_heat.to_vec(), |m| m.grouped(HEX_COUNT)),
+            expert_map,
             hardware: g.hardware.clone(),
             logs: g.logs.iter().cloned().collect(),
             warn_count,
@@ -779,7 +790,7 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                     let util_pct: f64 = cols[6].parse().unwrap_or(0.0);
                     let gen = cols[7];
                     let width = cols[8];
-                    let driver = format!("NVIDIA {} · CUDA 13.5", cols[9]);
+                    let driver = format!("NVIDIA {}", cols[9]);
                     let link = if gen == "4" && width == "4" {
                         "TB5 · Gen4 x4".into()
                     } else {
@@ -873,7 +884,7 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                 }
             }
 
-            let is_apu = pci_id == "0x1586" || (vram_t > 0 && vram_t <= 8 * 1024 * 1024 * 1024 && gtt_t >= 32 * 1024 * 1024 * 1024);
+            let is_apu = matches!(pci_id.as_str(), "0x1586" | "0x164e") || (vram_t > 0 && vram_t <= 8 * 1024 * 1024 * 1024 && gtt_t >= 32 * 1024 * 1024 * 1024);
             let (name, short_name, arch, link, default_cap) = match pci_id.as_str() {
                 "0x1586" => ("Radeon 8060S (gfx1151)".into(), "8060S".into(), "RDNA 3.5", "Unified LPDDR5X · 233 GB/s".into(), 120.0),
                 "0x7551" => ("Radeon AI PRO R9700 (gfx1201)".into(), "R9700".into(), "RDNA 4", "GDDR6 · 576 GB/s".into(), 300.0),
