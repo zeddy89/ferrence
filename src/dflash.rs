@@ -1355,6 +1355,10 @@ mod copy_draft_tests {
 
 }
 
+#[cfg(all(test, strix_halo))]
+#[path = "strix_coverage.rs"]
+mod coverage;
+
 #[cfg(test)]
 mod draft_layout_tests {
     use super::needs_draft_rows;

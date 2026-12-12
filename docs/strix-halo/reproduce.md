@@ -212,6 +212,20 @@ cmp "$out/wide-0.ref" "$out/wide-1.ref"
 
 The long replay uses 3,072-token batches and contexts through 36,947. It crosses the drafter ring and hierarchical selection thresholds. The wide test alternates 16 and 8 rows across six prompts. It grows prefill scratch after graph capture, then returns to the starting length. `STRIX_EAGER=1` disables target graphs in the replay while keeping the drafter graph.
 
+### Draft candidate coverage
+
+Run the test on the candidate after defining `run_test` and exporting the example and draft paths above. It reads candidate IDs back to the CPU every round, so use [these observations](experiments.md#how-much-could-a-different-dflash2-policy-recover) only for coverage. Each output line gives a case name, start count, actual committed tokens, tokens covered by seven proposals, tokens possible with ideal ranking, first mismatches missing from the 16 candidates and the subset beyond the shortlist.
+
+```bash
+for quant in Q4 Q5 Q8
+do
+    export STRIX_MODEL="${!quant}"
+    run_test perf dflash::coverage::candidate_coverage | tee "$out/$quant-coverage.log"
+    awk '/^COVERAGE / {n+=$3; a+=$4; b+=$5; c+=$6; d+=$7; e+=$8; cases++}
+         END {if (cases!=16 || !n) exit 1; print n,a/n,b/n,c/n,d,e}' "$out/$quant-coverage.log"
+done
+```
+
 ### Repeated continuation scores
 
 The second set uses two cuts from each of the 21 Rust and Markdown files selected in the base revision. The SHA-256 of the 42-line input here was `7473b89035035c3729df68821b8982cc6b5f8ca617a129a4a42fff221a4d782b`. Use the same file on both sides. The comparator checks names, token positions and supplied tokens. It does not record the input prefixes.

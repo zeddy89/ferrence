@@ -67,6 +67,20 @@ Reviewed the NVIDIA TP2 recurrent replay (`fe0079c`), ring-bounded injection (`2
 | Use prompt alignment after systematic edits | Q8 warm, unchanged 23-line edit hash, 135.94 to 176.89 tokens/s, 5.18 to 6.88 commits per round. Revision produced all 24 requested lines in both runs but changed the explanation | Bound the number of bigram anchors and recent tokens. Check every proposed token with the original target. |
 | Widen copy verification to 16 | Unrestricted widening hurt two Q5 edits, 203 to 142 and 154 to 83 tokens/s. Guarded widening with aligned prompt matches recovered 222 and 191 tokens/s in a later comparison | Leave `FERRENCE_COPY_M16=1` opt-in. Check position, room, match strength, previous acceptance and workspace generation. |
 
+## How much could a different DFlash2 policy recover?
+
+A separate GPU diagnostic measures how often the drafter already considered the correct continuation. It uses the 16 [raw prompt prefixes](../../scripts/strix-quality.jsonl), greedy generation up to 256 tokens, a 98,304-token shortlist, the static timing table and automatic width at gamma 1.15. It disables copy drafting. See the [commands](reproduce.md#draft-candidate-coverage).
+
+For every round with at least eight generated tokens left on its actual trajectory, keep the starting point fixed and compare three counts. **Observed** is the actual number committed. **Seven proposals** uses the longest prefix of the existing seven proposals that matches the continuation, plus one token from the target. **Perfect ranking** lets an oracle select any of the 16 candidates per position, up to the first missing target, again counting one target token. All three columns are means per eligible start.
+
+| Target | Starts | Observed | Seven proposals | Perfect ranking | First mismatch missing from top 16 | Of those, beyond shortlist |
+|---|---:|---:|---:|---:|---:|---:|
+| Q4 | 1,644 | 2.032 | 2.095 | 3.433 | 709 | 61 |
+| Q5 | 1,657 | 2.042 | 2.093 | 3.466 | 675 | 65 |
+| Q8 | 1,667 | 2.034 | 2.078 | 3.415 | 709 | 82 |
+
+On this tape, verifying every proposal could recover just 261 additional tokens across 4,968 starts, before paying for larger batches. Of 2,093 first misses absent from the candidate set, 1,885 were **inside** the shortlist. Extending the shortlist alone would still leave those tokens competing for a top-16 slot. Improving prediction and ranking early in a round looks more promising. Changing a decision in live serving can move the next starting point and change the text. These counts use hindsight and cannot predict a live speedup.
+
 ## Unified memory and runtime
 
 Cold PLE tests used the same executable, static timing table and fresh XFS reflinks of the two GGUF shards for each process. Each run included one warm-up, Python, dialogue and a 9,100-token request with a 384-token output limit. All 12 paired output hashes and verification histograms matched including warm-ups. Each quant had one pair, with prefetch first for Q4 and second for Q5 and Q8.
