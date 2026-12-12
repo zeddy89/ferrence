@@ -29,9 +29,8 @@ Both binaries embed the dashboard at build time. Rebuild after editing the web f
 The optional regression test uses synthetic metrics in headless Chrome. It intercepts all requests, including model actions. Run from the repository root with Node.js 20 or newer and Chrome installed. Set `CHROME` to a custom executable path if needed.
 
 ```bash
-test_dir="$(mktemp -d)"
-npm install --prefix "$test_dir" --ignore-scripts --no-save playwright-core@1.65.2
-NODE_PATH="$test_dir/node_modules" node scripts/test_dashboard.cjs --timings
+npm ci --prefix scripts --ignore-scripts
+node scripts/test_dashboard.cjs --timings
 ```
 
 Omit `--timings` for the shorter functional checks. The timing run measures animation callbacks, displayed value changes and frame intervals with the Requests and Experts tabs open at desktop and mobile widths. Metrics arrive about every 250 ms during activity and every 600 ms at idle. The browser interpolates between samples using `requestAnimationFrame` and honors reduced-motion preferences. Actual frame rate depends on the client and display. Rounded values can stay unchanged for several frames.
