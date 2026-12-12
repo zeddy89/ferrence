@@ -3,6 +3,7 @@
 #include "ferrence_cuda.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -91,9 +92,42 @@ int main() {
                 }
             }
         }
+        // The target sampler retains 16 per strided partition, then
+        // applies the existing CPU sampling policy to those 512 entries.
+        std::fill_n(x.begin(), n, -FLT_MAX);
+        if (n >= 131072) {
+            for (int j = 0; j < k; ++j) x[n + 7 + j * 8192] = 100.f;
+        }
+        check(hipMemcpy(logits, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+        check(fc_topk_candidates_batch_f32(logits, scores, parts, rows, n, nullptr));
+        result.resize(rows * 512);
+        vals.resize(rows * 512);
+        check(hipMemcpy(result.data(), parts, result.size() * sizeof(int), hipMemcpyDeviceToHost));
+        check(hipMemcpy(vals.data(), scores, vals.size() * sizeof(float), hipMemcpyDeviceToHost));
+        for (int r = 0; r < rows; ++r) {
+            const float* row = x.data() + r * n;
+            std::vector<int> buckets[32];
+            for (int i = 0; i < n; ++i) buckets[(i / 32) % 32].push_back(i);
+            for (int b = 0; b < 32; ++b) {
+                auto& bucket = buckets[b];
+                int size = std::min(k, (int)bucket.size());
+                std::partial_sort(bucket.begin(), bucket.begin() + size, bucket.end(), [&](int a, int c) {
+                    return row[a] > row[c] || (row[a] == row[c] && a < c);
+                });
+                for (int j = 0; j < k; ++j) {
+                    const int i = (r * 32 + b) * k + j;
+                    const int want = j < size ? bucket[j] : -1;
+                    if (result[i] != want || vals[i] != (want < 0 ? -FLT_MAX : row[want])) {
+                        std::fprintf(stderr, "Sampler mismatch vocab=%d row=%d part=%d rank=%d\n",
+                                     n, r, b, j);
+                        return 1;
+                    }
+                }
+            }
+        }
     }
     for (auto p : {logits, gate, scores, values}) check(hipFree(p));
     for (auto p : {meta, parts, ids, draft}) check(hipFree(p));
     check(hipFree(weights));
-    std::puts("All DFlash2 top-16 tests passed");
+    std::puts("All DFlash2 and sampler top-16 tests passed");
 }

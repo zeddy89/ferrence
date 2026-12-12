@@ -4,6 +4,9 @@
 #include "attn_flash.cuh"
 #include "qsa_ops.cuh"
 #include "topk_sample.cuh"
+#if defined(FC_STRIX_HALO)
+#include "strix_top16.cuh"
+#endif
 #include "attn_wmma.cuh"
 
 // ======================== EMBEDDING LOOKUP ========================
@@ -1942,6 +1945,14 @@ int fc_argmax_f32(const float* logits, int32_t* out_idx, int n_vocab, void* stre
 
 int fc_topk_candidates_batch_f32(const float* logits, float* out_vals, int32_t* out_ids, int M, int n_vocab, void* stream) {
     dim3 grid(FC_TOPK_BLOCKS, M);
+#if defined(FC_STRIX_HALO)
+    static_assert(FC_TOPK_BLOCKS == 32 && FC_TOPK_PER_BLK == 16);
+    if (n_vocab <= 32 * 256 * 32) {
+        k_strix_top16_parts<32, true><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            logits, out_ids, out_vals, n_vocab);
+        return (int)cudaGetLastError();
+    }
+#endif
     k_topk16_strided_f32<<<grid, 256, 0, (cudaStream_t)stream>>>(logits, out_vals, out_ids, n_vocab);
     return (int)cudaGetLastError();
 }
