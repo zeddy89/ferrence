@@ -34,8 +34,7 @@ Override target architectures with `HIP_ARCH=<arch>` (for `hip`), `HIP_HOT_ARCH=
 
 ```bash
 CARGO_TARGET_DIR=target-hip cargo test --no-default-features --features hip -- \
-  --skip test_qsa_indexer_and_sparse_attn_e2e \
-  --skip test_hip_moe_q8_0_and_bf16_e2e
+  --skip engine::qsa_tests --skip engine::hip_moe_tests --skip engine::strix::tests
 ```
 
 ### Full GPU / kernel regression tests (stop running server first)

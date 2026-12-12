@@ -13,13 +13,19 @@
 #include <stdint.h>
 
 static constexpr int FC_QSA_RING_SLOTS = 32; // >= 4 + max_verify_m (16) -> zero rollback copy needed!
-static constexpr int FC_QSA_Q_TILE = 16;     // 16 queries share one coalesced pass over idx_k_cache
+static constexpr int FC_QSA_Q_TILE = 16;     // minimum number of score rows available in scratch
 static constexpr int FC_QSA_DECODE_SPLITS = 32;
 
 static __device__ __forceinline__ float fc_bf16_to_f32(uint16_t b) {
     uint32_t u = ((uint32_t)b) << 16;
     return __uint_as_float(u);
 }
+
+#if defined(FC_STRIX_HALO)
+#include "../hip/qsa_select.cuh"
+#include "../hip/qsa_tiles.cuh"
+#endif
+
 
 static __device__ __forceinline__ uint16_t fc_f32_to_bf16_rn(float f) {
     uint32_t u = __float_as_uint(f);
@@ -335,6 +341,21 @@ __global__ void k_qsa_select_top512(
 
     const float* sc_row = scores_in + (size_t)qi * score_stride;
 
+#if defined(FC_STRIX_HALO)
+    if (top_k_blocks == 512 && (USE_DPOS ? M_total <= 8 : batch_max_complete <= (1 << 24))) {
+        const int parts = fc_qsa_parts(N, USE_DPOS ? M_total : 0);
+        if (parts > 1) {
+            const size_t offset = USE_DPOS ? (size_t)M_total * score_stride : batch_max_complete;
+            const float* aux = sc_row + offset;
+            __shared__ int indices[512];
+            fc_qsa_select_wave32(aux, indices, parts * 512, 512);
+            __syncthreads();
+            for (int j = tid; j < 512; j += 256) dst[j] = (int)aux[parts * 512 + indices[j]];
+            return;
+        }
+    }
+    fc_qsa_select_wave32(sc_row, dst, N, top_k_blocks);
+#else
     __shared__ uint32_t s_hist[256];
     __shared__ int s_scan[256];
     __shared__ int s_scan2[256];
@@ -428,6 +449,7 @@ __global__ void k_qsa_select_top512(
         }
         __syncthreads();
     }
+#endif
 }
 
 // ======================== 4. SPARSE TOP-K SPLIT-K / DIRECT GQA FLASHATTENTION ========================
@@ -506,6 +528,12 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
     const int s_end   = (s_start + b_per_split < top_k_blocks) ? (s_start + b_per_split) : top_k_blocks;
 
     // 1. Selected 4-token blocks (2 blocks = 8 KV rows per cooperative LDS load)
+#if defined(FC_STRIX_HALO)
+    if constexpr (KV_Q8) {
+        fc_strix_qsa_tiles(q_reg, kc_q8, vc_q8, sel, s_start, s_end, pos,
+                           n_head_kv, kv_h, sp, valid_h, acc, m_max, l_sum);
+    } else
+#endif
     for (int sb = s_start; sb < s_end; sb += 2) {
         const int blk_idx = sb + (wid >> 2);
         const int sub_tok = wid & 3;
@@ -608,7 +636,11 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
                     fc_unpack_f16x2(v4.z, vf + 4); fc_unpack_f16x2(v4.w, vf + 6);
                 } else {
                     const uint4 kv4 = s_k_f16[r][lane];
+#if defined(FC_STRIX_HALO)
+                    const float kd = 1.f;
+#else
                     const float kd = s_kd[r][lane >> 2];
+#endif
                     const float vd = s_vd[r][lane >> 2];
                     fc_unpack_i8x4(kv4.x, kd, kf); fc_unpack_i8x4(kv4.y, kd, kf + 4);
                     fc_unpack_i8x4(kv4.z, vd, vf); fc_unpack_i8x4(kv4.w, vd, vf + 4);
@@ -617,6 +649,11 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
                           + q_reg[2] * kf[2] + q_reg[3] * kf[3]
                           + q_reg[4] * kf[4] + q_reg[5] * kf[5]
                           + q_reg[6] * kf[6] + q_reg[7] * kf[7];
+#if defined(FC_STRIX_HALO)
+                if constexpr (KV_Q8) {
+                    dot = fc_strix_tail_dot(q_reg, kf) * s_kd[r][lane >> 2];
+                }
+#endif
                 const float score   = fc_warp_sum(dot);
                 const float new_max = fmaxf(m_max, score);
                 const float alpha   = (l_sum == 0.0f) ? 0.0f : expf(m_max - new_max);
@@ -715,7 +752,12 @@ static inline int fc_launch_attn_qsa_dpos(
         case 6: k_attn_gqa_splitk_p1<6, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
         case 7: k_attn_gqa_splitk_p1<7, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
         case 8: k_attn_gqa_splitk_p1<8, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
-        case 16: k_attn_gqa_splitk_p1<16, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 16:
+            g_dense.z = 4;
+            k_attn_gqa_splitk_p1<4, true, KV_Q8, 16><<<g_dense, b1, 0, stream>>>(
+                q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
+                0, d_pos, n_head, n_head_kv, sp, top_k_blocks);
+            break;
     }
     // 2. Long-context sparse kernel (immediate exit when (d_pos[0] + M) / 4 <= top_k_blocks)
     dim3 g_sparse(n_head_kv * g_blocks, FC_QSA_DECODE_SPLITS, M);
@@ -844,10 +886,27 @@ int fc_qsa_score_and_select(
     cudaStream_t s = (cudaStream_t)stream;
     if (d_pos != nullptr) {
         if (M > FC_QSA_Q_TILE) return -1;
+#if defined(FC_STRIX_HALO)
+        if (M <= 2) {
+            k_strix_qsa_scores<2, 4><<<256, dim3(32, 4), 0, s>>>(
+                idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
+        } else if (M <= 4) {
+            k_strix_qsa_scores<4, 4><<<256, dim3(32, 4), 0, s>>>(
+                idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
+        } else {
+            k_strix_qsa_scores<8, 1><<<dim3(512, (M + 7) / 8), dim3(32, 1), 0, s>>>(
+                idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
+        }
+        if (M <= 8 && top_k_blocks == 512 && score_stride >= 8192) {
+            k_strix_qsa_parts<<<dim3(M > 4 ? 16 : 32, M), 256, 0, s>>>(
+                scores_scratch, M, d_pos, 0, score_stride, (size_t)M * score_stride);
+        }
+#else
         k_qsa_score_blocks<true><<<128, 256, 0, s>>>(
             idx_q_bf16, idx_k_cache, scores_scratch,
             M, 0, M, 0, d_pos, score_stride, top_k_blocks
         );
+#endif
         k_qsa_select_top512<true><<<M, 256, 0, s>>>(
             scores_scratch, selected_out,
             M, 0, 0, d_pos, score_stride, top_k_blocks
@@ -858,8 +917,35 @@ int fc_qsa_score_and_select(
     const int max_complete = (pos_start + M) >> 2;
     if (max_complete <= top_k_blocks) return 0; // short context: dense attention, zero work!
 
-    for (int q0 = 0; q0 < M; q0 += FC_QSA_Q_TILE) {
-        const int q_cnt = (q0 + FC_QSA_Q_TILE <= M) ? FC_QSA_Q_TILE : (M - q0);
+    int group = FC_QSA_Q_TILE;
+#if defined(FC_STRIX_HALO)
+    // The API provides 16 * score_stride floats. Static positions let us
+    // pack rows down to the active context without increasing that bound.
+    if (score_stride < max_complete) return -1;
+    // After splitting the scan, 40 merges per group on the 8060S
+    // beat both a narrower group and filling the scratch with 128 rows.
+    // Align the start of each long score row to a 256-byte boundary.
+    const int parts = top_k_blocks == 512 ? fc_qsa_parts(max_complete, 0) : 1;
+    const int pitch = parts > 1 ? ((max_complete + parts * 1024 + 63) & ~63) : max_complete;
+    const size_t rows = (size_t)FC_QSA_Q_TILE * score_stride / pitch;
+    const size_t limit = parts > 1 ? 40 : 128;
+    group = (int)(rows < limit ? rows : limit) & ~3;
+    score_stride = pitch;
+#endif
+    for (int q0 = 0; q0 < M; q0 += group) {
+        const int q_cnt = (q0 + group <= M) ? group : (M - q0);
+#if defined(FC_STRIX_HALO)
+        // At maximum context the scratch holds fewer query rows.
+        // Increase the number of waves scanning keys to compensate.
+        const int waves = q_cnt <= 16 ? 512 : (q_cnt <= 32 ? 256 : 128);
+        k_strix_qsa_scores<8, 1><<<dim3(waves, (q_cnt + 7) / 8), dim3(32, 1), 0, s>>>(
+            idx_q_bf16, idx_k_cache, scores_scratch, q0, q_cnt,
+            pos_start, nullptr, score_stride, top_k_blocks);
+        if (parts > 1) {
+            k_strix_qsa_parts<<<dim3(parts, q_cnt), 256, 0, s>>>(
+                scores_scratch, 0, nullptr, pos_start + q0, score_stride, max_complete);
+        }
+#else
         const int tile_max_c = (pos_start + q0 + q_cnt) >> 2;
         int n_cta = (tile_max_c + 7) >> 3;
         if (n_cta < 1) n_cta = 1;
@@ -868,6 +954,7 @@ int fc_qsa_score_and_select(
             idx_q_bf16, idx_k_cache, scores_scratch,
             M, q0, q_cnt, pos_start, nullptr, score_stride, top_k_blocks
         );
+#endif
         k_qsa_select_top512<false><<<q_cnt, 256, 0, s>>>(
             scores_scratch, selected_out,
             M, q0, pos_start, nullptr, score_stride, top_k_blocks

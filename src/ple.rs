@@ -110,6 +110,50 @@ pub fn dequant_q8_0_row(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+// Optional on UMA hosts with enough room for both the mapped PLE table
+// and the device weights. These pages remain reclaimable by the kernel.
+#[cfg(all(strix_halo, target_os = "linux"))]
+pub fn warm_while_loading<T>(gguf: &GgufModel, load: impl FnOnce() -> T) -> T {
+    if std::env::var("FERRENCE_PREFETCH_PLE").as_deref() != Ok("1") {
+        return load();
+    }
+    let Some(info) = gguf.tensors.get("per_layer_token_embd.weight") else {
+        return load();
+    };
+    let file = &gguf.mmaps[info.shard_idx];
+    if info.data_offset > file.len() || info.nbytes > file.len() - info.data_offset {
+        return load();
+    }
+    std::thread::scope(|scope| {
+        let job = std::thread::Builder::new()
+            .name("ple-prefetch".into())
+            .spawn_scoped(scope, || {
+                let start = std::time::Instant::now();
+                let block = 64 * 1024 * 1024;
+                for offset in (0..info.nbytes).step_by(block) {
+                    let len = block.min(info.nbytes - offset);
+                    if let Err(err) = file.advise_range(
+                        memmap2::Advice::PopulateRead,
+                        info.data_offset + offset,
+                        len,
+                    ) {
+                        eprintln!("[PLE] Prefetch unavailable ({err}), using demand paging");
+                        return;
+                    }
+                }
+                eprintln!(
+                    "[PLE] Prefetched {:.2} GiB in {:.2}s",
+                    info.nbytes as f64 / 1073741824.0,
+                    start.elapsed().as_secs_f64()
+                );
+            });
+        if let Err(err) = job {
+            eprintln!("[PLE] Cannot start prefetch ({err}), using demand paging");
+        }
+        load()
+    })
+}
+
 /// Compute PLE n-gram row indices and gather [n_tokens, ple_n_heads * ple_head_dim] FP32 from mmap'd table.
 /// Matches llama.cpp `llm_graph_input_qwen4exp_ple::set_input` bit-for-bit.
 pub fn gather_ple_embeddings(

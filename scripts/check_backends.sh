@@ -61,7 +61,8 @@ check_backend() (
     if [[ "$manifest" == Cargo.toml ]]; then
         # These suites allocate device buffers or execute kernels. They still
         # have to compile and link above, even on a runner with no GPU.
-        cargo test "${args[@]}" -- --skip engine::hip_moe_tests --skip engine::qsa_tests --skip hybrid::tests
+        cargo test "${args[@]}" -- --skip engine::hip_moe_tests --skip engine::qsa_tests \
+            --skip engine::strix::tests --skip hybrid::tests
         if [[ "$feature" == *hybrid ]]; then
             # The allocator test is the one hybrid test with no device buffers.
             cargo test "${args[@]}" -- --exact hybrid::tests::test_variable_layer_nhot_equalizes_and_respects_budget

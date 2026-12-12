@@ -267,6 +267,10 @@ impl Utf8StreamDecoder {
         out
     }
 
+    pub fn discard_pending(&mut self) {
+        self.pending.clear();
+    }
+
     /// Flush any leftover incomplete UTF-8 bytes at end-of-stream.
     pub fn finish(&mut self) -> String {
         if self.pending.is_empty() {

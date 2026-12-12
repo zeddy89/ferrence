@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
-#[command(name = "ferrence", about = "Qwen4 inference with CUDA or ROCm HIP")]
+#[command(name = "ferrence", version, about = "Qwen4 inference with CUDA or ROCm HIP")]
 struct Args {
     /// Path to shard 1 GGUF (auto-discovers sibling shards)
     #[arg(long)]
@@ -125,7 +125,8 @@ fn main() -> Result<()> {
     anyhow::ensure!(args.tp == 1 && !args.test_slots && !args.tp_bf16,
         "The HIP backend supports --tp 1. Tensor parallelism requires a collective transport. For dual AMD use the root crate with --features hip-hybrid.");
     let n = unsafe { ffi::fc_device_count() };
-    println!("Ferrence v0.1.0 — {n} {} device(s)", ffi::BACKEND);
+    let version = env!("CARGO_PKG_VERSION");
+    println!("Ferrence v{version} — {n} {} device(s)", ffi::BACKEND);
     for dev in 0..n {
         let mut info = ffi::FerrenceDeviceInfo {
             device_id: 0, name: [0; 128], sm_major: 0, sm_minor: 0,

@@ -4,6 +4,9 @@
 #include "attn_flash.cuh"
 #include "qsa_ops.cuh"
 #include "topk_sample.cuh"
+#if defined(FC_STRIX_HALO)
+#include "strix_top16.cuh"
+#endif
 #include "attn_wmma.cuh"
 
 // ======================== EMBEDDING LOOKUP ========================
@@ -376,14 +379,19 @@ __global__ void k_gdn_conv_silu_io(
 }
 
 // Fused Step 1a+1b: Conv1D + SiLU + in-place Q/K L2-norm (head_dim=128 -> 2 heads per 256-thread CTA!)
+template<bool Tiled = false>
 __global__ void k_gdn_conv_silu_l2_128_io(
     const float* __restrict__ qkv_z,
     const float* __restrict__ conv_w,
-    const float* __restrict__ conv_state_in,
-    float* __restrict__ conv_state_out,
+    const float* conv_state_in,
+    float* conv_state_out,
     float* __restrict__ qkv_out,
     int M, int qkv_dim, int total_qkvz_dim, int qk_dim, float eps
 ) {
+    // Four taps only need three raw inputs from the preceding tile.
+    // Long prompts can run these tiles in parallel across workgroups.
+    const int begin = Tiled ? blockIdx.y * 4 : 0;
+    const int end = Tiled ? min(begin + 4, M) : M;
     const int ch = blockIdx.x * 256 + threadIdx.x;
     const int h_local = threadIdx.x >> 7;
     const int w_in_h  = (threadIdx.x >> 5) & 3;
@@ -399,11 +407,18 @@ __global__ void k_gdn_conv_silu_l2_128_io(
         w1 = conv_w[ch * 4 + 1];
         w2 = conv_w[ch * 4 + 2];
         w3 = conv_w[ch * 4 + 3];
-        const float* st_in = conv_state_in + (size_t)ch * 3;
-        s0 = st_in[0]; s1 = st_in[1]; s2 = st_in[2];
+        if (begin == 0) {
+            const float* st_in = conv_state_in + (size_t)ch * 3;
+            s0 = st_in[0]; s1 = st_in[1]; s2 = st_in[2];
+        } else {
+            const float* prev = qkv_z + (size_t)(begin - 3) * total_qkvz_dim + ch;
+            s0 = prev[0];
+            s1 = prev[total_qkvz_dim];
+            s2 = prev[2 * total_qkvz_dim];
+        }
     }
 
-    for (int t = 0; t < M; ++t) {
+    for (int t = begin; t < end; ++t) {
         float v = 0.0f;
         if (ch < qkv_dim) {
             float x = qkv_z[(size_t)t * total_qkvz_dim + ch];
@@ -420,12 +435,27 @@ __global__ void k_gdn_conv_silu_l2_128_io(
             __syncthreads();
         }
         if (ch < qkv_dim) {
-            qkv_out[(size_t)t * qkv_dim + ch] = v;
+            // Interleave each group of four rows in Q and K so lane i
+            // loads i, i+8, i+16 and i+24 in one aligned transaction.
+            int dst = ch;
+            if constexpr (Tiled) {
+                if (is_qk) dst = (ch & ~31) + (lane & 7) * 4 + (lane >> 3);
+            }
+            qkv_out[(size_t)t * qkv_dim + dst] = v;
         }
     }
-    if (ch < qkv_dim) {
+    // State can alias. Only the thread which read the initial history
+    // may advance it, even if the tail workgroup finishes first.
+    if (begin == 0 && ch < qkv_dim) {
         float* st_out = conv_state_out + (size_t)ch * 3;
-        st_out[0] = s0; st_out[1] = s1; st_out[2] = s2;
+        if constexpr (Tiled) {
+            const float* tail = qkv_z + (size_t)(M - 3) * total_qkvz_dim + ch;
+            st_out[0] = tail[0];
+            st_out[1] = tail[total_qkvz_dim];
+            st_out[2] = tail[2 * total_qkvz_dim];
+        } else {
+            st_out[0] = s0; st_out[1] = s1; st_out[2] = s2;
+        }
     }
 }
 
@@ -477,12 +507,13 @@ __global__ void k_gdn_beta_alpha(
 // Each warp owns 4 columns (cols_per_warp=4, lanes_per_col=8, rows_per_lane=16).
 // 4 warps/CTA -> 16 cols/CTA -> 8 CTAs per head -> 32 * 8 = 256 CTAs total!
 // Grid: (n_v_heads=32, 8), Block: (32, 4)
+template<bool Packed = false>
 __global__ void k_gdn_recurrence_128_io(
     const float* __restrict__ qkv_conv, // [M, 8192]
     const float* __restrict__ gate,     // [M, 32]
     const float* __restrict__ beta,     // [M, 32]
-    const float* __restrict__ state_in, // [32, 128 (col), 128 (row)]
-    float* __restrict__ state_out,      // [32, 128 (col), 128 (row)] (may alias state_in)
+    const float* state_in, // [32, 128 (col), 128 (row)]
+    float* state_out,      // [32, 128 (col), 128 (row)] (may alias state_in)
     float* __restrict__ out,            // [M, 32, 128]
     int M, int n_k_heads, int n_v_heads
 ) {
@@ -499,7 +530,6 @@ __global__ void k_gdn_recurrence_128_io(
     const int col = (blockIdx.y * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
 
     const float* st_in_col = state_in + ((size_t)h * S_v + col) * S_v;
-    float* st_out_col = state_out + ((size_t)h * S_v + col) * S_v;
     float s_shard[rows_per_lane];
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
@@ -521,12 +551,24 @@ __global__ void k_gdn_recurrence_128_io(
 
         float k_reg[rows_per_lane];
         float q_reg[rows_per_lane];
+        if constexpr (Packed) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r += 4) {
+                const int i = r * lanes_per_col + lane_in_col * 4;
+                const float4 k = *(const float4*)(k_t + i);
+                const float4 q = *(const float4*)(q_t + i);
+                __builtin_memcpy(k_reg + r, &k, 16);
+                __builtin_memcpy(q_reg + r, &q, 16);
+            }
+        }
         float kv_shard = 0.0f;
 #pragma unroll
         for (int r = 0; r < rows_per_lane; ++r) {
-            const int i = r * lanes_per_col + lane_in_col;
-            k_reg[r] = k_t[i];
-            q_reg[r] = q_t[i];
+            if constexpr (!Packed) {
+                const int i = r * lanes_per_col + lane_in_col;
+                k_reg[r] = k_t[i];
+                q_reg[r] = q_t[i];
+            }
             kv_shard += s_shard[r] * k_reg[r];
         }
         // reduce within 8-lane segment
@@ -539,7 +581,11 @@ __global__ void k_gdn_recurrence_128_io(
         float attn_partial = 0.0f;
 #pragma unroll
         for (int r = 0; r < rows_per_lane; ++r) {
-            s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
+            if constexpr (Packed) {
+                s_shard[r] = fmaf(g_val, s_shard[r], k_reg[r] * delta_col);
+            } else {
+                s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
+            }
             attn_partial += s_shard[r] * q_reg[r];
         }
 #pragma unroll
@@ -551,11 +597,103 @@ __global__ void k_gdn_recurrence_128_io(
         }
     }
 
+#if defined(FC_STRIX_HALO)
+    // The single-user verifier replays precisely the committed prefix.
+    if (!state_out) return;
+#endif
+    float* st_out_col = state_out + ((size_t)h * S_v + col) * S_v;
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
         st_out_col[r * lanes_per_col + lane_in_col] = s_shard[r];
     }
 }
+
+#if defined(FC_STRIX_HALO)
+// Keep the transient packed Q,K layout private to these two launches.
+// Decode, verify, replay and the ordinary kernel APIs use row-major data.
+extern "C" int fc_strix_gdn_prefill(
+    const float* qkv_z, const float* weights, float* history, float* scratch,
+    const float* gate, const float* beta, float* state, float* out,
+    int m, int nk, int nv, int stride, float eps, void* stream
+) {
+    const int dim = (2 * nk + nv) * 128;
+    if (m < 4 || nk <= 0 || nv <= 0 || stride < dim) return (int)hipErrorInvalidValue;
+    const auto s = (cudaStream_t)stream;
+    const dim3 grid((dim + 255) / 256, (m + 3) / 4);
+    k_gdn_conv_silu_l2_128_io<true><<<grid, 256, 0, s>>>(
+        qkv_z, weights, history, history, scratch, m, dim, stride, nk * 256, eps);
+    k_gdn_recurrence_128_io<true><<<dim3(nv, 8), dim3(32, 4), 0, s>>>(
+        scratch, gate, beta, state, state, out, m, nk, nv);
+    return (int)cudaGetLastError();
+}
+
+// Matches ReplayLayer in src/engine/strix.rs. All addresses remain stable
+// for the life of the verifier, including across checkpoint restores.
+struct FcReplayLayer {
+    float* state;
+    float* conv;
+    const float* raw;
+    const float* qkv;
+    const float* gate;
+    const float* beta;
+};
+
+// Replay only committed GDN updates. One launch per stage reads the
+// saved QKV rows and emits state without recomputing discarded outputs.
+// The eight-lane reduction order must match k_gdn_recurrence_128_io.
+static __global__ void k_strix_replay(
+    const FcReplayLayer* layers, int m, int nk, int nv, int stride
+) {
+    const auto& layer = layers[blockIdx.z];
+    const int h = blockIdx.x;
+    const int col = (blockIdx.y * 4 + threadIdx.y) * 4 + threadIdx.x / 8;
+    const int lane = threadIdx.x & 7;
+    const int dim = (2 * nk + nv) * 128;
+    float* state = layer.state + (h * 128 + col) * 128 + lane;
+    float acc[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = state[8 * r];
+    for (int t = 0; t < m; ++t) {
+        const float* row = layer.qkv + t * dim;
+        const float* key = row + (nk + h % nk) * 128 + lane;
+        const float value = row[(2 * nk + h) * 128 + col];
+        const float g = expf(layer.gate[t * nv + h]);
+        float dot = 0.f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) dot += acc[r] * key[8 * r];
+#pragma unroll
+        for (int off = 4; off; off >>= 1) dot += __shfl_xor(dot, off, 8);
+        const float delta = (value - g * dot) * layer.beta[t * nv + h];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            // Match the gfx1151 contraction order under -ffast-math.
+            acc[r] = fmaf(g, acc[r], key[8 * r] * delta);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 16; ++r) state[8 * r] = acc[r];
+
+    // No recurrence uses the raw convolution history. Each participating
+    // thread advances one channel in increasing order, including m < 3.
+    const int ch = ((blockIdx.y * nv + h) * 4 + threadIdx.y) * 32 + threadIdx.x;
+    if (ch < dim) {
+        float* hist = layer.conv + 3 * ch;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int t = m + j - 3;
+            hist[j] = t < 0 ? hist[t + 3] : layer.raw[t * stride + ch];
+        }
+    }
+}
+
+extern "C" int fc_strix_recover(
+    const FcReplayLayer* layers, int count, int m, int nk, int nv, int stride, void* stream
+) {
+    k_strix_replay<<<dim3(nv, 8, count), dim3(32, 4), 0, (cudaStream_t)stream>>>(
+        layers, m, nk, nv, stride);
+    return (int)cudaGetLastError();
+}
+#endif
 
 // Step 4: GDN output RMSNorm * sigmoid(z)
 // Grid: (n_v_heads=32, M), Block: (32)
@@ -1853,6 +1991,14 @@ int fc_argmax_f32(const float* logits, int32_t* out_idx, int n_vocab, void* stre
 
 int fc_topk_candidates_batch_f32(const float* logits, float* out_vals, int32_t* out_ids, int M, int n_vocab, void* stream) {
     dim3 grid(FC_TOPK_BLOCKS, M);
+#if defined(FC_STRIX_HALO)
+    static_assert(FC_TOPK_BLOCKS == 32 && FC_TOPK_PER_BLK == 16);
+    if (n_vocab <= 32 * 256 * 32) {
+        k_strix_top16_parts<32, true><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            logits, out_ids, out_vals, n_vocab);
+        return (int)cudaGetLastError();
+    }
+#endif
     k_topk16_strided_f32<<<grid, 256, 0, (cudaStream_t)stream>>>(logits, out_vals, out_ids, n_vocab);
     return (int)cudaGetLastError();
 }

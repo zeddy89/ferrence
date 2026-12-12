@@ -8,6 +8,10 @@ mod hybrid;
 mod models;
 mod ple;
 mod server;
+#[cfg(all(test, strix_halo))]
+mod strix_quality;
+#[cfg(all(test, strix_halo))]
+mod strix_replay;
 mod telemetry;
 mod tokenizer;
 mod tools;
@@ -22,7 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
-#[command(name = "ferrence", about = "Qwen4 inference with CUDA or ROCm HIP")]
+#[command(name = "ferrence", version, about = "Qwen4 inference with CUDA or ROCm HIP")]
 struct Args {
     /// Path to shard 1 GGUF (auto-discovers sibling shards)
     #[arg(long)]
@@ -135,7 +139,8 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let n = unsafe { ffi::fc_device_count() };
     let backend = if cfg!(feature = "hip") { "HIP" } else { "CUDA" };
-    println!("Ferrence v0.1.0 — {n} {backend} device(s)");
+    let version = env!("CARGO_PKG_VERSION");
+    println!("Ferrence v{version} — {n} {backend} device(s)");
     for dev in 0..n {
         let mut info = ffi::FerrenceDeviceInfo {
             device_id: 0, name: [0; 128], sm_major: 0, sm_minor: 0,
@@ -406,6 +411,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Allow a full prompt for --dump-logits. Keep generation in bounds
+    // with or without a draft model.
+    #[cfg(strix_halo)]
+    let args = {
+        anyhow::ensure!(!prompt_ids.is_empty(), "empty prompt");
+        anyhow::ensure!(prompt_ids.len() <= eng.max_ctx, "prompt exceeds the context");
+        Args {
+            max_tokens: args.max_tokens.min(eng.max_ctx - prompt_ids.len()),
+            ..args
+        }
+    };
 
     if let Some(ref df_path) = args.dflash {
         let shared_emb = if eng.weights.stage0_dev == eng.weights.stage1_dev { Some((eng.weights.tok_embd.ptr(), eng.weights.tok_embd.dtype)) } else { None };
@@ -428,6 +444,11 @@ fn main() -> Result<()> {
             let mut next_tok = 0i32;
             while off < prompt_ids.len() {
                 let end = (off + args.max_batch).min(prompt_ids.len());
+                if !df.needs_prefill_taps(prompt_ids.len() - end) {
+                    eng.forward_prefill_only(&prompt_ids[off..end])?;
+                    off = end;
+                    continue;
+                }
                 let pos0 = eng.pos;
                 if end < prompt_ids.len() {
                     eng.forward_dflash_prefill_only(&prompt_ids[off..end])?;
@@ -446,10 +467,12 @@ fn main() -> Result<()> {
             }
             let mut generated = Vec::with_capacity(args.max_tokens);
             let mut utf8_dec = tokenizer::Utf8StreamDecoder::new();
-            generated.push(next_tok);
-            if rep == 0 {
-                print!("{}", utf8_dec.push_token(&tok, next_tok));
-                let _ = std::io::stdout().flush();
+            if !cfg!(strix_halo) || args.max_tokens > 0 {
+                generated.push(next_tok);
+                if rep == 0 {
+                    print!("{}", utf8_dec.push_token(&tok, next_tok));
+                    let _ = std::io::stdout().flush();
+                }
             }
 
             let mut rounds = 0usize;
@@ -461,7 +484,9 @@ fn main() -> Result<()> {
             let t_dec = Instant::now();
 
             let mut m_hist = [0usize; 9];
-            while generated.len() < args.max_tokens && next_tok != hp.eos_token_id && eng.pos + 8 <= eng.max_ctx {
+            while generated.len() < args.max_tokens && next_tok != hp.eos_token_id
+                && eng.pos + dflash::SINGLE_VERIFY_ROOM <= eng.max_ctx
+            {
                 let pos0 = eng.pos;
                 let td0 = Instant::now();
                 let (drafts, confs) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
@@ -469,6 +494,7 @@ fn main() -> Result<()> {
 
                 let rem = args.max_tokens - generated.len();
                 let m_use = dflash::choose_verify_m(&args.verify_m, args.adapt_gamma, &confs, rem);
+                let m_use = m_use.min(eng.max_ctx - pos0);
                 m_hist[m_use] += 1;
 
                 let mut block = [0i32; 8];
@@ -488,7 +514,9 @@ fn main() -> Result<()> {
                         break;
                     }
                 }
-                let n_commit = n_match + 1;
+                let n_commit = dflash::committed_prefix(
+                    &target_next[..=n_match], rem, &[hp.eos_token_id],
+                );
                 let tr0 = Instant::now();
                 eng.rollback_verify(m_use, n_commit);
                 // Inject accepted n_commit features into DFlash2 KV cache
@@ -496,7 +524,7 @@ fn main() -> Result<()> {
                 rb_ms_sum += tr0.elapsed().as_secs_f64() * 1000.0;
 
                 rounds += 1;
-                total_accepted_drafts += n_match;
+                total_accepted_drafts += n_commit - 1;
                 total_drafted += m_use - 1;
 
                 let mut hit_eos = false;

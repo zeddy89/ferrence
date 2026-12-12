@@ -1,0 +1,74 @@
+--- a/cuda/prefill_blas_impl.cuh
++++ b/cuda/prefill_blas_impl.cuh
+@@ -307,4 +307,18 @@
+ // ======================== PREFILL MoE CSR + GROUPED dp4a KERNELS ========================
+
++// Reference test only. The original WMMA down projection still performs
++// every atomicAdd. Mask all but one router slot per pass so that each
++// output has only one nonzero contributor. Top-k expert IDs are unique.
++static __global__ void k_replay_route(
++    const int32_t* ids, const float* weights, const int32_t* offsets,
++    const int32_t* tokens, float* sorted, int top_k, int slot
++) {
++    const int expert = blockIdx.x;
++    for (int j = offsets[expert] + threadIdx.x; j < offsets[expert + 1]; j += blockDim.x) {
++        const int i = tokens[j] * top_k + slot;
++        sorted[j] = (ids[i] == expert) ? weights[i] : 0.f;
++    }
++}
++
+ // Single-block 256-thread GPU CSR builder for M*top_k <= 4096 across 256 experts (~3 us!)
+ __global__ void k_pf_moe_build_csr(
+@@ -1541,26 +1555,30 @@
+     } else {
+         dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
+-        if (down_type == FC_TYPE_Q5_K) {
+-            k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
+-                (const uint8_t*)W_down, drb, ws.qh_sorted,
+-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+-            );
+-        } else if (down_type == FC_TYPE_Q6_K) {
+-            k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
+-                (const uint8_t*)W_down, drb, ws.qh_sorted,
+-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+-            );
+-        } else if (down_type == FC_TYPE_Q5_1) {
+-            k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
+-                (const uint8_t*)W_down, drb, ws.qh_sorted,
+-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+-            );
+-        } else if (down_type == FC_TYPE_Q8_0) {
+-            k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
+-                (const uint8_t*)W_down, drb, ws.qh_sorted,
+-                ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
+-            );
+-        } else {
+-            return -3;
++        for (int slot = 0; slot < top_k; ++slot) {
++            k_replay_route<<<512, 64, 0, s>>>(expert_ids, expert_wts, ws.exp_off,
++                ws.sorted_tok, ws.sorted_wt, top_k, slot);
++            if (down_type == FC_TYPE_Q5_K) {
++                k_hip_moe_wmma_dn<FC_TYPE_Q5_K><<<g_dn, dim3(32, 4), 0, s>>>(
++                    (const uint8_t*)W_down, drb, ws.qh_sorted,
++                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
++                );
++            } else if (down_type == FC_TYPE_Q6_K) {
++                k_hip_moe_wmma_dn<FC_TYPE_Q6_K><<<g_dn, dim3(32, 4), 0, s>>>(
++                    (const uint8_t*)W_down, drb, ws.qh_sorted,
++                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
++                );
++            } else if (down_type == FC_TYPE_Q5_1) {
++                k_hip_moe_wmma_dn<FC_TYPE_Q5_1><<<g_dn, dim3(32, 4), 0, s>>>(
++                    (const uint8_t*)W_down, drb, ws.qh_sorted,
++                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
++                );
++            } else if (down_type == FC_TYPE_Q8_0) {
++                k_hip_moe_wmma_dn<FC_TYPE_Q8_0><<<g_dn, dim3(32, 4), 0, s>>>(
++                    (const uint8_t*)W_down, drb, ws.qh_sorted,
++                    ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N, inter
++                );
++            } else {
++                return -3;
++            }
+         }
+     }

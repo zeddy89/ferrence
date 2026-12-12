@@ -605,7 +605,9 @@ impl Slot1Session {
             return false;
         }
         let raw_piece = self.utf8_dec.push_token(tok, t);
-        let (piece, stopped) = apply_stop_check(&mut self.raw_text, &raw_piece, &self.req.stops);
+        let (piece, stopped) = apply_stop_check(
+            &mut self.raw_text, &raw_piece, &self.req.stops, &mut self.utf8_dec,
+        );
         self.gen_count += 1;
         if self.req.is_chat {
             if !piece.is_empty() {
@@ -653,7 +655,9 @@ impl Slot1Session {
     ) -> usize {
         let utf8_tail = self.utf8_dec.finish();
         if !utf8_tail.is_empty() {
-            let (piece, _) = apply_stop_check(&mut self.raw_text, &utf8_tail, &self.req.stops);
+            let (piece, _) = apply_stop_check(
+                &mut self.raw_text, &utf8_tail, &self.req.stops, &mut self.utf8_dec,
+            );
             if !piece.is_empty() {
                 if self.req.is_chat {
                     let evs = self.parser.push(&piece);
@@ -863,7 +867,12 @@ enum WorkerCmd {
 
 /// Helper to check whether `raw_gen` hits any stop sequence; if so returns the prefix of `piece`
 /// strictly before the stop sequence and signals stop.
-fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (String, bool) {
+fn apply_stop_check(
+    raw_gen: &mut String,
+    piece: &str,
+    stops: &[String],
+    decoder: &mut crate::tokenizer::Utf8StreamDecoder,
+) -> (String, bool) {
     let prev_len = raw_gen.len();
     raw_gen.push_str(piece);
     if stops.is_empty() {
@@ -877,6 +886,9 @@ fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (Str
                 String::new()
             };
             raw_gen.truncate(idx);
+            // The token may end with an incomplete character after the stop.
+            // Flushing it at end of stream would emit a replacement character.
+            decoder.discard_pending();
             return (keep, true);
         }
     }
@@ -1677,6 +1689,14 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             continue;
         }
 
+        // The first token comes from prefill. Reserve space for the
+        // remaining inputs and report a length stop at the context limit.
+        #[cfg(strix_halo)]
+        let req = ParsedRequest {
+            max_tokens: req.max_tokens.min(eng.max_ctx - prompt_len),
+            ..req
+        };
+
         let t_pre = Instant::now();
         {
             let mut g = tel.inner.lock().unwrap();
@@ -1929,7 +1949,12 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                     let target_end = next_cp.min(prompt_ids.len());
                     let end = (off + mb).min(target_end);
                     let pos0 = eng.pos;
-                    if end < prompt_ids.len() {
+                    if !df.needs_prefill_taps(target_end - end) {
+                        if let Err(e) = eng.forward_prefill_only(&prompt_ids[off..end]) {
+                            prefill_err = Some(e.to_string());
+                            break;
+                        }
+                    } else if end < prompt_ids.len() {
                         if let Err(e) = eng.forward_dflash_prefill_only(&prompt_ids[off..end]) {
                             prefill_err = Some(e.to_string());
                             break;
@@ -2115,7 +2140,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 return false;
             }
             let raw_piece = utf8_dec.push_token(tok, t);
-            let (piece, stopped) = apply_stop_check(raw_text, &raw_piece, &req.stops);
+            let (piece, stopped) = apply_stop_check(raw_text, &raw_piece, &req.stops, &mut utf8_dec);
             *gc += 1;
 
             if req.is_chat {
@@ -2179,12 +2204,8 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             let no_copy_draft = std::env::var("FERRENCE_NO_COPY_DRAFT").map_or(false, |v| v == "1");
             let no_async_draft = std::env::var("FERRENCE_NO_ASYNC_DRAFT").map_or(false, |v| v == "1");
             let log_host_gap = std::env::var("FERRENCE_LOG_HOST_GAP").map_or(false, |v| v == "1");
-            let mut copy_drafter = {
-                let mut init_toks = Vec::with_capacity(prompt_ids.len() + 1);
-                init_toks.extend_from_slice(&prompt_ids);
-                init_toks.push(next_tok);
-                crate::dflash::CopyDrafter::new(&init_toks)
-            };
+            let mut copy_drafter = crate::dflash::CopyDrafter::new(&prompt_ids);
+            copy_drafter.push_slice(&[next_tok]);
             let allow_m16_copy = eng.can_verify_m16() && verify_m == "auto" && std::env::var("FERRENCE_COPY_M16").map_or(false, |v| v == "1");
             enum PendingDraft {
                 Copy(crate::dflash::CopyDraft),
@@ -2195,7 +2216,13 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             let mut host_gap_sum_ms = 0.0f64;
             let mut host_gap_cnt = 0usize;
             let mut copy_draft_hits = 0usize;
-            while alive && gen_count < req.max_tokens && eng.pos + 8 <= if slot1.is_some() { half_ctx } else { eng.max_ctx } {
+            let single_room = crate::dflash::SINGLE_VERIFY_ROOM;
+            while alive && gen_count < req.max_tokens {
+                if slot1.is_some() {
+                    if eng.pos + 8 > half_ctx { break; }
+                } else if eng.pos + single_room > eng.max_ctx {
+                    break;
+                }
                 // Continuous 2-slot batching (C2): opportunistically admit a queued same-model request into Slot 1!
                 if slot1.is_none()
                     && runtime_c2_batch
@@ -2545,14 +2572,10 @@ Connection: close
                     if cd.widened_m16 && allow_m16_copy && rem_now >= 16 && pos_now + 16 <= max_ctx {
                         return 16;
                     }
-                    let mut conf7 = [0.0f32; 7];
-                    let kk = cd.k.min(7);
-                    conf7[..kk].copy_from_slice(&cd.confs[..kk]);
-                    let cap_rem = rem_now.min(kk + 1);
                     if runtime_adaptive_tms {
-                        crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &conf7, cap_rem, vt)
+                        cd.verify_width(&verify_m, adapt_gamma, rem_now, vt)
                     } else {
-                        crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &conf7, cap_rem)
+                        cd.verify_width(&verify_m, adapt_gamma, rem_now, &crate::dflash::default_verify_t_ms())
                     }
                 };
                 let mut used_copy_draft = false;
@@ -2601,6 +2624,7 @@ Connection: close
                 };
                 let mut block = [0i32; 16];
                 block[0] = next_tok;
+                let m_use = m_use.min(eng.max_ctx - pos0);
                 let n_copy_blk = (m_use - 1).min(drafts_vec.len());
                 block[1..1 + n_copy_blk].copy_from_slice(&drafts_vec[..n_copy_blk]);
                 let t_vf0 = Instant::now();
@@ -2703,16 +2727,10 @@ Connection: close
                     }
                     target_next[..n_match + 1].to_vec()
                 };
-                // Protect prefix cache (never commit speculative drafts past first EOS/stop token or max_tokens!)
-                if let Some(eos_idx) = emitted.iter().position(|&t| t == eos_id || t == 248046 || t == 248044) {
-                    emitted.truncate(eos_idx + 1);
-                } else {
-                    let max_emit = req.max_tokens.saturating_sub(gen_count).max(1);
-                    if emitted.len() > max_emit {
-                        emitted.truncate(max_emit);
-                    }
-                }
-                let n_commit = emitted.len();
+                let n_commit = crate::dflash::committed_prefix(
+                    &emitted, rem, &[eos_id, 248046, 248044],
+                );
+                emitted.truncate(n_commit);
                 df_rounds += 1;
                 df_commits += n_commit;
                 if used_copy_draft {
@@ -2726,7 +2744,7 @@ Connection: close
                 copy_drafter.push_slice(&emitted);
                 let next_rem = req.max_tokens.saturating_sub(gen_count + n_commit);
                 let will_continue = next_rem > 0
-                    && eng.pos + 8 <= eng.max_ctx
+                    && eng.pos + single_room <= eng.max_ctx
                     && !emitted.iter().any(|&t| t == eos_id || t == 248046 || t == 248044);
                 if will_continue {
                     if !no_copy_draft {
@@ -2889,7 +2907,7 @@ Connection: close
         // Flush any trailing incomplete UTF-8 bytes before parser finish
         let utf8_tail = utf8_dec.finish();
         if !utf8_tail.is_empty() {
-            let (piece, _) = apply_stop_check(&mut raw_text, &utf8_tail, &req.stops);
+            let (piece, _) = apply_stop_check(&mut raw_text, &utf8_tail, &req.stops, &mut utf8_dec);
             if !piece.is_empty() {
                 if req.is_chat {
                     let evs = parser.push(&piece);
@@ -3208,6 +3226,24 @@ Connection: close
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_discards_an_incomplete_character_after_the_marker() {
+        let mut decoder = crate::tokenizer::Utf8StreamDecoder::new();
+        let mut raw = String::new();
+        let stops = ["\n".to_string()];
+        let piece = decoder.push_bytes(b"keep\n\xe2");
+        let (visible, stopped) = apply_stop_check(&mut raw, &piece, &stops, &mut decoder);
+        assert!(stopped);
+        assert_eq!(visible, "keep");
+        assert_eq!(raw, "keep");
+        assert_eq!(decoder.finish(), "");
+
+        // Without a match, an incomplete character must survive to the next token.
+        let piece = decoder.push_bytes(b"price \xe2");
+        assert!(!apply_stop_check(&mut raw, &piece, &stops, &mut decoder).1);
+        assert_eq!(decoder.push_bytes(b"\x82\xac"), "€");
+    }
 
     #[test]
     fn test_leviathan_speculative_sampling_exact_distribution() {
