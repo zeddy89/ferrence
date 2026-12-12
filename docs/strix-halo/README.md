@@ -36,6 +36,8 @@ This is **one matched pair**, master first, with a 1,048,576-token capacity, bat
 
 Master took 115 rounds and accepted 36.18% of drafts. The candidate took 92 rounds and accepted 45.53%. One candidate round used copy drafting. Both lower round latency and higher acceptance contributed. The size of the decode gain depends on the continuation. One retrieval check does not measure general long-document accuracy.
 
+A second [retrieval test with 311,499 input tokens](results/README.md#retrieval-past-the-kv-split) asked for three codes in a different order from their appearance. The last code in the input lay beyond the resident KV boundary. All six runs returned exactly the requested codes. Prefill throughput rose 66.4% on Q4, 80.0% on Q5 and 77.7% on Q8.
+
 ### DFlash2 and adaptive verification
 
 | Weights | Rounds | Mean verification width | Copy rounds | Committed tokens per round | Accepted drafts |

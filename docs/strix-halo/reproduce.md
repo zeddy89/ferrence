@@ -180,6 +180,24 @@ python3 scripts/compare_strix.py --allow-drift "$out"/other-q5-{ab,ba}.jsonl
 
 Three other cases (`expand`, `shrink`, `route`) change an identifier or path repeated in 22 lines. Use `--cases code,chat,brief,edit,revision,patch,expand,shrink,route,long --tokens 512 --rows 720` with `FERRENCE_STATIC_TMS=1`. Check both `exact_lines` and `whole_edit`. The second requires all lines in the right order as one continuous span. No generated code runs in any of these tests.
 
+### Retrieval past the KV split
+
+Use a 9,600-row ledger with one code near the beginning, a second near the midpoint and a third near the end. The requested order differs from the order in the input. The matching rule compares the whole whitespace-split answer with the three expected codes. The adaptive policy uses a fixed timing table here.
+
+```bash
+for quant in Q5 Q4 Q8
+do
+    pair=(perf base)
+    if [[ $quant == Q4 ]]; then pair=(base perf); fi
+    result="$out/deep-$quant"
+    FERRENCE_STATIC_TMS=1 python3 scripts/bench_strix.py --model "${!quant}" --dflash "$DRAFT" \
+        --cases lookup --tokens 256 --reps 1 --rows 9600 --batch 1536 --ctx 393216 --prime-ple \
+        --output "$result.jsonl" --replies "$result-replies.jsonl" \
+        "$out/${pair[0]}" "$out/${pair[1]}"
+done
+python3 scripts/compare_strix.py --check-replies --allow-drift "$out"/deep-Q{4,5,8}.jsonl
+```
+
 ## Numerical controls
 
 The unmodified master uses floating-point atomic additions in sparse expert prefill. Arrival order can change the result even across runs of the same executable. `testbase` contains the native HIP test-linkage fix only. `ordered` includes the early prompt-state, ring and copy-bound fixes plus a reduction in router order. The synchronization patch orders its new workspace clears on the consuming stream. Without that patch the first prefill could overwrite freshly computed routing positions. Use the latter to isolate numerical drift in subsequent optimizations. The helper modules below are compiled only for tests.

@@ -214,6 +214,18 @@ Every measured pair had identical text, output count, termination, width histogr
 
 Use `python3 scripts/compare_strix.py --details --allow-drift docs/strix-halo/results/short-q*.jsonl` to see the exact counts for each task and the overall count with warm-ups included.
 
+### Retrieval past the KV split
+
+In a [9,600-row ledger](../reproduce.md#retrieval-past-the-kv-split), codes appear at 10%, 50% and 90% of the rows. The last lies in host-mapped KV. Each build received 311,499 tokens, then had to retrieve the three codes in the order last, first, middle with no explanation. Every measured reply matched across both builds and all three quantizations, including the stop condition. No major faults were observed. One unrelated Q8 warm-up differed.
+
+| Quant | Prefill tok/s | Change | Decode tok/s | Rounds | Wall seconds |
+|---|---:|---:|---:|---:|---:|
+| [Q4](deep-q4.jsonl) | 807.8 → 1,343.9 | +66.4% | 49.76 → 65.78 | 13 → 12 | 386.21 → 232.27 |
+| [Q5](deep-q5.jsonl) | 800.7 → 1,441.0 | +80.0% | 46.87 → 53.87 | 13 → 14 | 389.64 → 216.72 |
+| [Q8](deep-q8.jsonl) | 795.6 → 1,413.9 | +77.7% | 40.58 → 55.30 | 14 → 12 | 392.22 → 220.85 |
+
+These are **one pair per quant**, master first for Q4 and candidate first for Q5 and Q8. Batch size was 1,536 with capacity 393,216, Q8 KV, no prefix cache, automatic verification and static time estimates. Each answer ended after 24 tokens. There are only 23 timed decode intervals, so these rates give little information about sustained decode.
+
 ### Other Q5 settings
 
 Each row is a separate master → candidate comparison with one repetition. [Commands](../reproduce.md#additional-controls). Except for the sampling check, the suite consists of Python, conversation, a file edit and the same 17,129-token inventory. Use a static timing table with automatic width and a limit of 256 output tokens. Autoregressive decoding omits DFlash2 and uses a 160-token limit. Prefix caching adds three requests. Different output lengths, acceptance and text make these single comparisons sensitive to the prompt.
