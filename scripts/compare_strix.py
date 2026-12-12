@@ -20,13 +20,13 @@ from bench_strix import RENAMES, digest, edited_text, quality, visible_text
 SETTINGS = ("draft", "vocab", "ctx", "batch", "cache_mb", "verify", "gamma",
             "graphs", "static", "copy", "schema", "kv", "runtime", "flags", "cases", "repetitions")
 
-CACHE_SETTINGS = ("cold_reflink", "prime_ple")
+OPTIONAL_SETTINGS = ("cold_reflink", "prime_ple", "stream")
 
 
 def validate_run(path, run):
     first = run[0]
     constant = ("binary", "build", "model", *SETTINGS)
-    if any(any(r.get(k) != first.get(k) for k in (*constant, *CACHE_SETTINGS)) for r in run):
+    if any(any(r.get(k) != first.get(k) for k in (*constant, *OPTIONAL_SETTINGS)) for r in run):
         raise ValueError(f"{path} changed configuration within a run")
     if first.get("schema") == 2:
         if not first.get("runtime") or any(k not in first for k in constant):
@@ -42,6 +42,22 @@ def validate_run(path, run):
         if not all(f in rec and math.isfinite(rec[f]) and rec[f] >= 0
                    for f in ("decode", "prefill", "prompt_ms", "wall_s", "restore_ms", "accept")):
             raise ValueError(f"{path} row {i} has invalid timings or acceptance")
+        for key in ("rss_kib", "anon_kib", "peak_rss_kib", "cache_entries", "cache_used_mib"):
+            if key in rec and (not math.isfinite(rec[key]) or rec[key] < 0):
+                raise ValueError(f"{path} row {i} invalid {key}")
+        if rec.get("cache_used_mib", 0) > rec.get("cache_mb", 0):
+            raise ValueError(f"{path} row {i} exceeds the cache budget")
+        if rec.get("stream"):
+            keys = ("first_ms", "gap_p95_ms", "max_gap_ms")
+            limit = rec["wall_s"] * 1000
+            visible = rec.get("first_visible_ms")
+            if (any(k not in rec or not 0 <= rec[k] <= limit for k in keys)
+                    or "first_visible_ms" not in rec
+                    or (visible is not None and not rec["first_ms"] <= visible <= limit)
+                    or rec["gap_p95_ms"] > rec["max_gap_ms"]
+                    or rec.get("events", 0) < 1
+                    or (rec["events"] == 1 and rec["max_gap_ms"])):
+                raise ValueError(f"{path} row {i} invalid streaming measurements")
         n = rec["output"]
         if (n < 1 or n > rec.get("limit", n) or not 0 <= rec["cached"] <= rec["prompt"]
                 or rec["wall_s"] == 0 or (n > 1 and not rec["decode"])):
@@ -83,7 +99,7 @@ def pairs(path, baseline):
     if runs[0][0]["binary"] != baseline or runs[1][0]["binary"] == baseline:
         raise ValueError(f"{path} needs exactly one run of {baseline}")
     for i, (a, b) in enumerate(zip(*runs)):
-        for field in (*SETTINGS, *CACHE_SETTINGS, "case", "rep", "request", "model", "limit", "temp", "mode", "cached", "prompt"):
+        for field in (*SETTINGS, *OPTIONAL_SETTINGS, "case", "rep", "request", "model", "limit", "temp", "mode", "cached", "prompt"):
             if a.get(field) != b.get(field):
                 raise ValueError(f"{path} row {i} differs in {field}: {a.get(field)} vs {b.get(field)}")
         yield a, b
@@ -137,6 +153,17 @@ def details(model, group):
         count = sum(r["prompt"] - r["cached"] for r in rows)
         print(f"  {rows[0]['binary']} wall {wall:.2f} s, {per_round}, {repeated}, "
               f"prompt {prompt:.2f} s ({count:,} uncached tokens)")
+
+        if rows[0].get("stream"):
+            first = statistics.median(r["first_ms"] for r in rows)
+            p95 = statistics.median(r["gap_p95_ms"] for r in rows)
+            largest = max(r["max_gap_ms"] for r in rows)
+            visible = sum(r["first_visible_ms"] is not None for r in rows)
+            print(f"    Median first output {first:.1f} ms, median p95 event gap {p95:.2f} ms, "
+                  f"largest gap {largest:.2f} ms, visible text {visible}/{len(rows)}")
+        if all("anon_kib" in r for r in rows):
+            peak = max(r["anon_kib"] for r in rows) / 1024
+            print(f"    Largest post-request anonymous RSS {peak:.1f} MiB")
 
     changes = [100 * (b["decode"] / a["decode"] - 1) for a, b in group if a["decode"] and b["decode"]]
     if changes:
@@ -212,7 +239,7 @@ def main():
             total += 1
             drift += not matches(a, b)
             builds.add((a["build"], b["build"]))
-            settings.add(json.dumps([a.get(k) for k in (*SETTINGS, *CACHE_SETTINGS)], sort_keys=True))
+            settings.add(json.dumps([a.get(k) for k in (*SETTINGS, *OPTIONAL_SETTINGS)], sort_keys=True))
             if a["case"] != "warmup":
                 measured[a["model"]].append((a, b))
                 cases[(a["model"], a["case"])].append((a, b))

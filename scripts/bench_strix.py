@@ -9,6 +9,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -63,6 +64,19 @@ def faults(pid):
     # /proc/PID/stat fields 10 and 12, ignoring whitespace in the command name.
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return int(fields[7]), int(fields[9])
+
+
+def process_memory(status):
+    """Linux process counters in KiB, sampled after a response has completed."""
+    names = {"VmRSS:": "rss_kib", "RssAnon:": "anon_kib", "VmHWM:": "peak_rss_kib"}
+    sizes = {}
+    for line in status.splitlines():
+        fields = line.split()
+        if fields and fields[0] in names:
+            if len(fields) != 3 or fields[2] != "kB":
+                raise ValueError("Unexpected /proc memory unit")
+            sizes[names[fields[0]]] = int(fields[1])
+    return sizes
 
 
 def manifest():
@@ -162,6 +176,12 @@ def chat(*turns):
 
 
 def requests_for(args, rep):
+    override = getattr(args, "temperature", None)
+    for name, body, limit, temp in case_inputs(args, rep):
+        yield name, body, limit, temp if override is None else override
+
+
+def case_inputs(args, rep):
     code = "Write a complete Python implementation of a red-black tree with insertion, deletion and unit tests.\n\n```python\n"
     cases = {
         "code": {"prompt": code},
@@ -254,14 +274,70 @@ def requests_for(args, rep):
             yield name, cases[name], args.tokens, 0.6 if name == "sample" else 0
 
 
+def stream_reply(lines, chat, start):
+    """Join Ferrence's single-choice text stream. Ignore metadata when timing output."""
+    text, reasoning, received = [], [], []
+    first_visible = usage = finish = timings = None
+    for line in lines:
+        if not line.startswith(b"data:"):
+            continue
+        stamp = (time.perf_counter() - start) * 1000
+        msg = line[5:].strip()
+        if msg == b"[DONE]":
+            break
+        event = json.loads(msg)
+        if not event["choices"]:
+            usage = event["usage"]
+            continue
+        choice, = event["choices"]
+        if choice["finish_reason"] is not None:
+            finish, timings = choice["finish_reason"], event["timings"]
+        delta = choice["delta"] if chat else {"content": choice["text"]}
+        if "tool_calls" in delta:
+            raise ValueError("Streaming benchmark expects text only")
+        word, thought = delta.get("content") or "", delta.get("reasoning_content") or ""
+        if word or thought:
+            received.append(stamp)
+        if word:
+            text.append(word)
+            if first_visible is None:
+                first_visible = stamp
+        if thought:
+            reasoning.append(thought)
+    else:
+        raise ValueError("Missing stream terminator")
+    if usage is None or timings is None or not received:
+        raise ValueError("Missing stream usage, timing or text")
+    answer = {"finish_reason": finish}
+    if chat:
+        answer["message"] = dict(role="assistant", content="".join(text))
+        if reasoning:
+            answer["message"]["reasoning_content"] = "".join(reasoning)
+    else:
+        answer["text"] = "".join(text)
+    gaps = sorted(b - a for a, b in zip(received, received[1:])) or [0]
+    latency = dict(events=len(received), first_ms=received[0], first_visible_ms=first_visible,
+                   gap_p95_ms=gaps[(95 * len(gaps) - 1) // 100], max_gap_ms=gaps[-1])
+    return dict(choices=[answer], timings=timings, usage=usage), latency
+
+
 def measure(base, config, old, name, body, n, temp, rep, pid):
     payload = dict(body, model="strix", temperature=temp, top_k=20, top_p=0.95,
-                   max_tokens=n, stream=False)
+                   max_tokens=n, stream=config.get("stream", False))
+    if payload["stream"]:
+        payload["stream_options"] = {"include_usage": True}
     path = "/v1/chat/completions" if "messages" in body else "/v1/completions"
     minor, major = faults(pid)
     start = time.perf_counter()
     # A million-token prompt can take more than 15 minutes to ingest.
-    resp = call(base, path, payload, timeout=max(900, config["ctx"] // 160))
+    timeout = max(900, config["ctx"] // 160)
+    latency = {}
+    if payload["stream"]:
+        req = Request(base + path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        with OPENER.open(req, timeout=timeout) as response:
+            resp, latency = stream_reply(response, "messages" in body, start)
+    else:
+        resp = call(base, path, payload, timeout=timeout)
     wall = time.perf_counter() - start
     minor_now, major_now = faults(pid)
     now = call(base, "/api/metrics")
@@ -294,7 +370,12 @@ def measure(base, config, old, name, body, n, temp, rep, pid):
         # The server's histogram only includes M=2..8. Wider copy rounds use M=16.
         if os.getenv("FERRENCE_COPY_M16") != "1" or rounds < sum(hist):
             raise RuntimeError("DFlash round totals and size histogram disagree")
+    if config["cache_mb"]:
+        rec.update(process_memory(Path(f"/proc/{pid}/status").read_text()))
+        cache = now["prefix_cache"]
+        rec.update(cache_entries=cache["entries"], cache_used_mib=cache["used_mb"])
     rec.update(quality(name, reply))
+    rec.update(latency)
     return now, rec, reply
 
 
@@ -364,6 +445,8 @@ def run(args, exe, run_id, output, replies):
                   static=os.getenv("FERRENCE_STATIC_TMS") == "1",
                   copy=os.getenv("FERRENCE_NO_COPY_DRAFT") != "1")
     log_path = f"{args.output}.{run_id}.log"
+    if args.stream:
+        config["stream"] = True
     config["cold_reflink"] = args.cold_reflink is not None
     config["prime_ple"] = args.prime_ple
     with ExitStack() as stack:
@@ -443,8 +526,13 @@ def main():
     parser.add_argument("--verify", default="auto")
     parser.add_argument("--gamma", type=float, default=1.15)
     parser.add_argument("--vocab", type=int, default=98304)
+    parser.add_argument("--stream", action="store_true", help="Measure time to the first output and gaps in the SSE stream")
     parser.add_argument("--no-graphs", action="store_true")
+    parser.add_argument("--temperature", type=float,
+                        help="Override the temperature on all measured requests (warm-up stays greedy)")
     args = parser.parse_args()
+    if args.temperature is not None and (not math.isfinite(args.temperature) or args.temperature < 0):
+        parser.error("Use a finite, nonnegative temperature")
     if args.dflash and args.vocab != 0 and args.vocab < 16:
         parser.error("Use --vocab 0 for full or >= 16 for a DFlash2 shortlist")
     if args.verify not in ("auto", "2", "3", "4", "5", "6", "7", "8"):

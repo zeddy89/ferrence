@@ -34,6 +34,13 @@ After the fix, the uninstrumented long replay matched the ordered control byte f
 | Fuse the gated mean in the HC mixer | M=512, 206 to 105 µs. M=1,536, 966 to 445 µs | Preserve the original reduction tree. An unroll-by-four variant drifted. |
 | Tile causal GDN convolution and use packed Q/K loads in recurrent prefill | M=512, convolution 280 to 73 µs, recurrence 578 to 354 µs. M=1,536, 1,007 to 460 and 1,848 to 1,291 µs | Keep for prefill. Avoid at M=8, where recurrence regressed. Rejected a two-step unroll that perturbed state. |
 
+### Later prefill trials
+
+- In the [shared-memory layout comparison](results/README.md#expert-tiles-in-shared-memory), padding both activations and scales separated neighboring chunks without changing the arithmetic. The earlier gate tile used a 1 KiB stride between chunks. I also tested shorter unrolls and alternate accumulator mappings with uniform and skewed routing. The 504 isolated comparisons matched, though the best configuration varied by quant and expert load.
+- I tested 11 ways of loading and exchanging dense Q8 activation scales over 42 shapes. All 462 outputs matched. Duplicating scale loads across half waves, replacing them with vector loads or grouping even and odd rows did not give a consistent advantage over the existing kernel. The worst full-width version took 3.5 times as long.
+- Skipping the server's normal turn boundaries when the cache was disabled changed five of ten Q5 responses even with the same fixed verification width and no copy drafting. The 17,129-token prefill stayed at 1,464 tok/s. I kept the original boundaries.
+- Four CPU workers reduced a warm, isolated 512-token embedding gather from 452–655 to 199 µs, but eight tokens took 125 µs instead of 4.4. I enabled the workers only at 128 tokens or more in a trial. On warm Q5 the four HTTP requests took 22.53 s either way. With fresh file mappings, the long prompt gained 7.3% in prefill while pooled decode lost 3.3%. Total request time stayed at 27.22 s. All eight measured replies matched. I kept the serial path.
+
 ## Sparse attention and long context
 
 | Change tested | Isolated measurement | Decision |

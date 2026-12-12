@@ -171,6 +171,24 @@ All **30 ordered comparisons** and their three warm-ups matched on reply, length
 
 Run `python3 scripts/compare_strix.py --details --baseline ordered docs/strix-halo/results/{fixed-q4,fixed,fixed-q8}.jsonl` in Bash to check the three ordered comparisons together.
 
+### Streaming latency
+
+The [loopback client](../reproduce.md#streaming-latency) starts its timer before sending the HTTP request. It records the first event containing text, including reasoning, and separately the first answer text. Role, metadata and empty events do not count. A single event can contain more than one token. The gap statistic is the median across requests of their 95th-percentile intervals between text events.
+
+With [fixed M=8 on Q5](sse-fixed.jsonl), all ten replies and the warm-up matched the ordered control. Reassembling the events also reproduced the [non-streamed hashes](fixed.jsonl) on both sides. Median first output fell from 300.25 to 142.67 ms. For the eight requests with answer text, the median time to that text fell from 335.71 to 173.27 ms. The other two, Rust and the regular chat, spent their 384-token budgets on reasoning. The median gap statistic fell from 38.10 to 37.05 ms and the largest gap from 41.54 to 40.08 ms. Decode was 71.49 → 73.62 tok/s.
+
+With [automatic timing and copies enabled](sse-live.jsonl), the five Q5 replies differed from master. Every request returned text sooner and completed sooner. Here are the first text event and first answer event in milliseconds. Dashes mean no answer text before the 512-token limit.
+
+| Request | First output | First answer | Decode tok/s | Total s |
+|---|---:|---:|---:|---:|
+| Code | 121 → 74 | 121 → 74 | 104.1 → 106.1 | 5.03 → 4.89 |
+| Conversation | 288 → 142 | — | 68.2 → 69.2 | 7.78 → 7.53 |
+| Conversation without thinking | 287 → 142 | 287 → 142 | 65.3 → 68.1 | 8.11 → 7.65 |
+| Python edit | 472 → 306 | 793 → 535 | 148.4 → 206.9 | 3.40 → 2.33 |
+| 17,129-token inventory | 18,742 → 11,592 | 18,742 → 11,592 | 76.6 → 66.6 | 25.41 → 19.27 |
+
+Median first output was 287.93 → 142.15 ms and the median gap statistic was 34.78 → 33.25 ms. The five requests took 49.73 → 41.66 seconds. Pooled decode only rose from 83.10 to 83.76 tok/s. Both edits contained all 23 lines, with the candidate using 63 rounds instead of 93. Both long responses found the correct passphrase. The candidate needed 263 rounds instead of 218, so that decode regressed. These are single observations, with master first. They show why time to first text, time to an answer and the speed of continued generation are worth reporting together.
+
 ### Same decisions at every round
 
 Freezing a time estimate still lets different drafts change the amount of verification work. A [separate test](../reproduce.md#replaying-the-adaptive-decisions) fixed the actual tokens, widths and retained lengths from the candidate, including rejected tails. Both builds ran real neural drafting, verification, recovery and injection. The recorded choices were forced on both sides. No copy drafting, text processing, streaming or HTTP is included in decode. These are **cost comparisons at fixed work**. They do not measure the quality or acceptance of autonomous generation.
@@ -225,6 +243,8 @@ In a [9,600-row ledger](../reproduce.md#retrieval-past-the-kv-split), codes appe
 | [Q8](deep-q8.jsonl) | 795.6 → 1,413.9 | +77.7% | 40.58 → 55.30 | 14 → 12 | 392.22 → 220.85 |
 
 These are **one pair per quant**, master first for Q4 and candidate first for Q5 and Q8. Batch size was 1,536 with capacity 393,216, Q8 KV, no prefix cache, automatic verification and static time estimates. Each answer ended after 24 tokens. There are only 23 timed decode intervals, so these rates give little information about sustained decode.
+
+One unrelated request lasting 128 ms overlapped the Q5 candidate's 216-second prefill. This host runs an existing dual-device service. No service requests overlapped the primary 120 pairs.
 
 ### Other Q5 settings
 

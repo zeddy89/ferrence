@@ -166,6 +166,22 @@ do
 done
 ```
 
+### Streaming latency
+
+Use the same two test suites with streaming enabled. A loopback client requests usage, measures text arrival and reconstructs the complete reply for hashing. The first run fixes M=8, disables copying and uses the ordered control. The second runs live adaptation against unmodified master. The verifier's wall timing and the client's stream gaps measure different things.
+
+```bash
+FERRENCE_STATIC_TMS=1 FERRENCE_NO_COPY_DRAFT=1 q5_run sse-fixed ordered perf \
+    --dflash "$DRAFT" --tokens 384 --rows 720 --verify 8 --stream \
+    --cases code,rust,chat,brief,fix,invoice,patch,edit,revision,long
+q5_run sse-live base perf --dflash "$DRAFT" --tokens 512 --rows 720 --stream \
+    --cases code,chat,brief,edit,long
+python3 scripts/compare_strix.py --check-replies --details --baseline ordered "$out/sse-fixed.jsonl"
+python3 scripts/compare_strix.py --check-replies --details --allow-drift "$out/sse-live.jsonl"
+```
+
+The harness also accepts `--temperature` to override all measured cases while leaving warm-up greedy. With a prefix cache it records Linux process RSS after each reply, anonymous RSS, the high-water mark, and the engine's reported cache entries and MiB. Process RSS can include file-backed embeddings. Use the GPU counters separately for device allocations.
+
 ### Additional prompts
 
 Use a separate pair of runs for four programming prompts, three conversations and a longer document. The `_brief` suffix requests an answer with thinking disabled. The ledger puts three synthetic codes at 10%, 50% and 90% of the rows and asks for them in a different order. `retrieved` counts distinct hits. `ordered_codes` also checks their order and excludes extra text.

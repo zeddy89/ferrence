@@ -20,6 +20,8 @@ Each row covers 40 matched requests per build, with four 17,129-token inventory 
 
 The two orders, master first and candidate first, agree on the direction of the pooled speed change for all three quants. Repeating a few prompts does not measure the range of possible real workloads. The [full breakdown](results/README.md) includes exact reply counts, thermal samples and the effect of excluding edits.
 
+A [streaming test on Q5](results/README.md#streaming-latency) measured what the client saw. The median time to first output across five requests fell from 288 to 142 ms. In the conversation without thinking, the first answer text arrived after 142 ms. The standard chat spent the whole 512-token budget on reasoning on both builds. In the inventory task the first text arrived 7.15 seconds sooner, even though the subsequent decode was slower on this run.
+
 ### One million tokens
 
 On Q5, processing a **1,034,617-token** inventory and generating 256 tokens took **16 min 08 s**, down from **34 min 53 s**. Both replies started with the correct audit passphrase from a third of the way into the inventory. Both reached the token budget and produced different continuations. [Request records](results/million.jsonl) · [Settings and commands](reproduce.md#additional-controls)

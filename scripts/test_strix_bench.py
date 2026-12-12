@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from bench_strix import RENAMES, digest, manifest, prime_ple, quality, rename_input, requests_for
+from bench_strix import (RENAMES, digest, manifest, prime_ple, process_memory, quality,
+                         rename_input, requests_for, stream_reply)
 from strix_schedule import CASES, summarize
 from profile_strix import counters, draft_trace, trace, utilization
 from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
@@ -169,6 +170,15 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summarize(rows[:7] + [dict(rows[7], **error)] + rows[8:])
 
+    def test_temperature_preserves_prompts_and_overrides_even_greedy(self):
+        args = SimpleNamespace(cases=["brief", "sample", "edit"], tokens=128, rows=32)
+        default = list(requests_for(args, 0))
+        self.assertEqual([r[3] for r in default], [0, 0.6, 0])
+        for temperature in (0, 0.7):
+            args.temperature = temperature
+            self.assertEqual(list(requests_for(args, 0)),
+                             [(*r[:3], temperature) for r in default])
+
     def test_profile_counter_pairing(self):
         rows = [dict(Kernel_Name="copy(float*)", Agent_Id="0", Dispatch_Id="1",
                      Start_Timestamp=0, End_Timestamp=32, Counter_Value=100,
@@ -216,6 +226,70 @@ class BenchmarkTests(unittest.TestCase):
                         rows[:2] + [dict(r, Agent_Id="1") for r in rows[2:]]):
             with self.assertRaises(ValueError):
                 utilization(invalid)
+
+    def test_stream_events(self):
+        def events(*items):
+            lines = [b"data: " + json.dumps(t).encode() + b"\n" for t in items]
+            return [*lines, b"data: [DONE]\n"]
+
+        def part(delta):
+            return dict(choices=[dict(finish_reason=None, delta=delta)])
+
+        end = dict(choices=[dict(finish_reason="length", delta={})], timings=dict(prompt_ms=12))
+        usage = dict(choices=[], usage=dict(completion_tokens=4))
+        stream = events(part(dict(role="assistant")), part(dict(reasoning_content="think")),
+                        part(dict(content="été")), part(dict(content="!")), end, usage)
+        with patch("time.perf_counter", side_effect=[0, 0.015, 0.04, 0.075, 0.08, 0.09, 0.1]):
+            response, latency = stream_reply(stream, True, 0)
+        self.assertEqual(response["choices"][0]["message"],
+                         dict(role="assistant", content="été!", reasoning_content="think"))
+        self.assertEqual(latency, dict(first_ms=15, first_visible_ms=40, events=3,
+                                       gap_p95_ms=35, max_gap_ms=35))
+        for malformed in (stream[:-1], stream[:-3] + stream[-1:], events(end, usage),
+                          events(part(dict(tool_calls=[])), end, usage)):
+            with self.assertRaises(ValueError):
+                stream_reply(malformed, True, 0)
+
+    def test_stream_single_output(self):
+        parts = [dict(choices=[dict(finish_reason=None, text="hi")]),
+                 dict(choices=[dict(finish_reason="stop", text="")], timings={}),
+                 dict(choices=[], usage={})]
+        rows = [b"data: " + json.dumps(p).encode() for p in parts] + [b"data: [DONE]"]
+        response, t = stream_reply(rows, False, 0)
+        self.assertEqual(response["choices"][0], dict(finish_reason="stop", text="hi"))
+        self.assertEqual(t["events"], 1)
+        self.assertEqual(t["gap_p95_ms"], 0)
+
+    def test_stream_mismatch(self):
+        metrics = dict(stream=True, events=1, first_ms=40, first_visible_ms=None,
+                       gap_p95_ms=0, max_gap_ms=0)
+        with self.assertRaises(ValueError):
+            for r in self.rows[:2]:
+                r.update(metrics)
+            self.read()
+        for r in self.rows[2:]:
+            r.update(metrics)
+        self.read()
+        self.rows[2]["first_visible_ms"] = 10
+        with self.assertRaisesRegex(ValueError, "invalid streaming"):
+            self.read()
+
+    def test_resident_memory(self):
+        fields = "Name: test\nVmRSS: 1234 kB\nRssAnon: 420 kB\nVmHWM: 4000 kB\n"
+        self.assertEqual(process_memory(fields), dict(rss_kib=1234, anon_kib=420, peak_rss_kib=4000))
+        with self.assertRaises(ValueError):
+            process_memory("VmRSS: 19 GB")
+
+    def test_cache_measurements(self):
+        for rec in self.rows:
+            rec.update(cache_mb=1024, cache_used_mib=1.5, cache_entries=2, anon_kib=400)
+        self.read()
+        self.rows[0]["cache_used_mib"] = 1025
+        with self.assertRaisesRegex(ValueError, "cache budget"):
+            self.read()
+        self.rows[0].update(cache_used_mib=0, anon_kib=-1)
+        with self.assertRaisesRegex(ValueError, "anon_kib"):
+            self.read()
 
     def test_multiple_candidate_passes(self):
         self.path.write_text("test 0 10 12 1.0\n" * 2)
