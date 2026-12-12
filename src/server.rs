@@ -605,7 +605,9 @@ impl Slot1Session {
             return false;
         }
         let raw_piece = self.utf8_dec.push_token(tok, t);
-        let (piece, stopped) = apply_stop_check(&mut self.raw_text, &raw_piece, &self.req.stops);
+        let (piece, stopped) = apply_stop_check(
+            &mut self.raw_text, &raw_piece, &self.req.stops, &mut self.utf8_dec,
+        );
         self.gen_count += 1;
         if self.req.is_chat {
             if !piece.is_empty() {
@@ -653,7 +655,9 @@ impl Slot1Session {
     ) -> usize {
         let utf8_tail = self.utf8_dec.finish();
         if !utf8_tail.is_empty() {
-            let (piece, _) = apply_stop_check(&mut self.raw_text, &utf8_tail, &self.req.stops);
+            let (piece, _) = apply_stop_check(
+                &mut self.raw_text, &utf8_tail, &self.req.stops, &mut self.utf8_dec,
+            );
             if !piece.is_empty() {
                 if self.req.is_chat {
                     let evs = self.parser.push(&piece);
@@ -863,7 +867,12 @@ enum WorkerCmd {
 
 /// Helper to check whether `raw_gen` hits any stop sequence; if so returns the prefix of `piece`
 /// strictly before the stop sequence and signals stop.
-fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (String, bool) {
+fn apply_stop_check(
+    raw_gen: &mut String,
+    piece: &str,
+    stops: &[String],
+    decoder: &mut crate::tokenizer::Utf8StreamDecoder,
+) -> (String, bool) {
     let prev_len = raw_gen.len();
     raw_gen.push_str(piece);
     if stops.is_empty() {
@@ -877,6 +886,9 @@ fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (Str
                 String::new()
             };
             raw_gen.truncate(idx);
+            // The token may end with an incomplete character after the stop.
+            // Flushing it at end of stream would emit a replacement character.
+            decoder.discard_pending();
             return (keep, true);
         }
     }
@@ -2128,7 +2140,7 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                 return false;
             }
             let raw_piece = utf8_dec.push_token(tok, t);
-            let (piece, stopped) = apply_stop_check(raw_text, &raw_piece, &req.stops);
+            let (piece, stopped) = apply_stop_check(raw_text, &raw_piece, &req.stops, &mut utf8_dec);
             *gc += 1;
 
             if req.is_chat {
@@ -2895,7 +2907,7 @@ Connection: close
         // Flush any trailing incomplete UTF-8 bytes before parser finish
         let utf8_tail = utf8_dec.finish();
         if !utf8_tail.is_empty() {
-            let (piece, _) = apply_stop_check(&mut raw_text, &utf8_tail, &req.stops);
+            let (piece, _) = apply_stop_check(&mut raw_text, &utf8_tail, &req.stops, &mut utf8_dec);
             if !piece.is_empty() {
                 if req.is_chat {
                     let evs = parser.push(&piece);
@@ -3214,6 +3226,24 @@ Connection: close
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_discards_an_incomplete_character_after_the_marker() {
+        let mut decoder = crate::tokenizer::Utf8StreamDecoder::new();
+        let mut raw = String::new();
+        let stops = ["\n".to_string()];
+        let piece = decoder.push_bytes(b"keep\n\xe2");
+        let (visible, stopped) = apply_stop_check(&mut raw, &piece, &stops, &mut decoder);
+        assert!(stopped);
+        assert_eq!(visible, "keep");
+        assert_eq!(raw, "keep");
+        assert_eq!(decoder.finish(), "");
+
+        // Without a match, an incomplete character must survive to the next token.
+        let piece = decoder.push_bytes(b"price \xe2");
+        assert!(!apply_stop_check(&mut raw, &piece, &stops, &mut decoder).1);
+        assert_eq!(decoder.push_bytes(b"\x82\xac"), "€");
+    }
 
     #[test]
     fn test_leviathan_speculative_sampling_exact_distribution() {
