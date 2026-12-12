@@ -162,7 +162,12 @@ def requests_for(args, rep):
         "Correct just the stop argument. Return only the corrected line, without markdown.\n"
         "for i in range(len(values) - 1, 0, -1):"), **direct)
     for name in args.cases:
-        if name == "long":
+        if name == "boundary":
+            # For this Qwen tokenizer each " A" is one token. Exercise the
+            # last 1..10 positions with --reps 10 --tokens 10 --ctx 2048.
+            room = 1 + rep % 10
+            yield name, {"prompt": " A" * (args.ctx - room)}, min(room, args.tokens), 0
+        elif name == "long":
             rows = [f"Row {j}: apples {(j*47)%200}, oranges {(j*31)%300}, pears {(j*7)%70}.\n"
                     for j in range(args.rows)]
             rows.insert(args.rows // 3, "The audit passphrase is JUNIPER-4176.\n")

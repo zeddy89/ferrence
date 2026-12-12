@@ -404,6 +404,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Allow a full prompt for --dump-logits. Keep generation in bounds
+    // with or without a draft model.
+    #[cfg(strix_halo)]
+    let args = {
+        anyhow::ensure!(!prompt_ids.is_empty(), "empty prompt");
+        anyhow::ensure!(prompt_ids.len() <= eng.max_ctx, "prompt exceeds the context");
+        Args {
+            max_tokens: args.max_tokens.min(eng.max_ctx - prompt_ids.len()),
+            ..args
+        }
+    };
 
     if let Some(ref df_path) = args.dflash {
         let shared_emb = if eng.weights.stage0_dev == eng.weights.stage1_dev { Some((eng.weights.tok_embd.ptr(), eng.weights.tok_embd.dtype)) } else { None };
@@ -449,10 +460,12 @@ fn main() -> Result<()> {
             }
             let mut generated = Vec::with_capacity(args.max_tokens);
             let mut utf8_dec = tokenizer::Utf8StreamDecoder::new();
-            generated.push(next_tok);
-            if rep == 0 {
-                print!("{}", utf8_dec.push_token(&tok, next_tok));
-                let _ = std::io::stdout().flush();
+            if !cfg!(strix_halo) || args.max_tokens > 0 {
+                generated.push(next_tok);
+                if rep == 0 {
+                    print!("{}", utf8_dec.push_token(&tok, next_tok));
+                    let _ = std::io::stdout().flush();
+                }
             }
 
             let mut rounds = 0usize;
@@ -464,7 +477,9 @@ fn main() -> Result<()> {
             let t_dec = Instant::now();
 
             let mut m_hist = [0usize; 9];
-            while generated.len() < args.max_tokens && next_tok != hp.eos_token_id && eng.pos + 8 <= eng.max_ctx {
+            while generated.len() < args.max_tokens && next_tok != hp.eos_token_id
+                && eng.pos + dflash::SINGLE_VERIFY_ROOM <= eng.max_ctx
+            {
                 let pos0 = eng.pos;
                 let td0 = Instant::now();
                 let (drafts, confs) = df.draft_block_with_conf(next_tok, pos0, lm_ptr, lm_dt, s1_stream);
@@ -472,6 +487,7 @@ fn main() -> Result<()> {
 
                 let rem = args.max_tokens - generated.len();
                 let m_use = dflash::choose_verify_m(&args.verify_m, args.adapt_gamma, &confs, rem);
+                let m_use = m_use.min(eng.max_ctx - pos0);
                 m_hist[m_use] += 1;
 
                 let mut block = [0i32; 8];

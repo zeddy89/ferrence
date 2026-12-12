@@ -1677,6 +1677,14 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             continue;
         }
 
+        // The first token comes from prefill. Reserve space for the
+        // remaining inputs and report a length stop at the context limit.
+        #[cfg(strix_halo)]
+        let req = ParsedRequest {
+            max_tokens: req.max_tokens.min(eng.max_ctx - prompt_len),
+            ..req
+        };
+
         let t_pre = Instant::now();
         {
             let mut g = tel.inner.lock().unwrap();
@@ -2196,7 +2204,13 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
             let mut host_gap_sum_ms = 0.0f64;
             let mut host_gap_cnt = 0usize;
             let mut copy_draft_hits = 0usize;
-            while alive && gen_count < req.max_tokens && eng.pos + 8 <= if slot1.is_some() { half_ctx } else { eng.max_ctx } {
+            let single_room = crate::dflash::SINGLE_VERIFY_ROOM;
+            while alive && gen_count < req.max_tokens {
+                if slot1.is_some() {
+                    if eng.pos + 8 > half_ctx { break; }
+                } else if eng.pos + single_room > eng.max_ctx {
+                    break;
+                }
                 // Continuous 2-slot batching (C2): opportunistically admit a queued same-model request into Slot 1!
                 if slot1.is_none()
                     && runtime_c2_batch
@@ -2598,6 +2612,7 @@ Connection: close
                 };
                 let mut block = [0i32; 16];
                 block[0] = next_tok;
+                let m_use = m_use.min(eng.max_ctx - pos0);
                 let n_copy_blk = (m_use - 1).min(drafts_vec.len());
                 block[1..1 + n_copy_blk].copy_from_slice(&drafts_vec[..n_copy_blk]);
                 let t_vf0 = Instant::now();
@@ -2717,7 +2732,7 @@ Connection: close
                 copy_drafter.push_slice(&emitted);
                 let next_rem = req.max_tokens.saturating_sub(gen_count + n_commit);
                 let will_continue = next_rem > 0
-                    && eng.pos + 8 <= eng.max_ctx
+                    && eng.pos + single_room <= eng.max_ctx
                     && !emitted.iter().any(|&t| t == eos_id || t == 248046 || t == 248044);
                 if will_continue {
                     if !no_copy_draft {

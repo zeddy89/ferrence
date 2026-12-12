@@ -757,6 +757,11 @@ impl Drop for DFlash2Drafter {
     }
 }
 
+// On Strix the draft block lives in separate buffers. Only the
+// accepted prefix is injected. A two-row verifier can therefore use
+// the last few context positions even when the draft has eight rows.
+pub const SINGLE_VERIFY_ROOM: usize = if cfg!(strix_halo) { 2 } else { 8 };
+
 /// Confidence-gated adaptive verify block size M in {2..=8} maximizing E[accepted_tokens(M)] / T(M).
 /// T(M) = measured Strix Halo (gfx1151) draft + verify_M round latency (ms) at draft_vocab=65536.
 pub fn default_verify_t_ms() -> [f64; 9] {

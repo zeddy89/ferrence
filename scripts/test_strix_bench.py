@@ -102,6 +102,13 @@ class BenchmarkTests(unittest.TestCase):
                            b"per_layer_token_embd.weight" + bytes(8192))
         prime_ple(first)
 
+    def test_boundary(self):
+        args = SimpleNamespace(cases=["boundary"], tokens=10, ctx=2048)
+        for rep in range(10):
+            [(name, request, limit, temp)] = list(requests_for(args, rep))
+            self.assertEqual((name, limit, temp), ("boundary", rep + 1, 0))
+            self.assertEqual(request["prompt"], " A" * (args.ctx - limit))
+
     def test_cold_and_cached_workloads(self):
         args = SimpleNamespace(cases=["long"], rows=16, cache_mb=1024, tokens=64)
         cases = list(requests_for(args, 1))
