@@ -14,6 +14,23 @@ struct ReplayLayer {
 }
 
 extern "C" {
+    pub(super) fn fc_strix_gdn_prefill(
+        qkv_z: *const f32,
+        weights: *const f32,
+        history: *mut f32,
+        scratch: *mut f32,
+        gate: *const f32,
+        beta: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        m: c_int,
+        nk: c_int,
+        nv: c_int,
+        stride: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn fc_strix_recover(
         layers: *const ReplayLayer,
         count: c_int,
@@ -118,6 +135,104 @@ mod tests {
         v
     }
 
+    fn inputs(dev: c_int) -> impl FnMut(usize) -> DevBuf {
+        let mut seed = 1729u32;
+        move |len| {
+            let mut values = Vec::with_capacity(len * 4);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                values.extend_from_slice(&((seed as i32 as f32) * 2e-11).to_ne_bytes());
+            }
+            DevBuf::upload(dev, &values)
+        }
+    }
+
+    #[test]
+    fn packed_gdn_matches_convolution_and_recurrence() {
+        const NK: usize = 2;
+        const NV: usize = 5;
+        const DIM: usize = (2 * NK + NV) * 128; // Include a partial V tile.
+        const STRIDE: usize = DIM + NV * 128;
+        let dev = 0;
+        let mut input = inputs(dev);
+        let weights = input(DIM * 4);
+        let history = input(DIM * 3);
+        let expected_history = DevBuf::alloc(dev, history.bytes);
+        let state = input(NV * 128 * 128);
+        let expected_state = DevBuf::alloc(dev, state.bytes);
+        let stream = std::ptr::null_mut();
+        for m in [16usize, 17, 18, 19, 37, 512, 1537] {
+            let raw = input(STRIDE * m);
+            let beta = input(m * NV);
+            let gate = input(m * NV);
+            let tmp = DevBuf::alloc(dev, m * DIM * 4);
+            let expected = DevBuf::alloc(dev, m * NV * 128 * 4);
+            let got = DevBuf::alloc(dev, expected.bytes);
+            unsafe {
+                // The split verifier uses one workgroup per channel tile.
+                cuda_check(
+                    fc_gdn_conv_silu_l2_split(
+                        raw.as_f32(),
+                        weights.as_f32(),
+                        history.as_f32(),
+                        expected_history.as_f32_mut(),
+                        tmp.as_f32_mut(),
+                        m as c_int,
+                        DIM as c_int,
+                        STRIDE as c_int,
+                        NK as c_int,
+                        128,
+                        1e-6,
+                        stream,
+                    ),
+                    "reference convolution",
+                );
+                cuda_check(
+                    fc_gdn_recurrence_split(
+                        tmp.as_f32(),
+                        gate.as_f32(),
+                        beta.as_f32(),
+                        state.as_f32(),
+                        expected_state.as_f32_mut(),
+                        expected.as_f32_mut(),
+                        m as c_int,
+                        NK as c_int,
+                        NV as c_int,
+                        128,
+                        stream,
+                    ),
+                    "reference recurrence",
+                );
+                cuda_check(
+                    fc_strix_gdn_prefill(
+                        raw.as_f32(),
+                        weights.as_f32(),
+                        history.as_f32_mut(),
+                        tmp.as_f32_mut(),
+                        gate.as_f32(),
+                        beta.as_f32(),
+                        state.as_f32_mut(),
+                        got.as_f32_mut(),
+                        m as c_int,
+                        NK as c_int,
+                        NV as c_int,
+                        STRIDE as c_int,
+                        1e-6,
+                        stream,
+                    ),
+                    "packed GDN",
+                );
+                cuda_check(fc_stream_sync(stream), "wait for convolution");
+            }
+            assert!(read(&state) == read(&expected_state), "state for M={m}");
+            assert!(read(&got) == read(&expected), "output for M={m}");
+            assert!(
+                read(&history) == read(&expected_history),
+                "history for M={m}"
+            );
+        }
+    }
+
     #[test]
     fn recover_all_prefixes_and_full_commit() {
         const NK: usize = 2;
@@ -130,15 +245,7 @@ mod tests {
             cuda_check(fc_set_device(dev), "device");
             cuda_check(fc_stream_create(&mut stream), "stream");
         }
-        let mut seed = 1729u32;
-        let mut input = |len| {
-            let mut values = Vec::with_capacity(len * 4);
-            for _ in 0..len {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                values.extend_from_slice(&((seed as i32 as f32) * 2e-11).to_ne_bytes());
-            }
-            DevBuf::upload(dev, &values)
-        };
+        let mut input = inputs(dev);
         let mut layers = vec![];
         let mut data = vec![];
         for _ in 0..3 {

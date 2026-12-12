@@ -1297,6 +1297,16 @@ impl Qwen4Engine {
                         if let Some(vr) = gdn_rec {
                             cuda_check(fc_gdn_conv_silu_l2_split(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32(), vr.spec_conv_out, qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv_split");
                             cuda_check(fc_gdn_recurrence_split(qkv_c_p, gate_p, beta_p, *ssm_ptr, vr.spec_ssm_out, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr_split");
+                        } else if cfg!(strix_halo) && m >= 16 && hd == 128 {
+                            #[cfg(strix_halo)]
+                            cuda_check(
+                                strix::fc_strix_gdn_prefill(
+                                    qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(),
+                                    qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(),
+                                    m, n_k, n_v, total_qkvz, hp.rms_eps, s.stream,
+                                ),
+                                "Strix GDN prefill",
+                            );
                         } else {
                             cuda_check(fc_gdn_conv_silu_l2(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv");
                             cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
