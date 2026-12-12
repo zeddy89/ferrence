@@ -7,7 +7,7 @@ This guide covers prerequisites, building all 4 Ferrence backends, downloading Q
 ## 1. Prerequisites
 
 - **OS:** Linux x86_64 (tested on Fedora 45 / Ubuntu 24.04+)
-- **Rust:** Rust 1.80+ (`rustup` / `cargo`)
+- **Rust** — Use the current stable toolchain with Cargo. The locked version of `clap` requires Rust 1.85 or newer.
 - **GPU toolkit (install the one(s) matching your backend):**
   - **CUDA (`cuda`):** NVIDIA Driver + CUDA Toolkit 12.8+ / 13.x (`nvcc`, `libcudart`, `libcublas`)
   - **HIP (`hip`) & Dual-HIP (`hip-hybrid`):** AMD ROCm (`hipcc`, `/opt/rocm/lib`) — pure `libamdhip64`, **zero `hipblas`/`rocblas`/Tensile dependency** (tested on ROCm 10.2 and `ROCm/hrx-system` `libhrx`). On Strix Halo APUs, set Linux `ttm.pages_limit` / `ttm.page_pool_size` so ROCm can allocate >50% of unified RAM.
