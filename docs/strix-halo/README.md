@@ -56,7 +56,7 @@ Only **36 of 120** live replies matched master exactly, counting text, reasoning
 
 - With the same input tokens and verification schedule, the optimized engine agreed byte for byte with the [ordered control](reproduce.md#numerical-controls) on Q4, Q5 and Q8. Each comparison covered 498 rows of 248,320 FP32 target logits, draft IDs, confidences and predicted tokens. This also checks rows that were later discarded.
 - The extended Q5 comparison was identical on another 756 rows, through a 36,947-token prompt, with the control collecting the entire draft history. These comparisons include the first request after loading. The [first-call race](experiments.md#first-request-mismatch) had to be fixed before they passed.
-- The ordered control contains prefill and ring fixes. It isolates the effects of later changes. It cannot establish bitwise equivalence to the original atomic reduction.
+- The ordered control contains prefill and ring fixes. It isolates the effects of later changes. [Master against itself](quality.md#replaying-identical-token-blocks) changed 38–45 top predictions in 261 grouped-prefill verification rows per quant. The candidate changed 36–50 against master. The same 237 short-prompt rows matched exactly across all comparisons.
 
 In the [fixed-text quality tests](quality.md), the Q4 model assigned slightly lower probability to the small set of expected answers. Average loss rose by 0.0046 nats per token, above all six baseline passes. On 5,606 Rust and documentation tokens it fell by 0.0022. The results for Q5 were also mixed. Q8 loss fell on both sets. All six paired intervals included zero.
 

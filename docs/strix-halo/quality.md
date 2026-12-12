@@ -32,3 +32,35 @@ The [score comparator](../../scripts/compare_strix_scores.py) averages baseline 
 All six intervals include zero. The widest upper bound is on the small Q4 set. The small-set outcome motivated the larger comparison. Treat these as checks for regressions, with no claim that a quantized model became more accurate.
 
 For both sets on all three models, the candidate and the [ordered control](reproduce.md#numerical-controls) produced byte-identical score files. This comparison includes the example, token position, supplied token, top prediction and loss printed to 12 decimal places. The separate full-logit replay checks the actual FP32 bit patterns. It also includes speculative rejections and state recovery, which this fixed-text test does not exercise.
+
+## Replaying identical token blocks
+
+The [baseline self-comparison](reproduce.md#baseline-self-comparison) runs the original atomic prefill twice, A and B. The first two prompts use six and seven tokens. They bypass grouped prefill. **All 237 verifier rows** across these two prompts matched byte for byte for A, B and the candidate on every quant. The prompt prediction, draft IDs and confidence bits matched too.
+
+The next two prompts have 1,117 and 2,533 tokens. They force grouped prefill. Every one of their 261 logit rows differed in every comparison below. All 357 draft confidence values differed at the bit level as well. The table counts how many predictions actually changed. "First" compares the first predicted token on each prompt. The other counts come from verifying the fixed blocks, independent of which tokens the model preferred. The last column gives the largest absolute change in any target logit.
+
+| Weights | Pair | First / 2 | Changed top predictions / 261 | Changed draft IDs / 357 | Max absolute error |
+|---|---|---:|---:|---:|---:|
+| Q4 | Baseline A / B | 0 | 26 + 19 = 45 | 168 | 8.591 |
+| Q4 | Baseline A / candidate | 1 | 27 + 13 = 40 | 199 | 7.994 |
+| Q4 | Baseline B / candidate | 1 | 28 + 19 = 47 | 193 | 5.303 |
+| Q5 | Baseline A / B | 1 | 21 + 22 = 43 | 152 | 5.726 |
+| Q5 | Baseline A / candidate | 1 | 26 + 24 = 50 | 140 | 5.134 |
+| Q5 | Baseline B / candidate | 0 | 16 + 24 = 40 | 154 | 5.095 |
+| Q8 | Baseline A / B | 0 | 18 + 20 = 38 | 139 | 4.247 |
+| Q8 | Baseline A / candidate | 0 | 20 + 17 = 37 | 121 | 3.849 |
+| Q8 | Baseline B / candidate | 0 | 18 + 18 = 36 | 150 | 4.614 |
+
+These comparisons **fail** a strict absolute tolerance of 0.001. Repeating the unmodified arithmetic can fail it by a similar amount. The first prediction changed on the 1,117-token input for Q4 between candidate and both baseline passes, and for Q5 between the baseline passes themselves. Do not use the ordered results to claim token identity with master.
+
+### Ordered replay hashes
+
+Restoring a fixed addition order and synchronizing the workspace clears made it possible to check later kernel changes exactly. For the ordinary and long traces, the candidate and ordered control produced identical SHA-256 digests. The wide trace compares eager and graphed target verification in the candidate. Every verified row has 248,320 finite FP32 logits and the reported token is a maximum.
+
+| Test | Rows | SHA-256 |
+|---|---:|---|
+| Q4 | 498 | `63e3e738dd1fd92289d170a83c9362a186a38c34c3bdb392a6ad252e6b0ca745` |
+| Q5 | 498 | `b470f30d431e3c0d242634e6615fe9980a2269a6fcca2865c1ac3ecb70da700d` |
+| Q8 | 498 | `23f82a4ca6d882bc03a315c8c1db010474d83da0301ab097269fe86371b27864` |
+| Long Q5 | 756 | `7825d7ce6a1a3880d2b5b41b838fda06c4135a477fe6b1e00d5696108296efe0` |
+| Wide Q5 | 768 | `d3541c030f293ec3b0177398f9ec53074adf3ea4295f5eacd12101db7191dbef` |
