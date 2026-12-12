@@ -59,10 +59,14 @@ curl -fsS http://127.0.0.1:8080/v1/completions \
 
 The DFlash2 badge shows **committed tokens per verification round** across requests since startup. The eight is the maximum block size. The counter includes the target's correction or bonus token and can include a stop token. The DFlash2 panel breaks down the same measure for copied and neural proposals. Compare these values with decode tokens per second because wider blocks take longer to verify.
 
-The optimizations are on by default when their conditions apply. Set a switch before starting a new process to compare paths.
+Set these variables before starting the CUDA TP2 server. Tree verification, Q8 prefill exchange and an unequal vocabulary split are opt-in. Validate both quality and speed on your workloads. Changing the verification order or precision can change the generated text even at temperature zero.
 
 | Setting | Effect |
 |---|---|
+| `FERRENCE_DFLASH_TREE=1` | Let the server verify alternative continuations within eight rows when `--verify-m auto`, CUDA graphs, NVFP4 weights, Q8 KV and a supported Q8 DFlash2 selector are active. Unsupported configurations keep linear verification. |
+| `FERRENCE_TP_HEAD_PERCENT=60` | Give rank 0 approximately 60% of the output vocabulary projection. The equal split is the default. Values 50–75 move whole 8,192-row strides to rank 0. This leaves the expert split unchanged. |
+| `FERRENCE_PF_AR_Q8=1` | Compress large, host-staged prefill exchanges to signed bytes with one FP32 scale per 32 values. This is lossy and applies from 256 tokens at width 2,048. The default uses BF16. |
+| `FERRENCE_PF_STRIPES=4` | Divide the host-staged prefill exchange into 2, 4, 8 or 16 stripes. Defaults to 4. |
 | `FERRENCE_NO_PF_PIPELINE=1` | Use the original BF16 exchange for large host-staged prefill reductions. Direct GPU peer transfers and small messages already use the original path. |
 | `FERRENCE_NO_ROLLBACK_GRAPHS=1` | Run DFlash2 rollback operations individually while leaving other CUDA graphs enabled. |
 | `FERRENCE_COPY_MIN_MATCH=32` | Require this many matching tokens before reusing a continuation. The TP2 NVFP4 default is 32. Values 4–64 override the minimum, and 0 disables copy drafting. |
