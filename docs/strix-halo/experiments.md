@@ -1,0 +1,82 @@
+# Strix Halo tuning notes
+
+See [the single-user results and commands](README.md) for the end-to-end comparison. This log records how each change was chosen. M means input tokens in one forward pass, including the current token for speculative verification. Q4, Q5 and Q8 below refer to the model variants. An individual layer can use several weight formats.
+
+## Scope and controls
+
+- The baseline is `4de697f`. Native path measurements use one visible 8060S and the stock HIP runtime unless stated. A separate runtime was compared using the same binaries. No settings for clocks, voltage or memory reservation were changed.
+- Kernel timings below come from isolated sweeps on this GPU. Each arrow compares the same shape and inputs. The sweeps informed kernel selection. Some used prototype binaries. End-to-end gains cannot be added across rows. Use the checked-in benchmarks to quantify the combined effect.
+- Discarded early incremental builds when their symbol tables showed that Cargo had reused a newer HIP object for an older source archive. Subsequent variants used fresh source directories, forced rebuilds of native inputs and checksums. Request pairs with the same executable hash are rejected by the harness. The original release baseline had a separate build.
+- A repeat of the same baseline with the same token tape changed 18 and 23 target argmaxes on the 1,117 and 2,533 token prompts. It matched exactly on two short prompts. The grouped MoE down projection had atomic FP32 additions whose order varied between runs. The Strix prefill path gives each selected expert its own result in temporary space, then sums in top-k routing order. Two independent replays matched on all 498 rows. Initial 4,096 / 8,192 token Q5 rates were 996 / 985 before and 994 / 986 after ordering. This became the numerical control.
+- Kept the packed quantized formats, KV representation, verification rule and FP32 reduction trees. Rejected several faster variants that changed rounding. The ordered reduction is an intentional change to the summation order relative to master. Natural completions can also diverge when changing the grouping of input tokens into verification rounds.
+
+## First-request mismatch
+
+A 37-token prompt occasionally produced the same first token but different draft IDs on the very first request. The exact problem disappeared in a layer dump. One run had 127 consecutive good repeats after the failure. Other launches of the same binary passed all 128. Waiting after the engine reset, varying the file cache, comparing 1,010 intermediate buffers and changing runtime did not explain the pattern.
+
+The ordered reduction reuses an existing workspace as an inverse route table. Its original initialization used the default stream. The [HIP runtime implementation of device fills](https://github.com/ROCm/rocm-systems/blob/develop/projects/clr/hipamd/src/hip_memory.cpp#L3770-L3798) can enqueue a fill without waiting for completion. Ferrence deliberately creates nonblocking compute streams. A fill finishing late could therefore zero the table **after** the compute stream built it.
+
+In a diagnostic build I released prefill scratch before each 37-token trial, varied queued work on the default stream and compared draft IDs, confidences and two full target rows. With both clears on the default stream, 3/32 trials matched the reference. Moving only the activation clear still yielded 3/32. Moving both clears to the compute stream gave 32/32. In an independent test, emulating a late clear of just the first layer's routing table reproduced the original three hashes exactly. Clearing a later layer or the contribution buffer produced distinct signatures.
+
+After the fix, the uninstrumented long replay matched the ordered control byte for byte across 756 rows and all six prompt sizes. The change also handles a new maximum batch after the first request. The prefill test now builds a fresh routing table on a nonblocking stream. The long replay starts with this short case before any warm-up.
+
+## Prefill
+
+| Change tested | Isolated measurement | Decision |
+|---|---|---|
+| Finish intermediate chunks after their last state update | Q5 batch 512, 4,096 and 8,192 tokens, 959 to 996 and 945 to 985 tokens/s | Skip the unused terminal mixer only when there is no output to read. Keep all state and required feature taps. |
+| Q6_K GDN projection, K=2,048 and N=12,288 | M=512, 3.599 to 1.033 ms including conversion | Tile the FP16 conversion for Wave32 WMMA. The large projected weight matrix is consumed in the same inner-product order. |
+| Q6_K direct conversion for short prompts | M=22, 1.727 to 0.137 ms. M=32/128/256, 604/637/750 to 102/278/550 µs compared with the packed path | Use direct fragments through M=256 on supported shapes. Keep the packed path for large batches. Reordered accumulators failed parity. |
+| Packed activations for dense Q8_0 | 11,397-token Q5 prompt, 1,122 to 1,203 tokens/s. Five matching response hashes | Reuse the packed activations across output channels. Prevent reassociation of activation scaling by the fast-math compiler. |
+| Split grouped experts into eight independent workgroups | Skewed M=2,048 Q5 gate/up, 9.96 to 7.86 ms. Balanced Q5, 7.85 to 8.23 ms | Dropped the unconditional split. |
+| Stage one tile per group of eight waves using local data share | Balanced M=512 Q4/Q5/Q8 gate/up, 2.316/2.837/3.476 to 1.621/1.851/2.691 ms | Keep eight waves. Four and eight waves tied at 1,308 tokens/s for 13,305 tokens. Eight reused a single staged activation tile. |
+| Stage the expert down projection | Q6_K M=512, 1.658 to 1.198 ms. M=1,536, 3.095 to 2.116 ms | Keep the version with explicit fused multiply-add order. The first version differed by up to 4.47e-8. |
+| Fuse the gated mean in the HC mixer | M=512, 206 to 105 µs. M=1,536, 966 to 445 µs | Preserve the original reduction tree. An unroll-by-four variant drifted. |
+| Tile causal GDN convolution and use packed Q/K loads in recurrent prefill | M=512, convolution 280 to 73 µs, recurrence 578 to 354 µs. M=1,536, 1,007 to 460 and 1,848 to 1,291 µs | Keep for prefill. Avoid at M=8, where recurrence regressed. Rejected a two-step unroll that perturbed state. |
+
+## Sparse attention and long context
+
+| Change tested | Isolated measurement | Decision |
+|---|---|---|
+| Wave32 stable selection and ballot compaction | M=8 at 17,129 and 65,535 context, 76 to 32 and 194 to 98 µs | Use lane-ordered compaction with the same tie breaking. Test equal, zero, random and incomplete groups. |
+| Group independent prefill queries | M=512 at 65,535, 5.104 to 3.345 ms | Reuse space for up to 128 queries. Extra scratch is bounded by the score buffer for a 1M context. |
+| Hierarchical selection for dynamic positions | M=8 with 16,383/65,535/262,143 pooled keys, 49/216/1,071 to 24/45/109 µs | Partition large scans and merge exact local winners. |
+| Split static selection for very long prompts | M=512 near 1M, 75.50 to 51.79 ms. At 250,353 prompt tokens, 1,369 versus 1,371 tokens/s with identical replies | Limit to long contexts. A threshold crossing late in a prompt has little effect on total prefill. |
+| Reuse Q8 sparse K/V and pair exponentials | The first staged variant reduced a 17K attention pass from 9.34 to 6.96 ms with a 4.84e-8 error. A later exact variant took 7.30 ms. Pairing reduced 7.76 to 7.23 ms in a separate sweep | Preserve rounding for complete groups and the causal tail separately. Compare scores, selected IDs and attention outputs, including partial rows. |
+| Reuse duplicate Wave32 sums across two, four or eight queries | With selection included, M=8 at 262,143 tokens, 186 to 146 µs. At 1,048,447 tokens, 706 to 604 µs. Q5 batch 1,536 at 65,122 tokens, 1,592 to 1,608 prefill tokens/s and about 91 decode tokens/s in both runs | Keep the lane permutations. Check every raw FP32 score as well as the final selected IDs. |
+| Size the static score tiles for very long contexts | Swept 313 configurations. At M=512 and 262,144 / 524,288 / 1,047,813 context, selection fell from 8.43 / 20.64 / 49.56 to 7.82 / 16.52 / 34.85 ms. The combined score and selection pass at M=129 near 1M took 12.61 vs 8.43 ms. | Use groups of 40 for long scans starting at 196,608. At a 1M token capacity the score scratch per stage grows from 16 to 41.875 MiB. Keep support for callers with smaller buffers. |
+| Replace dense attention with a half-precision Wave32 variant | Up to 0.01 drift from omitted half rounding. Explicit conversion still differed by about 1e-6 and slowed long inputs | Discarded. Fixed a shared-memory bound for the existing 16-row causal tail. Excluded old M=16 timings from comparisons. |
+
+## Decode, speculation and graph scheduling
+
+Reviewed the NVIDIA TP2 recurrent replay (`fe0079c`), ring-bounded injection (`2813347`), stream-ordered scratch (`39c386a`), copy filtering (`c01d0f7`), branch verification (`1496f07`), draft geometry checks (`7c52b2e`) and paired workload reports through `34a3f72`. TP2's prompt weight reuse also motivated the grouped tiling experiments. PCIe exchange, FP8 and NVFP4 techniques have different operands and traffic on a single APU.
+
+| Experiment | Result | Decision |
+|---|---|---|
+| Batch recurrent recovery by stage | Synchronized partial recovery, 0.678 to 0.548 ms on Q5. About 0.2–0.3% in a matched HTTP comparison | Replay every retained prefix including full acceptance. Test 1 through 16 inputs, convolution history and subsequent state. |
+| Keep speculative recurrent state read-only | M=2/4/8, 25.82/27.53/30.82 to 13.76/15.75/19.51 µs per layer. Four matching Q5 pairs, 89.06 to 90.13 tokens/s | Avoid materializing intermediate states. Replay from saved inputs after the prefix is known. |
+| Keep top-16 candidates in registers | Draft shortlist of 98,304, 177 to 31 µs. Full sampler at 248,320 and M=8, 219 to 37 µs | Keep both with stable ties. Include graph replay, boundaries and equal scores in tests. |
+| Join two static stage graphs on one GPU | Q5 with fixed timing table, 88.56 to 89.91 and 88.54 to 89.94 tokens/s in opposite orders. Q4, 98.09 to 99.59. Q8, 86.43 to 87.60 after repeating with the full PLE mapping warm. Same responses and zero major faults | One launch through M=8. Wait for the other stream's rollback before starting. Retain two graphs for M=16 and separate devices. |
+| Fuse routing and grouping | 6.98 to 4.4 µs, 98.99 to 99.45 tokens/s on four Q5 cases | Parked. The prototype duplicated routing code for a small single-run gain. |
+| Repack HC weights by channel | 19.66 to 18.63 µs at M=8 | Parked. Under 0.1 ms per round for another permanent weight layout. |
+| Change adaptive gamma from 1.15 to 1.65 | Q5 warm ABBA, 14 cases, 352-token budget, 89.22 to 88.37 tokens/s. Acceptance 48.6% to 55.3%, commits per round 2.54 to 2.41 | Keep 1.15. Smaller rounds inflated acceptance while yielding fewer tokens per second. Earlier 224-token tests had large page-fault imbalances. |
+| Fit a conditional acceptance model | Held out two task names per fold across 40 non-edit trajectories. Logistic models using depth, neighboring confidence, suffix length and prompt agreement projected 75.40 tokens/s at best. The original gamma predicted 74.12 and gamma 1.65 predicted 75.32. | Rejected. The incremental gain over the simpler proposal was small and its live result had already contradicted the model. The simulated policy uses recorded median costs and a fixed token tape. |
+| Shorten the drafter shortlist or adjust its prior | A 32,768 shortlist lost 1.31 tokens/s in trace simulation. A 49,152 shortlist augmented with history suggested at most 0.52 tokens/s with assumed overhead | Keep 98,304 for these runs. No change to candidate scoring. |
+| Branch verification inspired by TP2 | Checked 3,840 rounds of seven conditional scores on the GPU. Argmax matched and probabilities differed by at most 9.71e-7 against CPU. On ten non-edit tapes a modeled extra branch raised commits from 2.37 to 2.54 but lowered predicted throughput from 79.75 to 77.18 tokens/s | Offline projection only. Rejected a multi-branch KV, QSA, PLE and recurrent rollback implementation. |
+| Gate copy drafts on an acceptance moving average | Eight Q5 cases, 98.74 to 99.04 tokens/s with four changed replies. A fixed longer minimum match hurt held-out edits | Dropped the extra threshold. |
+| Use prompt alignment after systematic edits | Q8 warm, unchanged 23-line edit hash, 135.94 to 176.89 tokens/s, 5.18 to 6.88 commits per round. Revision produced all 24 requested lines in both runs but changed the explanation | Bound the number of bigram anchors and recent tokens. Check every proposed token with the original target. |
+| Widen copy verification to 16 | Unrestricted widening hurt two Q5 edits, 203 to 142 and 154 to 83 tokens/s. Guarded widening with aligned prompt matches recovered 222 and 191 tokens/s in a later comparison | Leave `FERRENCE_COPY_M16=1` opt-in. Check position, room, match strength, previous acceptance and workspace generation. |
+
+## Unified memory and runtime
+
+Cold PLE tests used the same executable, static timing table and fresh XFS reflinks of the two GGUF shards for each process. Each run included one warm-up, Python, dialogue and a 9,100-token request with a 384-token output limit. All 12 paired output hashes and verification histograms matched including warm-ups. Each quant had one pair, with prefetch first for Q4 and second for Q5 and Q8.
+
+| Quant | Startup seconds, demand → prefetch | Major faults across requests | Decode tokens/s | Elapsed including startup and warm-up, seconds |
+|---|---:|---:|---:|---:|
+| Q4 | 19.01 → 21.20 | 32,411 → 0 | 64.53 → 78.84 | 47.00 → 44.89 |
+| Q5 | 17.60 → 21.23 | 28,502 → 0 | 69.61 → 83.22 | 43.97 → 43.73 |
+| Q8 | 30.65 → 36.52 | 32,363 → 0 | 59.39 → 72.02 | 60.25 → 61.86 |
+
+`FERRENCE_PREFETCH_PLE=1` populates the Linux file mapping during loading. Use it for predictable service latency when enough memory is available. Q8 added more startup time than this short session recovered. The harness's `--prime-ple` is a separate control that warms both sides outside request timing.
+
+At 512 tokens, a 50-round M=8 replay on the original executable with the stock runtime took 33.57/35.17/41.52 ms for Q4/Q5/Q8. The alternate libhrx runtime took 32.48/34.11/40.69 ms. A no-op graph kernel took 1.72 versus 0.38 µs. These are separate runtime experiments. The benchmark does not change the production runtime or require a replacement library.

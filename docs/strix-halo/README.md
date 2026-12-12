@@ -1,0 +1,66 @@
+# Single-user inference on Radeon 8060S
+
+This is the native HIP engine on one Strix Halo APU. The workload is Qwen4-35B-A3B serving one request at a time with DFlash2, INT8 KV, automatic verification and a 98,304-token drafter shortlist. These numbers compare master at `4de697f` with the optimized build on the same machine. The discrete GPU did no work for either build.
+
+[Reproduce the runs](reproduce.md) · [Per-workload data and controls](results/README.md) · [Successful and rejected experiments](experiments.md)
+
+## What changed for one user
+
+File edits saw the largest decode gains. The copy drafter can find the source passage again after a change and reuse a consistent replacement it has seen twice. The target still verifies each proposal. Removing the three edit tasks leaves a decode gain of 7.0% on Q4, 6.1% on Q5 and 9.0% on Q8.
+
+Each row covers 40 matched requests per build, with four 17,129-token inventory prompts among them. Decode is pooled across measured outputs. Long prefill is the median for those four prompts and long decode pools their outputs. Wall time is the sum for all 40 requests. The arrows go from master to the candidate.
+
+| Weights | Decode tok/s | Change | Long prefill tok/s | Change | Long decode tok/s | Wall s | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q4 | 89.0 → 100.6 | +13.1% | 1,056 → 1,434 | +35.8% | 85.6 → 91.3 | 238.0 → 201.2 | −15.5% |
+| Q5 | 87.0 → 97.0 | +11.5% | 914 → 1,471 | +61.0% | 80.0 → 80.5 | 256.0 → 204.9 | −20.0% |
+| Q8 | 76.2 → 87.2 | +14.3% | 1,035 → 1,481 | +43.1% | 72.9 → 85.6 | 268.0 → 223.0 | −16.8% |
+
+For Q5, processing the long prompt took a median of **11.65 seconds**, down from 18.75 seconds. Median time to receive the entire response fell from 25.11 to 18.31 seconds. Long decode alone was nearly flat. Some short responses slowed down. For the loop fix and invoice together, Q4 and Q8 decoded 3.9% and 6.0% more slowly. The eight short responses on each model still took about three seconds in total.
+
+The two orders, master first and candidate first, agree on the direction of the pooled speed change for all three quants. Repeating a few prompts does not measure the range of possible real workloads. The [full breakdown](results/README.md) includes exact reply counts, thermal samples and the effect of excluding edits.
+
+### DFlash2 and adaptive verification
+
+| Weights | Rounds | Mean verification width | Copy rounds | Committed tokens per round | Accepted drafts |
+|---|---:|---:|---:|---:|---:|
+| Q4 | 5,820 → 5,286 | 4.32 → 4.53 | 960 → 689 | 2.54 → 2.81 | 46.35% → 51.18% |
+| Q5 | 5,761 → 5,289 | 4.35 → 4.52 | 1,062 → 723 | 2.57 → 2.79 | 46.85% → 51.03% |
+| Q8 | 5,947 → 5,283 | 4.04 → 4.27 | 939 → 596 | 2.49 → 2.81 | 49.01% → 55.35% |
+
+One position per round is guaranteed by the target. A width of eight tests seven drafts. These counts include the copy path. During Q5 edits the verifier committed 5.38 positions per round, up from 3.68. In conversation that change was much smaller at 1.82 to 1.88. This is why the mix of requests matters.
+
+The runner keeps the live timing table and gamma 1.15. A larger gamma raised acceptance in a separate test but reduced committed tokens per second. The [experiment log](experiments.md#decode-speculation-and-graph-scheduling) also covers shorter shortlists, conditional ranking, branch verification, copy thresholds and wider verification. The engine now batches recovery for the committed prefix, including full acceptance. It limits commits by the first stop and the remaining generation budget.
+
+### Task checks and numerical agreement
+
+Both builds returned the requested Python loop, the changed TOML file and all requested lines for the two longer edits in all 12 trials per task. Both found the embedded passphrase in 12 of 12 long prompts. They returned valid UTF-8. Both **failed all 12 strict invoice JSON checks**. The paid IDs and total were correct after removing Markdown fences. The default chat and Rust cases spent the 512-token budget on reasoning in both builds. The non-thinking chat variant returned visible answers. A token rate alone does not indicate a finished or correct response.
+
+Only **36 of 120** live replies matched master exactly, counting text, reasoning, length and finish reason. Master uses atomic additions in expert prefill, and its own outputs vary. Adaptive scheduling can also change which tokens the target processes together. The optimized path sums experts in routing order. The comparisons below isolate arithmetic changes from changing text.
+
+- With the same input tokens and verification schedule, the optimized engine agreed byte for byte with the [ordered control](reproduce.md#numerical-controls) on Q4, Q5 and Q8. Each comparison covered 498 rows of 248,320 FP32 target logits, draft IDs, confidences and predicted tokens. This also checks rows that were later discarded.
+- The extended Q5 comparison was identical on another 756 rows, through a 36,947-token prompt, with the control collecting the entire draft history. These comparisons include the first request after loading. The [first-call race](experiments.md#first-request-mismatch) had to be fixed before they passed.
+- The ordered control contains prefill and ring fixes. It isolates the effects of later changes. It cannot establish bitwise equivalence to the original atomic reduction.
+
+## Where the time goes
+
+**Decode is primarily limited by weight traffic in unified memory.** The installed memory configuration implies 256 GB/s at the pins. The 256 MiB streaming-copy test measured 214 GB/s counting both reads and writes. On the original build, selected dense and grouped expert projection kernels ran close to this rate. Their combined dispatch times accounted for 58–70% of the measured M=8 interval.
+
+| Master at M=8 | Selected projections, ms | Share of elapsed | Request volume per step, GB | Effective GB/s | Time outside GPU kernels, ms |
+|---|---:|---:|---:|---:|---:|
+| Q4 | 20.085 | 58.2% | 4.053 | 207.3 | 2.367 |
+| Q5 | 24.989 | 70.2% | 5.118 | 208.5 | 2.257 |
+| Q8 | 28.692 | 67.3% | 5.986 | 215.5 | 2.277 |
+
+Each replay starts at 512 context tokens, verifies eight inputs and retains four. The timing pass measured 15 complete intervals after warm-up. A separate serialized pass counted ten rounds with warm-ups. The [profile helper](../../scripts/profile_strix.py) groups the same expert, direct Q6_K and tiled DP4A kernels in each. It multiplies the GCEA read and write request counts by 32 bytes, calibrated with the copy test, and divides by their combined kernel duration. These are cache-side requests. Values above the copy result can occur. The counters do not give a direct reading of physical DRAM traffic. The profiler advised a different clock preset for stable counter collection, so treat rates as diagnostic.
+
+Time outside the union of kernel intervals includes transfers, the host and profiling overhead. These gaps total about 5–7% of elapsed replay time. A separate test with a faster graph runtime reduced dispatch cost, but most of the time still went into GPU kernels. Joining both stages into a single HIP graph for M=2 through 8 saved about 1.5% in matched serving tests.
+
+**Prefill has different limits.** Many prompt rows reuse the same weights. Conversion, tiled matrix operations, reductions and sparse attention take a larger share. For example, the original Q5 batch of 512 spent 97 ms in one dense FP16 WMMA kernel family and 189 ms in grouped expert projections out of 491 ms elapsed. Reusing activations in local data share, changing the Q6_K conversion path, preserving the reduction order when fusing the mixer and skipping the unused last-layer output of intermediate batches produced much larger gains here. Long prompts also spend increasing time scoring and selecting sparse attention blocks.
+
+## Hardware and scope
+
+- Ryzen AI Max+ 395, integrated Radeon 8060S, gfx1151, 40 compute units with Wave32. The firmware reported eight 16 GiB LPDDR5 devices at 8,000 MT/s with a 32-bit data width each. Linux reported 123.5 GiB of system memory, 2 GiB reserved as VRAM and a 114 GiB GTT aperture. The APU shares system memory with the CPU.
+- Fedora 45, Linux amdgpu 7.3.6-300.fc45.x86_64, ROCm 10.2.0, HIP 7.17.26434, AMD Clang 24.0.0git and Rust 1.100.0. Stock `libamdhip64` SHA-256 `5f6db6a4649a4f75d1a40f4a21fafa9e1448fdadc0c530726759af3c5dc8869e`.
+- Single-architecture `hip` build, both pipeline stages resident on the 8060S. No host overflow for experts. The primary comparison used a 65,536-token context, maximum batch 512, graphs on, no prefix cache, temperature zero, gamma 1.15 and a 512-token generation cap. Mapped embeddings were warmed on both sides before measurement.
+- The host retained its existing `high` clock policy. Frequency still varied under load. See [measurements by run order](results/README.md#order-and-clocks). No changes to power limits, firmware, clock settings or service configuration were needed.

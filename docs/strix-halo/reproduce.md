@@ -1,0 +1,303 @@
+# Reproduce the Strix Halo measurements
+
+See [the results](README.md) and [experiment log](experiments.md).
+
+Use a Linux host with a single idle Radeon 8060S visible to ROCm. These commands create disposable source trees and use separate Cargo output directories. They leave other checkouts, serving ports and clock settings alone. Run from the candidate checkout with the PR history available. Use a filesystem with space for four release builds and at least 10 GB for traces. Keep the environment in a single Bash session. Set `Q4`, `Q5` and `Q8` to the absolute paths of the first GGUF shards and `DRAFT` to the absolute path of the Q8_0 drafter.
+
+```bash
+set -euo pipefail
+export HIP_ARCH=gfx1151 ROCR_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1
+unset FERRENCE_STATIC_TMS FERRENCE_COPY_M16 FERRENCE_NO_COPY_DRAFT
+unset FERRENCE_KV_VRAM_CTX FERRENCE_PREFETCH_PLE FERRENCE_NO_BATCHED_RECOVERY
+unset FERRENCE_NO_ASYNC_DRAFT FERRENCE_WMMA_M FERRENCE_NO_QSA
+unset STRIX_LONG_REPLAY STRIX_WIDE_REPLAY STRIX_FULL_TAPS STRIX_EAGER
+export PATH=/opt/rocm/bin:$PATH
+export LD_LIBRARY_PATH=/opt/rocm/lib
+root=$PWD
+out=$(mktemp -d)
+echo "$out"
+unset CARGO_TARGET_DIR
+flags=(--locked --release --no-default-features --features hip)
+for entry in base=4de697f testbase=3f36fa9 ordered=0d12f5b perf=HEAD
+do
+    dest="$out/${entry%=*}.src"
+    mkdir "$dest"
+    git archive "${entry#*=}" | tar -xf - -C "$dest"
+    if [[ $entry == ordered=* ]]; then
+        # Backport the workspace synchronization change by itself.
+        git diff -U2 ec1ef1d^ ec1ef1d -- cuda/prefill_blas_impl.cuh |
+            (cd "$dest" && patch -p1 -F0)
+    fi
+    (cd "$dest" && cargo build "${flags[@]}")
+    cp "$dest/target/release/ferrence" "$out/${entry%=*}"
+done
+"$out/perf" --probe
+(cd "$out/perf.src" && bash scripts/test_strix.sh)
+```
+
+Check the probe for the 8060S before proceeding. The single-device HIP path uses both pipeline stages on this APU. Stock ROCm is the primary runtime. Record any environment overrides and check that the same runtime actually loaded for each pair. For a new run use an empty output directory. Benchmark logs and reply files are created exclusively.
+
+## Matched HTTP requests
+
+```bash
+common=(--dflash "$DRAFT" --kv q8 --vocab 98304 --verify auto --gamma 1.15
+        --ctx 65536 --batch 512 --cache-mb 0 --prime-ple --tokens 512
+        --reps 2 --rows 720 --cases code,rust,chat,brief,fix,invoice,patch,edit,revision,long)
+for quant in Q5 Q4 Q8
+do
+    for order in ab ba
+    do
+        pair=(base perf)
+        if [[ $order == ba ]]; then pair=(perf base); fi
+        result="$out/$quant-$order"
+        python3 scripts/bench_strix.py --model "${!quant}" "${common[@]}" \
+            --output "$result.jsonl" --replies "$result-replies.jsonl" \
+            "$out/${pair[0]}" "$out/${pair[1]}"
+    done
+    python3 scripts/compare_strix.py --allow-drift "$out/$quant-ab.jsonl" "$out/$quant-ba.jsonl"
+done
+```
+
+Each server gets one 1,121-token warm-up before measured requests. The harness starts a fresh server on loopback port 18064 and checks the device, health, request count, cache and DFlash counters. `--prime-ple` touches pages in the second shard before the warm-up to reduce first-touch disk stalls. Check `major_faults` to see whether any were still evicted. It is specific to these two-shard models. For a cold run replace that option with `--cold-reflink DIR`, where DIR is on the same copy-on-write filesystem as the GGUFs. The latter uses private inodes and leaves the system page cache in place. Avoid combining the two options when measuring initial disk faults. Use `--cache-mb 4096` to add a prefix extension, an unrelated request and a full restore. Omit `--dflash` to run the autoregressive control.
+
+The prompt hash includes the full request. Only the inventory changes between repetitions, with a matching report number for each pair. `chat` uses the default reasoning behavior and `brief` disables thinking on the same dialogue. Compare each pair of executables and each configuration separately. By default the comparator requires identical reply hashes, lengths and stop reasons, including warm-ups. `--allow-drift` reports live differences while still checking the inputs, configuration, retrieval, counters and run completeness.
+
+For clock and temperature sampling, set `GPU` to the sysfs device directory of the measured card (for example `/sys/class/drm/card1/device`). Check the card assignment locally. In the loop above, prefix each benchmark command with `python3 scripts/strix_telemetry.py "$GPU" "$result.csv"`. Keep the CSV next to its corresponding JSONL with the same stem. Use these readings to check for changes in temperature, power or clock distribution. The wrapper reads the system state and leaves the performance policy alone.
+
+### Additional controls
+
+```bash
+q5_run() {
+    local stem=$1 left=$2 right=$3
+    shift 3
+    python3 scripts/bench_strix.py --model "$Q5" --prime-ple --reps 1 \
+        --output "$out/$stem.jsonl" --replies "$out/$stem-replies.jsonl" \
+        "$@" "$out/$left" "$out/$right"
+}
+focus=(--dflash "$DRAFT" --tokens 256 --rows 720 --cases code,chat,edit,long)
+FERRENCE_STATIC_TMS=1 FERRENCE_NO_COPY_DRAFT=1 q5_run fixed ordered perf \
+    --dflash "$DRAFT" --verify 8 --tokens 384 --rows 720 \
+    --cases code,rust,chat,brief,fix,invoice,patch,edit,revision,long
+python3 scripts/compare_strix.py --baseline ordered "$out/fixed.jsonl"
+
+FERRENCE_STATIC_TMS=1 q5_run eager base perf "${focus[@]}" --no-graphs
+FERRENCE_STATIC_TMS=1 q5_run cached base perf "${focus[@]}" --cache-mb 4096
+FERRENCE_STATIC_TMS=1 q5_run fp16 base perf "${focus[@]}" --kv f16
+FERRENCE_STATIC_TMS=1 FERRENCE_KV_VRAM_CTX=4096 \
+    q5_run spill base perf "${focus[@]}"
+q5_run ar base perf --tokens 160 --rows 720 --cases code,chat,edit,long
+FERRENCE_STATIC_TMS=1 q5_run fullvoc base perf "${focus[@]}" --vocab 0
+FERRENCE_STATIC_TMS=1 q5_run sample base perf --dflash "$DRAFT" \
+    --cases sample,fix,invoice,brief --tokens 256
+q5_run answers5 base perf --dflash "$DRAFT" --cases rust,chat,brief --tokens 4096
+
+for wide in 0 1
+do
+    FERRENCE_STATIC_TMS=1 FERRENCE_COPY_M16=$wide python3 scripts/bench_strix.py \
+        --model "$Q5" --dflash "$DRAFT" --tokens 512 --rows 720 --prime-ple --reps 1 \
+        --cases code,chat,edit,patch,revision,long --output "$out/wide-$wide.jsonl" "$out/perf"
+done
+
+FERRENCE_STATIC_TMS=1 q5_run million base perf --dflash "$DRAFT" \
+    --ctx 1048576 --batch 1536 --cases long --tokens 256 --rows 40400
+```
+
+The last test needs room for the extra KV and takes considerably longer than the short suite. The ordinary KV placement uses the engine's default spill threshold. A single retrieval is a functional check. Look at the actual prompt count and passphrase as well as throughput. The full-vocabulary run keeps the Q8_0 drafter. The sampling control uses temperature 0.6 only for the first case and the usual greedy setting for the others. The two wide runs intentionally change the setting on a single executable, so inspect their per-request records separately. Prefix restore has a separate `restore_ms` field. A cached token never counts as a new prefill token.
+
+For the boundary regression, run a single candidate with `--model "$Q5" --dflash "$DRAFT" --ctx 2048 --verify 8 --cases boundary --reps 10 --tokens 10`. Check the output counts 1 through 10, a length stop and a prompt plus generation total of 2,048. Earlier builds can stop after one token.
+
+## Numerical controls
+
+The unmodified master uses floating-point atomic additions in sparse expert prefill. Arrival order can change the result even across runs of the same executable. `testbase` contains the native HIP test-linkage fix only. `ordered` includes the early prompt-state, ring and copy-bound fixes plus a reduction in router order. The synchronization patch orders its new workspace clears on the consuming stream. Without that patch the first prefill could overwrite freshly computed routing positions. Use the latter to isolate numerical drift in subsequent optimizations. The helper modules below are compiled only for tests.
+
+```bash
+for build in testbase ordered
+do
+    src="$out/$build.src/src"
+    cp src/strix_quality.rs src/strix_reference.rs "$src/"
+    printf '\n#[cfg(test)]\nmod strix_quality;\n' >> "$src/main.rs"
+done
+cp src/strix_replay.rs "$out/ordered.src/src/"
+printf '\n#[cfg(test)]\nmod strix_replay;\n' >> "$out/ordered.src/src/main.rs"
+
+run_test() {
+    local build=$1 test=$2
+    (cd "$out/$build.src" && cargo test "${flags[@]}" -- \
+        "$test" --exact --ignored --nocapture --test-threads=1)
+}
+export STRIX_DRAFT="$DRAFT" STRIX_EXAMPLES="$root/scripts/strix-quality.jsonl"
+for quant in Q5 Q4 Q8
+do
+    export STRIX_MODEL="${!quant}"
+    for label in testbase-a testbase-b ordered perf
+    do
+        STRIX_SCORES="$out/$quant-$label.scores" \
+            run_test "${label%-?}" strix_quality::score_continuations
+    done
+    cmp "$out/$quant-ordered.scores" "$out/$quant-perf.scores"
+    for build in ordered perf
+    do
+        STRIX_TRACE="$out/$quant-$build.ref" \
+            run_test "$build" strix_replay::replay_logits
+    done
+    cmp "$out/$quant-ordered.ref" "$out/$quant-perf.ref"
+done
+```
+
+Scores contain example name, position, supplied token, target argmax and negative log probability in nats. The fixed text test computes a full FP64 softmax on the CPU over target logits. It uses the target graphs with eight inputs and feeds back the supplied text. The replay test instead cycles through widths 2 to 8 with partial and full commits. It saves the first output, seven draft IDs and confidences per round, every verified argmax and all 248,320 FP32 logits for every row, including rejected rows. The ordinary replay uses about 495 MB per file.
+
+```bash
+export STRIX_MODEL="$Q5"
+STRIX_LONG_REPLAY=1 STRIX_FULL_TAPS=1 STRIX_TRACE="$out/long-ordered.ref" \
+    run_test ordered strix_replay::replay_logits
+STRIX_LONG_REPLAY=1 STRIX_TRACE="$out/long-perf.ref" \
+    run_test perf strix_replay::replay_logits
+cmp "$out/long-ordered.ref" "$out/long-perf.ref"
+for eager in 0 1
+do
+    STRIX_WIDE_REPLAY=1 STRIX_EAGER="$eager" STRIX_TRACE="$out/wide-$eager.ref" \
+        run_test perf strix_replay::replay_logits
+done
+cmp "$out/wide-0.ref" "$out/wide-1.ref"
+```
+
+The long replay uses 3,072-token batches and contexts through 36,947. It crosses the drafter ring and hierarchical selection thresholds. The wide test alternates 16 and 8 rows across six prompts. It grows prefill scratch after graph capture, then returns to the starting length. `STRIX_EAGER=1` disables target graphs in the replay while keeping the drafter graph.
+
+### Repeated continuation scores
+
+The second set uses two cuts from each of the 21 Rust and Markdown files selected in the base revision. The SHA-256 of the 42-line input here was `7473b89035035c3729df68821b8982cc6b5f8ca617a129a4a42fff221a4d782b`. Use the same file on both sides. The comparator checks names, token positions and supplied tokens. It does not record the input prefixes.
+
+```bash
+# Four more baseline passes through the same 16 examples.
+for n in 1 2 3 4
+do
+    cat scripts/strix-quality.jsonl
+done > "$out/four.jsonl"
+
+python3 scripts/strix_source_examples.py "$out/base.src" > "$out/source.jsonl"
+cat "$out/source.jsonl" "$out/source.jsonl" > "$out/twice.jsonl"
+for quant in Q5 Q4 Q8
+do
+    export STRIX_MODEL="${!quant}"
+    STRIX_EXAMPLES="$out/four.jsonl" STRIX_SCORES="$out/$quant-extra.scores" \
+        run_test testbase strix_quality::score_continuations
+    python3 scripts/compare_strix_scores.py "$out/$quant-perf.scores" \
+        "$out/$quant-testbase-a.scores" "$out/$quant-testbase-b.scores" "$out/$quant-extra.scores"
+
+    STRIX_EXAMPLES="$out/twice.jsonl" STRIX_SCORES="$out/$quant-base-text.scores" \
+        run_test testbase strix_quality::score_continuations
+    for label in ordered perf
+    do
+        STRIX_EXAMPLES="$out/source.jsonl" STRIX_SCORES="$out/$quant-$label-text.scores" \
+            run_test "$label" strix_quality::score_continuations
+    done
+    cmp "$out/$quant-ordered-text.scores" "$out/$quant-perf-text.scores"
+    python3 scripts/compare_strix_scores.py "$out/$quant-perf-text.scores" "$out/$quant-base-text.scores"
+done
+```
+
+### Public assistant reference
+
+For a separate target quality comparison, use the [Basalt Qwen4-35B-A3B assistant reference](https://huggingface.co/datasets/jesdga/basalt-quality-v2/blob/e14d1967ab5158458babf2b79c894667b6df20f5/qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors). Only the aggregate metrics for each conversation need to be retained. The script uses the same definitions and bootstrap seed as the TP2 comparison.
+
+```bash
+export STRIX_REFERENCE="$out/assistant.safetensors"
+curl -fL --proto '=https' -o "$STRIX_REFERENCE" \
+    'https://huggingface.co/datasets/jesdga/basalt-quality-v2/resolve/e14d1967ab5158458babf2b79c894667b6df20f5/qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors'
+echo "6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957  $STRIX_REFERENCE" | sha256sum -c -
+export STRIX_STRIDE=5
+for quant in Q4 Q5 Q8
+do
+    export STRIX_MODEL="${!quant}"
+    pair=(testbase perf)
+    if [[ $quant == Q5 ]]; then pair=(perf testbase); fi
+    for build in "${pair[@]}"
+    do
+        run_test "$build" strix_quality::reference::assistant_reference |
+            grep '^QUALITY ' > "$out/$quant-assistant-$build.txt"
+    done
+    python3 scripts/compare_strix_scores.py --assistant \
+        "$out/$quant-assistant-perf.txt" "$out/$quant-assistant-testbase.txt"
+done
+```
+
+Starting at conversation zero, score every fifth conversation at a 36,864-token context limit with batch 512. This includes 84 conversations, two of them with more than 8,000 tokens. Set `STRIX_STRIDE=1` for a separate full pass. Prefill the prefix before the first assistant prediction and feed the supplied tokens in groups of eight thereafter. A single trailing input is padded to two. Only rows predicting an assistant token count. No drafter runs during this check.
+
+Top-1 agreement uses the first reference ID. KL divergence uses the BF16 log probabilities of each stored ID and one combined bucket for the remaining probability mass. The denominator for the perplexity ratio includes only positions where the next token has a stored BF16 probability. Normalization of the measured logits uses the full vocabulary. For each metric the comparator draws 2,000 paired samples of whole conversations with replacement and reports the 2.5th and 97.5th percentiles of the difference. These intervals describe this sample and do not capture every source of run-to-run variation.
+
+### Baseline self-comparison
+
+The baseline has no method for skipping expired drafter taps. Always collect all taps in the test shim. Only use the ordinary 512-batch replay on this build. The first two prompts stay below the grouped expert prefill threshold. The trace prints the cumulative file length after each prompt. Compare the full file for the ordered control and the first two prompts for the atomic baseline. Later prompts exercise the variable summation order.
+
+```bash
+sed 's/!df.needs_prefill_taps(remaining)/false/' src/strix_replay.rs > "$out/testbase.src/src/strix_replay.rs"
+printf '\n#[cfg(test)]\nmod strix_replay;\n' >> "$out/testbase.src/src/main.rs"
+for quant in Q5 Q4 Q8
+do
+    export STRIX_MODEL="${!quant}"
+    for pass in a b
+    do
+        STRIX_FULL_TAPS=1 STRIX_TRACE="$out/$quant-$pass.ref" run_test testbase strix_replay::replay_logits
+        # Full bytes of the first two prompts with this exact vocabulary.
+        cmp -n 235411004 "$out/$quant-$pass.ref" "$out/$quant-perf.ref"
+    done
+    sha256sum "$out/$quant-"{a,b,ordered,perf}.ref
+done
+```
+
+### Prompt batch size
+
+The built-in prompt test uses a fixed repeating token sequence, a 256-token warm-up and three measurements with a state reset before each. These are synthetic target prefill numbers. Compare them with HTTP prefill separately.
+
+```bash
+for quant in Q5 Q8 Q4
+do
+    sizes=(512 1536)
+    if [[ $quant == Q5 ]]; then sizes+=(256 1024 2048); fi
+    i=0
+    for batch in "${sizes[@]}"
+    do
+        pair=(base perf)
+        if (( i % 2 )); then pair=(perf base); fi
+        for build in "${pair[@]}"
+        do
+            "$out/$build" --model "${!quant}" --kv-quant q8 --max-ctx 65536 \
+                --max-batch "$batch" --bench-prefill 6144,8192
+        done
+        ((i+=1))
+    done
+done
+```
+
+## Latency and counters
+
+```bash
+export FERRENCE_REPLAY_M8_ONLY=1
+replay=(--model "$Q5" --kv-quant q8 --max-ctx 65536 --max-batch 512
+        --bench-replay --replay-ctx 512)
+for build in base perf
+do
+    "$out/$build" "${replay[@]}" --replay-rounds 320
+    rocprofv3 --kernel-trace --memory-copy-trace --stats -f csv \
+        -d "$out/time-$build" -- "$out/$build" "${replay[@]}" --replay-rounds 16
+    python3 scripts/profile_strix.py "$out/time-$build"/*/*kernel_trace.csv
+    rocprofv3 --pmc GCEA_RDRAM_SIZE_REQ_sum GCEA_WDRAM_SIZE_REQ_sum \
+        -f csv -d "$out/counters-$build" -- "$out/$build" "${replay[@]}" --replay-rounds 6
+    python3 scripts/profile_strix.py "$out/counters-$build"/*/*counter_collection.csv --rounds 6
+done
+```
+
+For the copy reference, compile the repository microbenchmark against the clean baseline. Its static headings describe another GPU. The device line and single-device visibility determine where it actually runs.
+
+```bash
+(
+    cd "$out/base.src"
+    mapfile -t libs < <(find target/release/build -name libferrence_hip.a -type f)
+    test "${#libs[@]}" = 1
+    hipcc --offload-arch=gfx1151 -std=c++20 -O3 -I. scripts/microbench_r9700.hip \
+        "${libs[0]}" -o "$out/copy"
+    "$out/copy"
+)
+```
+
+Use separate invocations for timings and hardware counters. The latter serialize work here. Replay commits four of eight inputs per round without a drafter. Time between successive embedding kernels includes the preceding recovery and any host, transfer or scheduling gaps. Summing kernel times can double-count overlap between streams. The profile script also reports time outside the union of all kernel intervals. The timing command skips four warm-up rounds and uses 15 complete intervals from the remaining 16. The counter command includes four warm-ups and six measured rounds when reporting traffic per step. It sums the read and write requests of the same named projection kernels on both builds. When profiling a different model or context, check its kernel names and the round count before interpreting these totals. The built-in rollback timer measures asynchronous submission, so use whole intervals when judging a recovery change.
