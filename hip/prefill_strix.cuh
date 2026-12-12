@@ -20,6 +20,7 @@ static __global__ void k_strix_sum_routes(
 // Tile both operands while converting them. One 128 x 32 stripe is 512
 // adjacent uint4 loads. The 4 x 4 waves consume two consecutive K=16
 // fragments in the same order as the ordinary row-major FP16 kernel.
+template<int Rows, int Width>
 static __global__ void k_strix_pack_x(
     const float* __restrict__ src, __half* __restrict__ dst, int m, int k
 ) {
@@ -27,8 +28,8 @@ static __global__ void k_strix_pack_x(
     const int col = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     float4 v = {};
     if (row < m) v = *(const float4*)(src + (size_t)row * k + col);
-    const size_t tile = (size_t)(row / 128) * (128 * k) + (col / 32) * (128 * 32);
-    auto* out = (__half2*)(dst + tile + (row % 128) * 32 + col % 32);
+    const size_t tile = (size_t)(row / Rows) * (Rows * k) + (col / Width) * (Rows * Width);
+    auto* out = (__half2*)(dst + tile + (row % Rows) * Width + col % Width);
     out[0] = __floats2half2_rn(v.x, v.y);
     out[1] = __floats2half2_rn(v.z, v.w);
 }
@@ -90,6 +91,20 @@ static __global__ void __launch_bounds__(512) k_strix_gemm_f16(
     }
 }
 
+static __device__ __forceinline__ fc_pf_f16x16 strix_q6_fragment(
+    fc_i32x4 low, fc_i32x4 high, int pair, float scale
+) {
+    const auto packed = ((low >> (2 * (pair & 2))) & 0x0f0f0f0f) |
+                        (((high >> (2 * pair)) & 0x03030303) << 4);
+    fc_pf_f16x16 fragment;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int q = (packed[i >> 2] >> ((i & 3) * 8)) & 63;
+        fragment[i] = (_Float16)(float(q - 32) * scale);
+    }
+    return fragment;
+}
+
 // The small FP16 reference splits K=2048 into four interleaved sums.
 // Decode just one WMMA weight fragment into registers at a time. This
 // avoids writing and reloading the entire 48 MiB expanded weight matrix.
@@ -117,16 +132,8 @@ static __global__ void __launch_bounds__(128) k_strix_q6_short(
 #pragma unroll
             for (int z = 0; z < 2; ++z) {
                 const int v = j * 128 + 64 * z + off;
-                const int shift = 2 * ((wave >> 1) + 2 * z);
-                const auto packed = ((low >> (4 * z)) & 0x0f0f0f0f) |
-                                    (((high >> shift) & 0x03030303) << 4);
-                const float scale = global * float(scales[v / 16]);
-                fc_pf_f16x16 fragment;
-#pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const int q = (packed[i >> 2] >> ((i & 3) * 8)) & 63;
-                    fragment[i] = (_Float16)(float(q - 32) * scale);
-                }
+                const auto fragment = strix_q6_fragment(
+                    low, high, (wave >> 1) + 2 * z, global * float(scales[v / 16]));
                 sum = fc_wmma_f16(fc_wmma_load_f16x16(x + b * 256 + v), fragment, sum, side);
             }
         }
@@ -147,15 +154,80 @@ static __global__ void __launch_bounds__(128) k_strix_q6_short(
     }
 }
 
+// Once the reference uses one K sum, reuse each decoded fragment for
+// several complete WMMA tiles. For larger batches the full matrix pack
+// wins back its extra bandwidth by sharing the weights across waves.
+template<int Tiles>
+static __global__ void __launch_bounds__(128) k_strix_q6_direct(
+    const uint8_t* __restrict__ w, const __half* __restrict__ x,
+    float* __restrict__ out, int m
+) {
+    constexpr int n = 12288, k = 2048;
+    const int r = threadIdx.x & 15, side = threadIdx.x >> 4;
+    const int base = blockIdx.x * 16 * Tiles;
+    const int col = (blockIdx.y * 4 + threadIdx.y) * 16 + r;
+    w += (size_t)col * 8 * 210;
+    fc_f32x8 sum[Tiles] = {};
+#pragma unroll 1
+    for (int b = 0; b < 8; ++b) {
+        const auto* block = w + b * 210;
+        const auto* scales = (const int8_t*)(block + 192);
+        const float global = fc_load_f16_unaligned(block + 208);
+#pragma unroll 1
+        for (int j = 0; j < 2; ++j) {
+            fc_i32x4 low[4], high[2];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) low[u] = fc_wmma_load_i32x4(block + 64 * j + 16 * u);
+#pragma unroll
+            for (int u = 0; u < 2; ++u) high[u] = fc_wmma_load_i32x4(block + 128 + 32 * j + 16 * u);
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                const int v = j * 128 + 16 * z;
+                const auto fragment = strix_q6_fragment(
+                    low[z & 3], high[z & 1], z >> 1, global * float(scales[v / 16]));
+#pragma unroll
+                for (int t = 0; t < Tiles; ++t) {
+                    const int row = min(m - 1, base + 16 * t + r);
+                    const int tile = (row / 16) * (16 * k) + (b * 256 + v) * 16;
+                    const auto a = fc_wmma_load_f16x16(x + tile + (row & 15) * 16);
+                    sum[t] = fc_wmma_f16(a, fragment, sum[t], side);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int row = base + 16 * t + 2 * e + side;
+            if (row < m) out[row * n + col] = sum[t][e];
+        }
+    }
+}
+
 static inline int fc_strix_q6_gemm(
     int dev, const void* w, const float* x, float* out, int m, int n, int k, cudaStream_t s
 ) {
-    if (m < 32) {
-        auto& ws = ensure_pf_ws(dev, 0, (size_t)m * k, 0);
+    if (m <= 256) {
+        auto& ws = ensure_pf_ws(dev, 0, (size_t)((m + 15) / 16 * 16) * k, 0);
         if (!ws.x_f16) return (int)hipErrorOutOfMemory;
-        k_pf_f32_to_f16<<<m * k / 1024, 256, 0, s>>>(x, ws.x_f16, (size_t)m * k);
-        k_strix_q6_short<<<dim3(n / 16, (m + 15) / 16), dim3(32, 4), 0, s>>>(
-            (const uint8_t*)w, ws.x_f16, out, m);
+        const auto* weights = (const uint8_t*)w;
+        if (m < 32) {
+            k_pf_f32_to_f16<<<m * k / 1024, 256, 0, s>>>(x, ws.x_f16, (size_t)m * k);
+            k_strix_q6_short<<<dim3(n / 16, (m + 15) / 16), dim3(32, 4), 0, s>>>(
+                weights, ws.x_f16, out, m);
+        } else {
+            k_strix_pack_x<16, 16><<<dim3(k / 1024, m), 256, 0, s>>>(x, ws.x_f16, m, k);
+            const dim3 block(32, 4);
+            if (m == 32) {
+                k_strix_q6_direct<2><<<dim3(1, n / 64), block, 0, s>>>(weights, ws.x_f16, out, m);
+            } else if (m <= 64) {
+                k_strix_q6_direct<4><<<dim3(1, n / 64), block, 0, s>>>(weights, ws.x_f16, out, m);
+            } else {
+                k_strix_q6_direct<8><<<dim3((m + 127) / 128, n / 64), block, 0, s>>>(
+                    weights, ws.x_f16, out, m);
+            }
+        }
         return (int)cudaGetLastError();
     }
     const size_t elems = (size_t)n * k;
@@ -164,7 +236,7 @@ static inline int fc_strix_q6_gemm(
     if (!ws.w_f16 || !ws.x_f16) return (int)hipErrorOutOfMemory;
     k_pf_dequant_q6_k_f16<128><<<elems / 1024, dim3(32, 4), 0, s>>>(
         (const uint8_t*)w, ws.w_f16, elems / 256, k);
-    k_strix_pack_x<<<dim3(k / 1024, padded), 256, 0, s>>>(x, ws.x_f16, m, k);
+    k_strix_pack_x<128, 32><<<dim3(k / 1024, padded), 256, 0, s>>>(x, ws.x_f16, m, k);
     k_strix_gemm_f16<<<dim3(padded / 128, n / 128), 512, 0, s>>>(
         (const uint4*)ws.w_f16, (const uint4*)ws.x_f16, out, m, n, k);
     return (int)cudaGetLastError();

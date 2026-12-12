@@ -327,7 +327,7 @@ int main() {
     test_routes<FC_TYPE_Q5_K>();
     test_routes<FC_TYPE_Q6_K>();
     test_routes<FC_TYPE_Q8_0>();
-    for (int m : {32, 89, 127, 128, 129, 512, 1024, 1536}) {
+    for (int m : {32, 33, 49, 64, 65, 89, 127, 128, 129, 255, 256, 257, 512, 1024, 1536}) {
         test(m, 12288, 2048, FC_TYPE_Q6_K);
     }
     for (int m : {32, 89, 127, 128, 129, 512, 1024, 1536}) {
