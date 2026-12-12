@@ -423,6 +423,23 @@ One [short Q5 profile](../reproduce.md#adaptive-decode-trace) followed the full 
 
 Each interval starts at a drafter embedding. The target phase starts at the next target embedding. Work after argmax includes recovery and injection. Overlap goes to the first launch, counting each nanosecond once. The selector row is part of drafting. The 0.454 ms reduction in time without an active kernel accounts for 46% of the elapsed saving here. That time can include copies, scheduling, host work and profiling overhead. The target still takes 81% of the candidate's elapsed time.
 
+### Weight reuse at fixed work
+
+How much time does fetching weights cost? The [microbenchmark](../../../scripts/strix_working_set.hip) runs the actual grouped HIP kernels with the same grid, instruction path, scales and outputs. There are eight inputs, eight routes each, 52 groups, width 2,048 and expert width 512. Twelve groups have two routes and 40 have one. Routing and activation packing happen outside the timed interval. Each projection uses a seeded matrix replicated at 52 addresses. Changing only the mapping of groups to copies changes how often a read can hit the same address. All outputs must be finite and bitwise equal to the 52-copy reference.
+
+| Projection | MiB at 52 copies | 52 copies, µs | 24 copies, µs | 8 copies, µs | 1 copy, µs | 52 / 1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Q4_K gate/up | 58.50 | 276.9 | 114.0 | 105.6 | 81.9 | 3.38× |
+| Q5_K gate/up | 71.50 | 337.5 | 169.1 | 125.0 | 102.0 | 3.31× |
+| Q8_0 gate/up | 110.50 | 534.4 | 259.4 | 104.7 | 90.7 | 5.89× |
+| Q5_K down | 35.75 | 165.5 | 73.7 | 73.0 | 66.6 | 2.48× |
+| Q6_K down | 42.66 | 198.3 | 73.4 | 72.9 | 57.4 | 3.46× |
+| Q8_0 down | 55.25 | 254.5 | 71.6 | 74.3 | 52.9 | 4.81× |
+
+[Raw timings](working-set.csv) cover three processes, each sweeping 52 through one and back to 52. Each point records the median per launch from 15 HIP event intervals of eight launches after eight warm-ups. The table takes the median of six points per column, except three for one copy. Type codes 8, 12, 13 and 14 denote Q8_0, Q4_K, Q5_K and Q6_K respectively.
+
+The large gains from address reuse at constant arithmetic support the bandwidth diagnosis for large working sets. Locality can also change address translation and scheduling. This test cannot separate those effects or measure a cache size. Real experts have different weights and must retain their own addresses. The ratios above describe a synthetic control only.
+
 ### Memory activity
 
 A second Q5 counter pass measured 2,620 projection dispatches per build across the four warm-ups and six replay rounds. These are duration-weighted means of the per-dispatch percentages returned by the installed ROCm profiler.

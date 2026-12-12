@@ -611,6 +611,30 @@ For the copy reference, compile the repository microbenchmark against the clean 
 
 Use separate invocations for timings and hardware counters. The latter serialize work here. Replay commits four of eight inputs per round without a drafter. Time between successive embedding kernels includes the preceding recovery and any host, transfer or scheduling gaps. Summing kernel times can double-count overlap between streams. The profile script also reports time outside the union of all kernel intervals. The timing command skips four warm-up rounds and uses 15 complete intervals from the remaining 16. The counter command includes four warm-ups and six measured rounds when reporting traffic per step. It sums the read and write requests of the same named projection kernels on both builds. When profiling a different model or context, check its kernel names and the round count before interpreting these totals. The built-in rollback timer measures asynchronous submission, so use whole intervals when judging a recovery change.
 
+### Working set at fixed arithmetic
+
+Run on the 8060S using the pinned `perf` source and its matching HIP archive. This test bypasses the router, keeps 52 groups active and changes the number of distinct addresses for identical weights. A missing, nonfinite or changed output aborts the process. To collect the [address sweep](results/README.md#weight-reuse-at-fixed-work) in the same format as the published CSV, run from the repository root.
+
+```bash
+(
+    set -euo pipefail
+    src="$out/perf.src"
+    mapfile -t libs < <(find "$src/target/release/build" -name libferrence_hip.a -type f)
+    test "${#libs[@]}" -eq 1
+    hipcc --offload-arch=gfx1151 -std=c++17 -O3 -ffast-math \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$src" -I"$src/cuda" -I"$src/hip" scripts/strix_working_set.hip \
+        -L"${libs[0]%/*}" -lferrence_hip -o "$out/working-set"
+    echo 'run,type,phase,address_count,weight_MiB,median_us' > "$out/working-set.csv"
+    for pass in 1 2 3
+    do
+        "$out/working-set" | awk -v pass="$pass" 'NR>1 {print pass,$0}' | \
+            tr ' ' ',' >> "$out/working-set.csv"
+    done
+    test "$(wc -l < "$out/working-set.csv")" -eq 307
+)
+```
+
 ### Adaptive decode trace
 
 Keep the drafter enabled for a separate profile with two CLI repetitions. The prompt is six tokens with this tokenizer. Keep the four spaces after the newline.

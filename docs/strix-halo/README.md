@@ -85,6 +85,8 @@ Each replay starts at 512 context tokens, verifies eight inputs and retains four
 
 On Q5 the profiler measured the memory unit busy for [94% of the time](results/README.md#memory-activity) in the selected projections, including stalls.
 
+A [controlled reuse test](results/README.md#weight-reuse-at-fixed-work) kept the arithmetic and output bits fixed. Repeatedly reading one matrix instead of 52 identical copies shortened Q5 gate/up from 337.5 to 102.0 µs. Q8 went from 534.4 to 90.7 µs. This isolates the effect of weight locality. Sharing distinct experts this way would change the model.
+
 Time outside the union of kernel intervals includes transfers, the host and profiling overhead. These gaps total about 5–7% of elapsed replay time. A separate test with the [alternate runtime](results/README.md#alternate-hip-runtime) improved Q5 decode by 4.7% on six identical replies. Most of the time still went into GPU kernels. Joining both stages into a single HIP graph for M=2 through 8 saved about 1.5% in matched serving tests.
 
 At fixed work, the [320-round control](results/README.md#controlled-verifier-latency) measured a 1.6–2.3% drop in the sum of median verify and rollback times. Dispatch traces show 50 fewer kernels per round on every quant. In Q5 the selected projections still account for 70.7% of the optimized interval.
