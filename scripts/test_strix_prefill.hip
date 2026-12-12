@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 static void check(int rc) {
@@ -187,7 +188,75 @@ static void test_routes() {
     check(hipFree(y));
 }
 
+// Include empty, partially filled and long expert segments. Compare both
+// passes so a multiply by zero in the second one cannot hide a gate error.
+template<int Type>
+static void test_experts() {
+    constexpr int k = 2048, inter = 512, m = 97;
+    constexpr int bytes = Type == FC_TYPE_Q4_K ? 144 : Type == FC_TYPE_Q5_K ? 176 : 34;
+    constexpr int stride = Type == FC_TYPE_Q8_0 ? bytes * 64 : bytes * 8;
+    std::vector<int> count = {0, 1, 16, 17, 31, 32, 33, 97, 7};
+    const int experts = (int)count.size();
+    std::vector<uint8_t> weights((size_t)stride * inter * experts);
+    std::vector<int> off(512);
+    count.resize(512);
+    int total = 0;
+    for (int e = 0; e < experts; ++e) {
+        off[e] = total;
+        total += count[e];
+    }
+    std::mt19937 rng(281);
+    std::vector<int> ids(total);
+    for (int& i : ids) i = rng() % m;
+    std::vector<float> input(m * k);
+    for (auto& v : input) v = (int(rng() & 65535) - 32768) * 3e-6f;
+    std::fill_n(input.begin(), k, 0.f);
+    auto* w = allocate<uint8_t>(weights.size());
+    auto* x = allocate<float>(input.size());
+    auto& ws = ensure_pf_moe(0, m + 2, 8, inter, k);
+    check(hipMemcpy(x, input.data(), input.size() * 4, hipMemcpyHostToDevice));
+    check(hipMemcpy(ws.exp_cnt, count.data(), count.size() * 4, hipMemcpyHostToDevice));
+    check(hipMemcpy(ws.exp_off, off.data(), off.size() * 4, hipMemcpyHostToDevice));
+    check(hipMemcpy(ws.sorted_tok, ids.data(), total * 4, hipMemcpyHostToDevice));
+    const dim3 block(32, 4);
+    k_pf_quantize_q8_1<<<dim3(k / 128, m), block>>>(x, ws.qx_pf, k / 32);
+    auto* reference = allocate<float>((total + 1) * inter);
+    std::vector<uint32_t> a((total + 1) * inter), b(a.size());
+    check(hipMemset(reference, 0x51, a.size() * 4));
+    check(hipMemset(ws.h_sorted, 0x51, a.size() * 4));
+    auto pass = [&](auto up) {
+        for (auto& byte : weights) byte = (uint8_t)rng();
+        for (size_t i = 0; i < weights.size(); i += bytes) {
+            if constexpr (Type == FC_TYPE_Q8_0) weights[i+1] = 0x14;
+            else weights[i+1] = weights[i+3] = 0x08;
+        }
+        check(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice));
+        const dim3 grid(8, 512);
+        k_hip_moe_wmma_proj<Type, decltype(up)::value><<<grid, block>>>(
+            w, stride, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, reference, inter, k);
+        k_strix_expert_projection<Type, decltype(up)::value><<<dim3(4, 512), dim3(32, 8)>>>(
+            w, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted);
+        check(hipMemcpy(a.data(), reference, a.size() * 4, hipMemcpyDeviceToHost));
+        check(hipMemcpy(b.data(), ws.h_sorted, b.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i] != b[i] || (b[i] == 0x51515151u) != (i >= total * inter)) {
+                std::fprintf(stderr, "Expert type=%d up=%d offset=%zu want=%08x got=%08x\n",
+                             Type, (int)up, i, a[i], b[i]);
+                std::exit(1);
+            }
+        }
+    };
+    pass(std::false_type{});
+    pass(std::true_type{});
+    check(hipFree(reference));
+    check(hipFree(w));
+    check(hipFree(x));
+}
+
 int main() {
+    test_experts<FC_TYPE_Q4_K>();
+    test_experts<FC_TYPE_Q5_K>();
+    test_experts<FC_TYPE_Q8_0>();
     test_routes<FC_TYPE_Q5_K>();
     test_routes<FC_TYPE_Q6_K>();
     test_routes<FC_TYPE_Q8_0>();
@@ -203,5 +272,5 @@ int main() {
     }
     test(47, 65, 128, FC_TYPE_Q8_0);
     test(143, 517, 384, FC_TYPE_Q8_0);
-    std::puts("All prefill outputs matched bitwise");
+    std::puts("Prefill comparisons passed");
 }

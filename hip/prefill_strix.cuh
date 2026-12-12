@@ -279,3 +279,107 @@ static inline int fc_strix_q8_gemm(
     }
     return (int)cudaGetLastError();
 }
+
+// Stage a full 256-column group of Q8_1 activations once for eight
+// Wave32s. Each wave owns 16 output columns and two 16-row WMMA tiles.
+// Consume 32-column scales in order, including the Q4_K/Q5_K minimum.
+template<int Type, bool Up>
+static __global__ void __launch_bounds__(256) k_strix_expert_projection(
+    const uint8_t* __restrict__ w, const FcBlockQ8_1* __restrict__ x,
+    const int* __restrict__ count, const int* __restrict__ offset,
+    const int* __restrict__ tokens, float* __restrict__ h
+) {
+    constexpr int inter = 512, nb = 64;
+    constexpr int bytes = Type == FC_TYPE_Q4_K ? 144 : Type == FC_TYPE_Q5_K ? 176 : 34;
+    constexpr int stride = Type == FC_TYPE_Q8_0 ? bytes * nb : bytes * 8;
+    const int e = blockIdx.y;
+    const int rows = count[e];
+    if (rows == 0) return;
+    const int off = offset[e], lane = threadIdx.x, wave = threadIdx.y;
+    const int r = lane & 15, side = lane >> 4;
+    const int col = (blockIdx.x * 8 + wave) * 16 + r;
+    w += ((size_t)e * inter + col) * stride;
+    __shared__ fc_i32x4 qx[8][2][32];
+    __shared__ float2 scale[8][32];
+    const int local = wave * 4 + (lane >> 3);
+    const int chunk = lane & 7;
+    for (int start = 0; start < rows; start += 32) {
+        // Pad the final tile with a valid row. Never read a masked CSR entry.
+        const int t = tokens[off + min(rows - 1, start + local)];
+        float acc[2][8] = {};
+#pragma unroll 1
+        for (int b = 0; b < 8; ++b) {
+            const auto* block = w + b * bytes;
+            float2 dm;
+            if constexpr (Type != FC_TYPE_Q8_0) dm = __half22float2(*(const __half2*)block);
+            const auto* p = x + (size_t)t * nb + 8 * b + chunk;
+            const auto* qs = (const uint8_t*)p->qs;
+            qx[chunk][0][local] = fc_wmma_load_i32x4(qs);
+            qx[chunk][1][local] = fc_wmma_load_i32x4(qs + 16);
+            scale[chunk][local] = __half22float2(p->ds);
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                fc_i32x4 lo, hi;
+                float d, m;
+                if constexpr (Type == FC_TYPE_Q8_0) {
+                    const auto* q = w + (b * 8 + j) * 34;
+                    lo = fc_wmma_load_i32x4(q + 2);
+                    hi = fc_wmma_load_i32x4(q + 18);
+                    d = fc_load_f16_unaligned(q);
+                } else {
+                    uint8_t ds, ms;
+                    fc_get_scale_min_k4(j, block + 4, ds, ms);
+                    d = dm.x * ds;
+                    m = dm.y * ms;
+                    constexpr int data = Type == FC_TYPE_Q4_K ? 16 : 48;
+                    const auto* q = (const fc_i32x4*)(block + data + (j >> 1) * 32);
+                    const int shift = (j & 1) * 4;
+                    lo = (q[0] >> shift) & 0x0f0f0f0f;
+                    hi = (q[1] >> shift) & 0x0f0f0f0f;
+                    if constexpr (Type == FC_TYPE_Q5_K) {
+                        const auto* high = (const fc_i32x4*)(block + 16);
+                        lo |= ((high[0] >> j) & 0x01010101) << 4;
+                        hi |= ((high[1] >> j) & 0x01010101) << 4;
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    fc_i32x8 dot = {};
+                    dot = fc_wmma_iu8(qx[j][0][16 * i + r], lo, dot, side);
+                    dot = fc_wmma_iu8(qx[j][1][16 * i + r], hi, dot, side);
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float2 s = scale[j][16 * i + 2 * k + side];
+                        if constexpr (Type == FC_TYPE_Q8_0) acc[i][k] += (float)dot[k] * (d * s.x);
+                        else acc[i][k] += (float)dot[k] * (d * s.x) - m * s.y;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int row = start + 16 * i + 2 * k + side;
+                if (row < rows) {
+                    auto* dst = h + (size_t)(off + row) * inter + col;
+                    if constexpr (Up) *dst *= acc[i][k];
+                    else *dst = fc_silu(acc[i][k]);
+                }
+            }
+        }
+    }
+}
+
+template<int Type>
+static void fc_strix_expert_pair(
+    const void* gate, const void* up, const FcPrefillWs& ws, cudaStream_t stream
+) {
+    const dim3 grid(4, 512), block(32, 8);
+    k_strix_expert_projection<Type, false><<<grid, block, 0, stream>>>(
+        (const uint8_t*)gate, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted);
+    k_strix_expert_projection<Type, true><<<grid, block, 0, stream>>>(
+        (const uint8_t*)up, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted);
+}

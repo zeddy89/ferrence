@@ -1532,6 +1532,14 @@ int fc_moe_prefill_fused(
     const int nb_i = inter >> 5;
     const size_t drb = pf_rb(down_type, inter);
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(FC_STRIX_HALO)
+    if (M >= 32 && K == 2048 && inter == 512 && gate_type == up_type &&
+        (gate_type == FC_TYPE_Q4_K || gate_type == FC_TYPE_Q5_K || gate_type == FC_TYPE_Q8_0)) {
+        if (gate_type == FC_TYPE_Q4_K) fc_strix_expert_pair<FC_TYPE_Q4_K>(W_gate, W_up, ws, s);
+        if (gate_type == FC_TYPE_Q5_K) fc_strix_expert_pair<FC_TYPE_Q5_K>(W_gate, W_up, ws, s);
+        if (gate_type == FC_TYPE_Q8_0) fc_strix_expert_pair<FC_TYPE_Q8_0>(W_gate, W_up, ws, s);
+    } else
+#endif
     if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0) {
         k_hip_pf_moe_gu_bf16_splitk2<<<pf_gfx12_safe_grid(dim3(512, inter / 2), dim3(32, 4)), dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, (const float4*)cur_x,
