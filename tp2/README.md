@@ -4,6 +4,8 @@ This crate runs Qwen4-35B-A3B NVFP4 with tensor parallelism across two CUDA devi
 
 The [initial single-user benchmarks](benchmarks/README.md) cover overlapping transfers during prefill and reusing unchanged KV rows when a conversation continues. The [DFlash2 benchmarks](benchmarks/dflash.md) compare the next round of changes to how the server proposes and verifies tokens.
 
+The [nine-drafter comparison](benchmarks/drafters.md) measures coding, chat, long prompts and slow requests. It includes [instructions for converting compatible BF16 weights](benchmarks/drafters.md#compatibility-and-reproduction) to Q8_0. The TP2 selector supports eight positions, 16 candidates and rank 256. Check the checkpoint metadata before converting.
+
 ## Build
 
 Run these commands from the repository root on Linux. The tested system used CUDA 13.4, Cargo 1.100.1, an RTX 5080 and an RTX 4080. The default build targets `sm_89` and `sm_120a`. Use a CUDA toolkit that supports both targets. The build looks for nvcc and CUDA libraries under `/usr/local/cuda`.
