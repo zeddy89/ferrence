@@ -197,13 +197,69 @@ static __global__ void k_tp_pf_exchange_stripe(
     }
 }
 
+// Optional host-staged prefill transport. Each group of eight lanes owns
+// 32 consecutive floats and transmits 32 signed bytes plus one float scale.
+// Round the local copy on send so both devices add the same two operands.
+// The normal BF16 buffers have room for the packed words and the scale tail.
+static __global__ void k_tp_pf_exchange_q8_stripe(
+    float4* __restrict__ buf, uint32_t* __restrict__ send,
+    const uint32_t* __restrict__ recv, int start, int chunk, int n4
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= chunk) return;
+    const int prev = start - chunk + i;
+    const int next = start + i;
+    uint32_t peer = 0;
+    float peer_scale = 0.f;
+    if (prev >= 0 && prev < n4) {
+        peer = recv[prev];
+        peer_scale = __uint_as_float(recv[n4 + (prev >> 3)]);
+    }
+    if (next < n4) {
+        const float4 a = buf[next];
+        float mag = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+        const unsigned mask = 0xffu << (threadIdx.x & 24);
+#pragma unroll
+        for (int shift = 4; shift; shift >>= 1)
+            mag = fmaxf(mag, __shfl_xor_sync(mask, mag, shift, 8));
+        const float scale = mag * (1.f / 127.f);
+        const float inv = mag > 0.f ? 127.f / mag : 0.f;
+        const int x = __float2int_rn(a.x * inv);
+        const int y = __float2int_rn(a.y * inv);
+        const int z = __float2int_rn(a.z * inv);
+        const int w = __float2int_rn(a.w * inv);
+        send[next] = (x & 255u) | ((y & 255u) << 8) | ((z & 255u) << 16) | ((w & 255u) << 24);
+        if (!(next & 7)) send[n4 + (next >> 3)] = __float_as_uint(scale);
+        buf[next] = make_float4(__fmul_rn(x, scale), __fmul_rn(y, scale),
+                                __fmul_rn(z, scale), __fmul_rn(w, scale));
+    }
+    if (prev >= 0 && prev < n4) {
+        const float4 a = buf[prev];
+        // An implicit fused multiply-add here would cause rank divergence.
+        buf[prev] = make_float4(
+            a.x + __fmul_rn((int8_t)peer, peer_scale),
+            a.y + __fmul_rn((int8_t)(peer >> 8), peer_scale),
+            a.z + __fmul_rn((int8_t)(peer >> 16), peer_scale),
+            a.w + __fmul_rn((int8_t)(peer >> 24), peer_scale));
+    }
+}
+
 static int tp_pf_exchange_host(
     float* buf0, float* buf1, int n, const FcTpComm* c,
     cudaStream_t s0, cudaStream_t s1, int slot
 ) {
-    constexpr int stripes = 4;
+    static const int stripes = [] {
+        const char* e = getenv("FERRENCE_PF_STRIPES");
+        const int v = e ? atoi(e) : 4;
+        return (v == 2 || v == 8 || v == 16) ? v : 4;
+    }();
+    static const bool enable_q8 = [] {
+        const char* e = getenv("FERRENCE_PF_AR_Q8");
+        return e && e[0] == '1';
+    }();
+    const bool q8 = enable_q8 && (n & 31) == 0;
     const int n4 = n / 4;
-    const int chunk = (n4 + stripes - 1) / stripes;
+    const int chunk = ((n4 + stripes - 1) / stripes + 7) & ~7;
     const size_t offset = (size_t)slot * (c->max_pf_n / 4);
     uint2* recv[2] = {
         static_cast<uint2*>(c->pf_buf[0]) + offset,
@@ -220,9 +276,16 @@ static int tp_pf_exchange_host(
                 e = cudaStreamWaitEvent(stream, (cudaEvent_t)c->ev_pf[1-r], 0);
                 if (e != cudaSuccess) return (int)e;
             }
-            k_tp_pf_exchange_stripe<<<(chunk + 255) / 256, 256, 0, stream>>>(
-                bufs[r], recv[1-r], recv[r], step * chunk, chunk, n4
-            );
+            if (q8) {
+                k_tp_pf_exchange_q8_stripe<<<(chunk + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<float4*>(bufs[r]), reinterpret_cast<uint32_t*>(recv[1-r]),
+                    reinterpret_cast<const uint32_t*>(recv[r]), step * chunk, chunk, n4
+                );
+            } else {
+                k_tp_pf_exchange_stripe<<<(chunk + 255) / 256, 256, 0, stream>>>(
+                    bufs[r], recv[1-r], recv[r], step * chunk, chunk, n4
+                );
+            }
             e = cudaGetLastError();
             if (e != cudaSuccess) return (int)e;
         }

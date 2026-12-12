@@ -132,8 +132,13 @@ fn tp2_quality_reference() {
         .parse()
         .unwrap();
     assert!((16..=2048).contains(&batch));
-    let full = env::var("FERRENCE_TEST_FULL").as_deref() == Ok("1");
-    let mut eng = Tp2Engine::new(&model, hp, 8192, batch, true, true, true, true, 1).unwrap();
+    let subset = env::var("FERRENCE_TEST_SET").unwrap_or_else(|_| "smoke".into());
+    let ctx = match subset.as_str() {
+        "smoke" | "standard" => 8192,
+        "long" | "all" | "transfer" => 36864,
+        _ => panic!("expected smoke, standard, long, all or transfer"),
+    };
+    let mut eng = Tp2Engine::new(&model, hp, ctx, batch, true, true, true, true, 1).unwrap();
     eng.enable_dflash_verify(vec![20, 24, 28, 32, 36]);
     // CPU log-sum-exp over the full vocabulary overlaps the next GPU block.
     // Unlike a top-256 export this also measures low-ranked reference ids.
@@ -149,12 +154,25 @@ fn tp2_quality_reference() {
         });
         for (c, pair) in r.offsets.windows(2).enumerate() {
             let (a, b) = (pair[0] as usize, pair[1] as usize);
-            if (full && b - a > 5120) || (!full && (c % 20 != 0 || b - a >= 5000)) {
+            let len = b - a;
+            if len < 2 || len > ctx {
                 continue;
             }
             let Some(first) = (a..b - 1).find(|&i| r.rows[i] != r.rows[i + 1]) else {
                 continue;
             };
+            let include = match subset.as_str() {
+                "smoke" => c % 20 == 0 && len < 5000,
+                "standard" => len <= 5120,
+                "long" => len > 5120,
+                // Only a prompt chunk of at least 256 tokens uses pipelining.
+                "transfer" => first - a >= 256 && batch >= 256,
+                "all" => true,
+                _ => unreachable!(),
+            };
+            if !include {
+                continue;
+            }
             eng.reset();
             // A row at i predicts token i+1. Feed the prompt before i, then
             // teacher-force the actual tokens through the verification path.

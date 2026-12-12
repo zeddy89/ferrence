@@ -2,6 +2,8 @@
 // Test independently of model loading. Buffers and streams use the real communicator.
 #include "tp_p2p.cu"
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <vector>
 
@@ -9,7 +11,7 @@
     std::fprintf(stderr, "%s: CUDA error %d\n", #call, e); return 1; } } while (0)
 
 int main() {
-    constexpr int n = 2048 * 512;
+    constexpr int n = 2048 * 2048;
     FcTpComm c{};
     CHECK(fc_tp_init_comm(0, 1, 80, 16384, n, &c));
     float *buf[2];
@@ -21,11 +23,16 @@ int main() {
         CHECK(cudaMalloc(buf+r, n * sizeof(float)));
     }
     // Small and odd tails interleave the original kernel and pipelined path.
-    // All intermediate results are exactly representable in BF16.
-    for (int count : {512, 256, 511, 0, 512}) {
+    // Each group includes an exact maximum 127, with all remaining
+    // elements even. Repeated sums are representable in both wire formats.
+    auto value = [](int i, int rank) {
+        if ((i & 31) == 31) return 127.f;
+        return float(2 * ((i & 31) - 16 + rank + (i / 32) % 5));
+    };
+    for (int count : {512, 256, 511, 0, 512, 1024, 2048}) {
         for (int r = 0; r < 2; ++r) {
             CHECK(cudaSetDevice(r));
-            for (int i = 0; i < n; ++i) host[i] = float(i % 32 + r);
+            for (int i = 0; i < n; ++i) host[i] = value(i, r);
             CHECK(cudaMemcpy(buf[r], host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
             CHECK(cudaDeviceSynchronize());
         }
@@ -44,12 +51,12 @@ int main() {
         for (int r = 0; r < 2; ++r) {
             CHECK(cudaSetDevice(r));
             CHECK(cudaMemcpy(host.data(), buf[r], n * sizeof(float), cudaMemcpyDeviceToHost));
-            for (int row = 0; row < 512; ++row) {
+            for (int row = 0; row < n / 2048; ++row) {
                 int updates = 0;
                 for (int j = 0; j < iters; ++j) updates += row < (count ? count : sizes[j % 8]);
                 for (int col = 0; col < 2048; ++col) {
                     const int i = row * 2048 + col;
-                    const float expected = updates ? ldexpf(float(2 * (i % 32) + 1), updates - 1) : float(i % 32 + r);
+                    const float expected = updates ? ldexpf(value(i, 0) + value(i, 1), updates - 1) : value(i, r);
                     if (host[i] != expected) {
                         std::fprintf(stderr, "rank %d index %d expected %g got %g\n", r, i, expected, host[i]);
                         return 1;
@@ -59,6 +66,45 @@ int main() {
         }
         std::printf("M=%d (0=mixed): %.2f us per reduction, both ranks exact\n", count, us);
     }
+    // Arbitrary signs, different per-rank scales, zeros, incomplete stripes.
+    // The two rounded sums must be identical even for lossy transport.
+    const int test_n = n - 96;
+    std::vector<float> src[2] = {std::vector<float>(test_n), std::vector<float>(test_n)};
+    std::vector<float> result[2] = {std::vector<float>(test_n), std::vector<float>(test_n)};
+    for (int r = 0; r < 2; ++r) {
+        CHECK(cudaSetDevice(r));
+        for (int i = 0; i < test_n; ++i) {
+            src[r][i] = (i / 32) % 7 == r ? 0.f :
+                float(((i * (301 + 19 * r) + 5) % 65537) - 32768) / (145.3f + r * 173.1f);
+        }
+        CHECK(cudaMemcpy(buf[r], src[r].data(), test_n * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    CHECK(fc_tp_allreduce_prefill_f32(buf[0], buf[1], test_n, &c, st[0], st[1]));
+    for (int r = 0; r < 2; ++r) {
+        CHECK(cudaSetDevice(r));
+        CHECK(cudaStreamSynchronize(st[r]));
+        CHECK(cudaMemcpy(result[r].data(), buf[r], test_n * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    if (std::memcmp(result[0].data(), result[1].data(), test_n * sizeof(float))) {
+        std::fprintf(stderr, "rank outputs diverged\n");
+        return 1;
+    }
+    for (int base = 0; base < test_n; base += 32) {
+        float bound = 0;
+        for (int r = 0; r < 2; ++r) {
+            float peak = 0;
+            for (int j = 0; j < 32; ++j) peak = fmaxf(peak, fabsf(src[r][base + j]));
+            bound += peak / 253.f;
+        }
+        for (int j = 0; j < 32; ++j) {
+            int i = base + j;
+            if (!(fabsf(result[0][i] - (src[0][i] + src[1][i])) <= bound + 1e-5f)) {
+                std::fprintf(stderr, "reduction error exceeded bound at %d\n", i);
+                return 1;
+            }
+        }
+    }
+    std::printf("Identical rank results within quantization bound\n");
     for (int r = 0; r < 2; ++r) {
         CHECK(cudaSetDevice(r));
         CHECK(cudaFree(buf[r]));

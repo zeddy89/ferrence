@@ -3,6 +3,10 @@ import unittest
 import json
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import compare_quality
 
 from compare_dflash import overview, stats, tail, validate
 from bench_dflash import check_branches
@@ -31,6 +35,28 @@ class Converter(unittest.TestCase):
         cfg["dflash_config"]["block_size"] = 16
         with self.assertRaisesRegex(ValueError, "block_size"):
             validate_config(cfg)
+
+
+class ReferenceComparison(unittest.TestCase):
+    def test_reference_weights_and_pairing(self):
+        r = {0: (1, 0, 1., 1, 0.), 7: (9, 8, 2., 8, 0.)}
+        self.assertEqual(compare_quality.stats(r.values()), (80., 0.3, 1.))
+        with redirect_stdout(StringIO()) as out:
+            compare_quality.compare(r, dict(reversed(list(r.items()))), samples=50)
+        self.assertIn("2 conversations, 10 top-1 and KL rows, 9 perplexity rows", out.getvalue())
+        self.assertEqual(out.getvalue().count("[+0.000000, +0.000000]"), 3)
+        for changed in ({0: r[0]}, {**r, 7: (9, 8, 2., 9, 0.)}, {**r, 7: (8, 8, 2., 8, 0.)}):
+            self.assertRaises(ValueError, compare_quality.compare, r, changed)
+
+    def test_rejects_invalid_records(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample"
+            good = "QUALITY 0 2 1 1 2 -1\n"
+            path.write_text("unrelated log entry\n" + good)
+            self.assertEqual(compare_quality.load(path), {0: (2, 1, 1., 2, -1.)})
+            for bad in ("", good * 2, "QUALITY 1 3 1 nan 1 2", "QUALITY 0 3 1 1 0 0"):
+                path.write_text(bad)
+                self.assertRaises(ValueError, compare_quality.load, path)
 
 
 class Measurements(unittest.TestCase):
