@@ -80,6 +80,26 @@ At fixed work, the [320-round control](results/README.md#controlled-verifier-lat
 
 AMD lists [the Radeon 8060S as RDNA 3.5 with 32 MiB of Infinity Cache and 2 MiB of L2](https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html). A single replay interval requests several gigabytes across the selected projection kernels. The small firmware carveout on this machine is compatible with [AMD's description of GTT-backed allocations](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html). The firmware reservation and the dynamic aperture draw from the same physical memory.
 
+## Single-user settings
+
+For mixed requests, start with the Q5 configuration below. It uses the same generation settings as the primary measurements. Set `Q5` to the first Q5_K_M shard and `DRAFT` to the [Q8_0 drafter](results/models.sha256). Adjust the GPU index if necessary. The probe should show only the 8060S.
+
+```bash
+export PATH=/opt/rocm/bin:$PATH LD_LIBRARY_PATH=/opt/rocm/lib
+export HIP_ARCH=gfx1151 ROCR_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1
+cargo build --locked --release --no-default-features --features hip
+target/release/ferrence --probe
+target/release/ferrence --model "$Q5" --dflash "$DRAFT" \
+    --draft-vocab 98304 --kv-quant q8 --max-ctx 65536 --max-batch 512 \
+    --verify-m auto --adapt-gamma 1.15 --prefix-cache-mb 0 \
+    --served-model-name strix --serve 127.0.0.1:18064
+```
+
+- Use temperature zero for comparisons. Keep HIP graphs, copy drafting and the adaptive timing table enabled. Leave 16-row copy verification off. The [wider verifier](experiments.md#decode-speculation-and-graph-scheduling) helped some edits and hurt others.
+- For sustained long prompts with memory to spare, try `--max-batch 1536`. The CLI default is 256. In the [batch sweep](results/README.md#synthetic-prefill-by-batch-size), Q5 with 1,536 rows nearly matched 2,048 at 8,192 tokens and was faster at 6,144. Check memory use with the intended context size before increasing it. Batch boundaries can change generated text.
+- The example disables prefix reuse so repeated prompts still measure prefill. For follow-ups with the same history, try `--prefix-cache-mb 4096`. Inspect the [cache hit and restore results](results/README.md#other-q5-settings) separately from cold prefill.
+- For a long-lived server with enough memory, try `FERRENCE_PREFETCH_PLE=1` to warm the per-layer embeddings at load time. The [cold mapping tests](experiments.md#unified-memory-and-runtime) show the startup cost. The main measurements used a warm mapping on both sides.
+
 ## Hardware and scope
 
 - Ryzen AI Max+ 395, integrated Radeon 8060S, gfx1151, 40 compute units with Wave32. The firmware reported eight 16 GiB LPDDR5 devices at 8,000 MT/s with a 32-bit data width each. Linux reported 123.5 GiB of system memory, 2 GiB reserved as VRAM and a 114 GiB GTT aperture. The APU shares system memory with the CPU.

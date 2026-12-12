@@ -142,6 +142,22 @@ Each row is a separate master → candidate comparison with one repetition. [Com
 
 The candidate's Rust answer hit the limit during its tests. Master's answer finished, but its tests contained errors. For example, appending a single Japanese character should give a distance of one, and its test expected two. In each answer I reviewed and extracted just the generic edit-distance routine and its Unicode scalar wrapper. Both compiled with Rust 1.100.0 and agreed with a full-matrix Python implementation on 25,600 ordered input pairs. The 160 strings were every string of length zero through three over `a`, `e`, `é`, U+0301 and 🦀, plus `日本語`, `日本語語`, `👨‍👩‍👧` and `👨‍👩‍👧‍👦`. This checks the two scalar functions only. It says nothing about grapheme segmentation or the quality of arbitrary generated code.
 
+## Synthetic prefill by batch size
+
+Use the [CLI prompt test](../reproduce.md#prompt-batch-size) for target-only throughput without the drafter, with Q8 KV and a context limit of 65,536. Each rate is the CLI's rounded tokens per second at the median of three elapsed times following a 256-token warm-up. The prompt repeats the same tokens. Each percentage uses the median durations in milliseconds. A is master, B is the candidate. The arrows always point from A to B. The order column shows which ran first.
+
+| Weights | Batch | Order | 6,144 tok/s | Change | 8,192 tok/s | Change |
+|---|---:|---|---:|---:|---:|---:|
+| Q4 | 512 | AB | 1,119 → 1,485 | +32.7% | 1,076 → 1,434 | +33.2% |
+| Q4 | 1536 | BA | 1,188 → 1,638 | +37.9% | 1,141 → 1,570 | +37.6% |
+| Q5 | 256 | AB | 669 → 1,313 | +96.2% | 668 → 1,268 | +89.9% |
+| Q5 | 512 | AB | 937 → 1,523 | +62.6% | 928 → 1,469 | +58.3% |
+| Q5 | 1024 | BA | 1,106 → 1,631 | +47.5% | 1,073 → 1,578 | +47.1% |
+| Q5 | 1536 | BA | 1,143 → 1,703 | +49.1% | 1,093 → 1,638 | +49.8% |
+| Q5 | 2048 | AB | 1,120 → 1,690 | +50.8% | 1,090 → 1,639 | +50.3% |
+| Q8 | 512 | AB | 1,079 → 1,534 | +42.2% | 1,050 → 1,485 | +41.4% |
+| Q8 | 1536 | BA | 1,160 → 1,732 | +49.3% | 1,125 → 1,667 | +48.1% |
+
 ## Controlled verifier latency
 
 Use the [latency and counter commands](../reproduce.md#latency-and-counters). With the drafter disabled, the engine processes a fixed sequence of eight-row verification blocks, keeping four tokens per step. The first step starts after a 512-token prompt. Each process warms up four times and then runs 320 measured rounds. Q4 ran candidate first, Q5 and Q8 ran master first.
