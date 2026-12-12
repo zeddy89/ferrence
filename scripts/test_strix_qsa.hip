@@ -17,7 +17,7 @@ static void check(int rc) {
 }
 
 int main() {
-    constexpr int stride = 262144, top = 512, max_m = 16;
+    constexpr int stride = 262144, top = 512, max_m = 129;
     hipStream_t stream;
     check(hipStreamCreate(&stream));
     uint16_t *q, *k;
@@ -25,14 +25,14 @@ int main() {
     int *selected, *pos;
     check(hipMalloc(&q, max_m * 4 * 128 * sizeof(uint16_t)));
     check(hipMalloc(&k, stride * 128 * sizeof(uint16_t)));
-    check(hipMalloc(&scores, max_m * stride * sizeof(float)));
+    check(hipMalloc(&scores, 16 * stride * sizeof(float)));
     check(hipMalloc(&selected, max_m * top * sizeof(int)));
     check(hipMalloc(&pos, sizeof(int)));
 
-    // The first component alone controls the score. All heads read the
-    // same key, so every positive key must score exactly four times its value.
+    // Each tile uses a distinct coordinate. All four heads read it, so
+    // the exact score is four times the positive BF16 value in that column.
     std::vector<uint16_t> queries(max_m * 4 * 128);
-    for (size_t i = 0; i < queries.size(); i += 128) queries[i] = 0x3f80;
+    for (size_t i = 0; i < queries.size(); i += 128) queries[i + i / (16 * 4 * 128)] = 0x3f80;
     check(hipMemcpy(q, queries.data(), queries.size() * 2, hipMemcpyHostToDevice));
     std::vector<uint16_t> keys(stride * 128);
     std::vector<int> ids(max_m * top), order(stride);
@@ -41,16 +41,20 @@ int main() {
     check(hipEventCreate(&end));
     for (int pattern = 0; pattern < 3; ++pattern) {
         for (unsigned i = 0; i < stride; ++i) {
-            const unsigned hash = (i * 2654435761u) >> 16;
-            keys[i * 128] = pattern == 0 ? 0 : pattern == 1 ? 0x3f80 + hash % 5
-                                                             : 0x100 + hash % 0x7d00;
+            for (int col = 0; col <= max_m / 16; ++col) {
+                const unsigned hash = ((i + col * 33) * 2654435761u) >> 16;
+                keys[i * 128 + col] = pattern == 0 ? 0 : pattern == 1 ? 0x3f80 + hash % 5
+                                                                     : 0x100 + hash % 0x7d00;
+            }
         }
         check(hipMemcpy(k, keys.data(), keys.size() * 2, hipMemcpyHostToDevice));
         for (int ctx : {2045, 2051, 3075, 17129, 65535, 262143, 1048560}) {
-            for (int m : {1, 3, 8, 16}) {
+            for (int m : {1, 3, 8, 16, 17, 64, 129}) {
+                if (m > 16 && ctx > 65535) continue;
                 if ((ctx + m) / 4 <= top) continue;
                 check(hipMemcpy(pos, &ctx, sizeof(ctx), hipMemcpyHostToDevice));
                 for (bool dynamic : {false, true}) {
+                    if (dynamic && m > 16) continue;
                     auto launch = [&]() {
                         check(fc_qsa_score_and_select(q, k, scores, selected, m,
                               dynamic ? 0 : ctx, dynamic ? pos : nullptr, stride, 4, 128, top, stream));
@@ -65,7 +69,7 @@ int main() {
                         const int take = std::min(n, top);
                         std::partial_sort(order.begin(), order.begin() + take, order.begin() + n,
                             [&](int a, int b) {
-                                const auto x = keys[a * 128], y = keys[b * 128];
+                                const auto x = keys[a * 128 + t / 16], y = keys[b * 128 + t / 16];
                                 return x == y ? a < b : x > y;
                             });
                         std::sort(order.begin(), order.begin() + take);
@@ -79,7 +83,7 @@ int main() {
                             }
                         }
                     }
-                    if (pattern != 2 || !(dynamic ? m == 8 : m == 16)) continue;
+                    if (pattern != 2 || !(dynamic ? m == 8 : (m == 16 || m == 129))) continue;
                     constexpr int reps = 15;
                     std::vector<float> us;
                     for (int i = 0; i < reps; ++i) {

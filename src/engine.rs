@@ -71,6 +71,15 @@ impl StageScratch {
         cuda_check(unsafe { fc_stream_create(&mut stream) }, "fc_stream_create");
         let f = |n: usize| DevBuf::alloc(dev, n * 4);
         let m = max_batch;
+        let qsa_score_stride = (max_ctx / 4).max(1);
+        // Keep the API's 16-row workspace contract. The native static QSA
+        // kernel packs independent 16-query tiles into this capacity. Never
+        // grow past the 16 MiB already used by a one-million-token context.
+        #[cfg(strix_halo)]
+        let qsa_score_stride = {
+            let tiles = m.div_ceil(16).clamp(1, 8);
+            qsa_score_stride.max((qsa_score_stride * tiles).min(262_144))
+        };
         let hc_dim = hp.hc * hp.n_embd;
         let qkv_dim = (2 * hp.ssm_n_group + hp.ssm_dt_rank) * hp.ssm_d_state;
         let d_inner = hp.ssm_d_inner;
@@ -102,9 +111,9 @@ impl StageScratch {
             attn_gated: f(m * hp.n_head * hp.head_dim),
             qsa_qk_raw: if alloc_qsa { Some(f(m * (hp.indexer_n_head + 1) * hp.indexer_head_dim)) } else { None },
             qsa_q_bf16: if alloc_qsa { Some(DevBuf::alloc(dev, m * hp.indexer_n_head * hp.indexer_head_dim * 2)) } else { None },
-            qsa_scores: if alloc_qsa { Some(f(16 * (max_ctx / 4).max(1))) } else { None },
+            qsa_scores: if alloc_qsa { Some(f(16 * qsa_score_stride)) } else { None },
             qsa_selected: if alloc_qsa { Some(DevBuf::alloc(dev, m * hp.qsa_top_k_blocks().max(1) * 4)) } else { None },
-            qsa_score_stride: (max_ctx / 4).max(1),
+            qsa_score_stride,
             ple_emb: f(m * hp.n_embd),
             ple_key: f(m * hc_dim),
             ple_val: f(m * hp.n_embd),

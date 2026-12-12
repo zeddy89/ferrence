@@ -245,6 +245,16 @@ __global__ void k_qsa_score_blocks(
     const int batch_max_complete = (pos_start + M_total) >> 2;
     if (batch_max_complete <= top_k_blocks) return;
 
+#if defined(FC_STRIX_HALO)
+    if constexpr (!USE_DPOS) {
+        // One CTA still stages up to sixteen queries. Many independent
+        // query tiles can share a launch when their score rows are packed.
+        const int offset = blockIdx.y * FC_QSA_Q_TILE;
+        q0 += offset;
+        q_cnt = min(FC_QSA_Q_TILE, q_cnt - offset);
+        scores_out += (size_t)offset * score_stride;
+    }
+#endif
     const int tile_max_complete = (pos_start + q0 + q_cnt) >> 2;
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
@@ -865,13 +875,24 @@ int fc_qsa_score_and_select(
     const int max_complete = (pos_start + M) >> 2;
     if (max_complete <= top_k_blocks) return 0; // short context: dense attention, zero work!
 
-    for (int q0 = 0; q0 < M; q0 += FC_QSA_Q_TILE) {
-        const int q_cnt = (q0 + FC_QSA_Q_TILE <= M) ? FC_QSA_Q_TILE : (M - q0);
+    int group = FC_QSA_Q_TILE;
+#if defined(FC_STRIX_HALO)
+    // The API provides 16 * score_stride floats. Static positions let us
+    // pack rows down to the active context without increasing that bound.
+    if (score_stride < max_complete) return -1;
+    const int available = score_stride / max_complete;
+    const int tiles = available < 8 ? available : 8;
+    group *= tiles;
+    score_stride = max_complete;
+#endif
+    for (int q0 = 0; q0 < M; q0 += group) {
+        const int q_cnt = (q0 + group <= M) ? group : (M - q0);
         const int tile_max_c = (pos_start + q0 + q_cnt) >> 2;
         int n_cta = (tile_max_c + 7) >> 3;
         if (n_cta < 1) n_cta = 1;
         if (n_cta > 256) n_cta = 256;
-        k_qsa_score_blocks<false><<<n_cta, 256, 0, s>>>(
+        const int query_tiles = (q_cnt + FC_QSA_Q_TILE - 1) / FC_QSA_Q_TILE;
+        k_qsa_score_blocks<false><<<dim3(n_cta, query_tiles), 256, 0, s>>>(
             idx_q_bf16, idx_k_cache, scores_scratch,
             M, q0, q_cnt, pos_start, nullptr, score_stride, top_k_blocks
         );
