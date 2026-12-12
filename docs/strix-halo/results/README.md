@@ -136,6 +136,12 @@ Each row is a separate master → candidate comparison with one repetition. [Com
 - With graphs disabled, the Q5 build at `d293e94` used a different drafter path. For conversation the eager run needed 137 verification rounds while both graphed INT8 KV controls took 132. For the 17K case the candidate returned the same text in 130 rounds across all three runs, but used slightly different widths. The target-only graph comparison in the numerical tests keeps the drafter graph enabled.
 - The sampling check used temperature 0.6 for Python and zero for the loop fix, invoice and direct conversation. On the sampled portion alone, decode rose from 91.88 to 98.89 tok/s for 256-token outputs. This tests execution through the sampler. It provides no evidence of a change in the distribution of generated text.
 
+### Longer answers on Q5
+
+[Three additional requests](answers5.jsonl) used live adaptation and a 4,096-token budget. All six responses included visible answers. Both versions finished the two garden-planning responses. The candidate used 2,091 tokens on the thinking version, compared with 1,161 on master. Pooled decode rose from 78.07 to 80.09 tok/s, yet the three requests took **86.36 s**, up from **77.02 s**, because the outputs grew from 5,956 to 6,889 tokens. None of the three pairs matched verbatim.
+
+The candidate's Rust answer hit the limit during its tests. Master's answer finished, but its tests contained errors. For example, appending a single Japanese character should give a distance of one, and its test expected two. In each answer I reviewed and extracted just the generic edit-distance routine and its Unicode scalar wrapper. Both compiled with Rust 1.100.0 and agreed with a full-matrix Python implementation on 25,600 ordered input pairs. The 160 strings were every string of length zero through three over `a`, `e`, `é`, U+0301 and 🦀, plus `日本語`, `日本語語`, `👨‍👩‍👧` and `👨‍👩‍👧‍👦`. This checks the two scalar functions only. It says nothing about grapheme segmentation or the quality of arbitrary generated code.
+
 ## Controlled verifier latency
 
 Use the [latency and counter commands](../reproduce.md#latency-and-counters). With the drafter disabled, the engine processes a fixed sequence of eight-row verification blocks, keeping four tokens per step. The first step starts after a 512-token prompt. Each process warms up four times and then runs 320 measured rounds. Q4 ran candidate first, Q5 and Q8 ran master first.
