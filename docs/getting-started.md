@@ -40,10 +40,10 @@ On a Linux build host with Rust and the selected SDKs, run one or more checks fr
 
 ```bash
 bash scripts/check_backends.sh hip hip-hybrid hybrid
-bash scripts/check_backends.sh tp2-hip tp2-cuda
+bash scripts/check_backends.sh cuda tp2-hip tp2-cuda
 ```
 
-The native build workflow uses clean runners without GPUs. The script links the release server and test binaries, checks the actual ELF dependencies and runs host tests. The two root HIP builds must link AMD HIP without CUDA or hipBLAS. The mixed build needs both runtimes. The separate `tp2-hip` pipeline uses hipBLAS. To run device tests, use `cargo test --release --locked --no-default-features --features <feature>` on compatible hardware. Set the architecture overrides below to match the devices first.
+The native build workflow uses clean runners without GPUs. The script links the release server and test binaries, checks the actual ELF dependencies and runs host tests. The two root HIP builds must link AMD HIP without CUDA or hipBLAS. The mixed build needs both runtimes. The separate `tp2-hip` pipeline uses hipBLAS. After linking that pipeline, a compile-only check enables the TP dispatcher while keeping CUDA extensions disabled. This guards a future HIP collective port. The [portable DFlash test](../tp2/scripts/test_dflash_portable.cpp) runs the same selector, probability and copy checks directly on AMD or NVIDIA hardware without a model. To run device tests, use `cargo test --release --locked --no-default-features --features <feature>` on compatible hardware. Set the architecture overrides below to match the devices first.
 
 ### Build & runtime overrides
 
