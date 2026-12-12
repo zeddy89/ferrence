@@ -1203,6 +1203,9 @@ static __device__ __forceinline__ void fc_nvfp4_decode_f2(uint32_t q0, uint32_t 
 // - Uses native __hfma2 directly on cvt.rn.f16x2.e2m1x2 with per-token >2048 outlier guard on BOTH cnt==1 and cnt>=2!
 // - Halves SMEM (4 KiB __half2) and cuts CTA grid in half (16x64) for 2x less s_h reload traffic!
 // Grid: (ceil(N/128), 64), Block: (32, 8)
+// Each half lane sums eight products with |weight| <= 6. At 1024
+// the absolute sum is at most 49152, safely below the FP16 limit.
+static constexpr float FC_MOE_DOWN_H_LIMIT = 1024.f;
 static __global__ void __launch_bounds__(256) k_moe_down_nvfp4_grouped_k256(
     const uint8_t* __restrict__ W_down, size_t down_exp_stride, size_t down_rb,
     const float* __restrict__ h_in,
@@ -1260,8 +1263,8 @@ static __global__ void __launch_bounds__(256) k_moe_down_nvfp4_grouped_k256(
                            fmaxf(fmaxf(fabsf(xlo1.x), fabsf(xlo1.y)), fmaxf(fabsf(xlo1.z), fabsf(xlo1.w))));
         amax = fmaxf(amax, fmaxf(fmaxf(fmaxf(fabsf(xhi0.x), fabsf(xhi0.y)), fmaxf(fabsf(xhi0.z), fabsf(xhi0.w))),
                                  fmaxf(fmaxf(fabsf(xhi1.x), fabsf(xhi1.y)), fmaxf(fabsf(xhi1.z), fabsf(xhi1.w)))));
-        const float hsc = (amax > 2048.0f) ? (amax * (1.0f / 2048.0f)) : 1.0f;
-        const float ihsc = (amax > 2048.0f) ? (2048.0f / amax) : 1.0f;
+        const float hsc = (amax > FC_MOE_DOWN_H_LIMIT) ? (amax * (1.0f / FC_MOE_DOWN_H_LIMIT)) : 1.0f;
+        const float ihsc = (amax > FC_MOE_DOWN_H_LIMIT) ? (FC_MOE_DOWN_H_LIMIT / amax) : 1.0f;
         const __half2 xh0 = __floats2half2_rn(xlo0.x * ihsc, xhi0.x * ihsc);
         const __half2 xh1 = __floats2half2_rn(xlo0.y * ihsc, xhi0.y * ihsc);
         const __half2 xh2 = __floats2half2_rn(xlo0.z * ihsc, xhi0.z * ihsc);
@@ -1312,8 +1315,8 @@ static __global__ void __launch_bounds__(256) k_moe_down_nvfp4_grouped_k256(
         // Match the singleton kernel's contiguous 16-element scaling.
         // Sharing an expert with a later row must not change this token.
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        const float hsc = (amax > 2048.0f) ? (amax * (1.0f / 2048.0f)) : 1.0f;
-        const float ihsc = (amax > 2048.0f) ? (2048.0f / amax) : 1.0f;
+        const float hsc = (amax > FC_MOE_DOWN_H_LIMIT) ? (amax * (1.0f / FC_MOE_DOWN_H_LIMIT)) : 1.0f;
+        const float ihsc = (amax > FC_MOE_DOWN_H_LIMIT) ? (FC_MOE_DOWN_H_LIMIT / amax) : 1.0f;
         if (j_base4 == 0) s_hsc[wid][sb] = hsc;
         const int dst = sb * 8 + j_base4;
         s_h[wid][dst + 0] = __floats2half2_rn(vlo.x * ihsc, vhi.x * ihsc);
