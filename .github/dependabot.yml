@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories:
+      - "/"
+      - "/tp2"
+    schedule:
+      interval: weekly
+    groups:
+      shared-crates:
+        group-by: dependency-name
+
+  - package-ecosystem: npm
+    directory: "/scripts"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

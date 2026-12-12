@@ -17,9 +17,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install browser driver
-        run: npm install --prefix "$RUNNER_TEMP/dashboard" --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.65.2
+        run: npm ci --prefix scripts --ignore-scripts --no-audit --no-fund
       - name: Validate HIP, dual-HIP, hybrid, and TP2 displays
         run: |
-          export NODE_PATH="$RUNNER_TEMP/dashboard/node_modules"
           export CHROME="$(command -v google-chrome)"
           node scripts/test_dashboard.cjs

@@ -5,6 +5,7 @@
 /models
 scripts/ref_logits
 scripts/ref_trace
+/scripts/node_modules/
 *.live.txt
 *.bak*
 /opt_bf16
