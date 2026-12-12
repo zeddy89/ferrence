@@ -241,6 +241,28 @@ extern "C" {
         h_out: *mut f32, qh_out: *mut c_void,
         m: c_int, top_k: c_int, inter: c_int, k: c_int, stream: *mut c_void,
     ) -> c_int;
+    // Both main-device kernels export this entry point, including standalone HIP.
+    #[cfg(any(feature = "hybrid_runtime", all(feature = "hip", test)))]
+    pub fn fc_moe_down_hot_only_q8_1(
+        w_down: *const c_void,
+        down_type: c_int,
+        qh_in: *const c_void,
+        h_fb: *const f32,
+        hot_ids: *const i32,
+        expert_weights: *const f32,
+        shexp_out: *const f32,
+        shexp_gate_w: *const f32,
+        cur_x: *const f32,
+        shexp_scalar_scratch: *mut f32,
+        block_out: *mut f32,
+        m: c_int,
+        top_k: c_int,
+        n: c_int,
+        inter: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     pub fn fc_moe_down_combine_q8_1(
         w_down: *const c_void, down_type: c_int,
         qh_in: *const c_void, h_fb: *const f32, expert_ids: *const i32, expert_weights: *const f32,
@@ -565,6 +587,10 @@ impl DevBuf {
     pub fn alloc_zero(dev: c_int, bytes: usize) -> Self {
         let b = Self::alloc(dev, bytes);
         cuda_check(unsafe { fc_memset(b.ptr, 0, b.bytes.max(16)) }, "fc_memset");
+        // A HIP device fill can return before nonblocking streams may
+        // use this allocation. These initializations run at model load.
+        #[cfg(strix_halo)]
+        cuda_check(unsafe { fc_stream_sync(std::ptr::null_mut()) }, "zero allocation");
         b
     }
 

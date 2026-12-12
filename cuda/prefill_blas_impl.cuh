@@ -59,12 +59,29 @@ struct FcPrefillWs {
 
 static FcPrefillWs g_pf_ws[8];
 
+#if defined(FC_STRIX_HALO)
+// The optional M=16 verifier uses the prefill kernels. Its captured
+// pointers survive between requests, but these buffers may grow. Track
+// replacements even if hipMalloc happens to recycle a virtual address.
+// The single engine thread owns both the scratch and this counter.
+static uint64_t g_pf_generation[8];
+
+extern "C" uint64_t fc_strix_pf_generation(int dev) {
+    return g_pf_generation[dev];
+}
+#endif
+
 static inline FcPrefillWs& ensure_pf_ws(int dev, size_t need_w, size_t need_x, size_t need_tmp) {
     FcPrefillWs& ws = g_pf_ws[dev];
     #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     if (!ws.blas) {
         cudaSetDevice(dev);
         fc_blas_create(&ws.blas);
+    }
+#endif
+#if defined(FC_STRIX_HALO)
+    if (need_w > ws.w_f16_cap || need_x > ws.x_f16_cap || need_tmp > ws.tmp_f32_cap) {
+        ++g_pf_generation[dev];
     }
 #endif
     if (need_w > ws.w_f16_cap) {
@@ -94,6 +111,9 @@ static inline FcPrefillWs& ensure_pf_ws(int dev, size_t need_w, size_t need_x, s
 static inline FcBlockQ8_1* ensure_pf_qx(int dev, size_t need_blks) {
     FcPrefillWs& ws = g_pf_ws[dev];
     if (need_blks > ws.qx_dense_cap) {
+#if defined(FC_STRIX_HALO)
+        ++g_pf_generation[dev];
+#endif
         cudaSetDevice(dev);
         if (ws.qx_dense) cudaFree(ws.qx_dense);
         size_t cap = need_blks < (512ULL * 256ULL) ? (512ULL * 256ULL) : need_blks;
@@ -103,9 +123,12 @@ static inline FcBlockQ8_1* ensure_pf_qx(int dev, size_t need_blks) {
     return ws.qx_dense;
 }
 
-static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k = 8, int inter = 512, int K = 2048) {
+static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k, int inter, int K, cudaStream_t stream) {
     FcPrefillWs& ws = g_pf_ws[dev];
     if (M > ws.moe_max_m || top_k > ws.moe_max_tk || inter > ws.moe_max_inter || K > ws.moe_max_k) {
+#if defined(FC_STRIX_HALO)
+        ++g_pf_generation[dev];
+#endif
         cudaSetDevice(dev);
         int cap = M < 256 ? 256 : M;
         if (cap < ws.moe_max_m) cap = ws.moe_max_m;
@@ -126,8 +149,16 @@ static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k = 8, int inte
         cudaMalloc(&ws.h_sorted,      (size_t)cap * tk * it * sizeof(float));
         cudaMalloc(&ws.qh_sorted,     (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1));
         cudaMalloc(&ws.xsum16_sorted, (size_t)cap * tk * (it >> 4) * sizeof(int16_t));
+#if defined(FC_STRIX_HALO)
+        // HIP can enqueue hipMemset on the default stream. Our nonblocking
+        // compute stream must finish these clears before CSR writes route
+        // positions into xsum16_sorted on the first batch after growth.
+        cudaMemsetAsync(ws.qh_sorted, 0, (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1), stream);
+        cudaMemsetAsync(ws.xsum16_sorted, 0, (size_t)cap * tk * (it >> 4) * sizeof(int16_t), stream);
+#else
         cudaMemset(ws.qh_sorted, 0, (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1));
         cudaMemset(ws.xsum16_sorted, 0, (size_t)cap * tk * (it >> 4) * sizeof(int16_t));
+#endif
         ws.moe_max_m = cap;
         ws.moe_max_tk = tk;
         ws.moe_max_inter = it;
@@ -245,7 +276,8 @@ __global__ void k_pf_dequant_q5_k_f16(const uint8_t* __restrict__ src, __half* _
 }
 
 // Q6_K -> FP16: 1 warp per 256-elem super-block
-__global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* __restrict__ dst, size_t n_sblocks) {
+template<int RowTile = 1>
+__global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* __restrict__ dst, size_t n_sblocks, int k = 0) {
     const size_t b = (size_t)blockIdx.x * blockDim.y + threadIdx.y;
     if (b >= n_sblocks) return;
     const int lane = threadIdx.x; // 0..31
@@ -254,7 +286,16 @@ __global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* _
     const uint8_t* qh = blk + 128;
     const int8_t*  sc = (const int8_t*)(blk + 192);
     const float d = fc_load_f16_unaligned(blk + 208);
-    __half* out = dst + b * 256;
+    // The native gfx1151 prefill path interleaves rows in K=32 stripes.
+    // RowTile=1 preserves the ordinary contiguous conversion.
+    constexpr int stride = RowTile * 32;
+    size_t offset = b * 256;
+    if constexpr (RowTile > 1) {
+        const size_t row = b / (k / 256);
+        const size_t col = b % (k / 256) * 256;
+        offset = row / RowTile * RowTile * k + col * RowTile + row % RowTile * 32;
+    }
+    __half* out = dst + offset;
     const int is = lane >> 4; // 0 or 1
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -268,11 +309,11 @@ __global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* _
         const int a1 = (int)((q1 & 0x0Fu) | (((qv >> 2) & 3u) << 4)) - 32;
         const int a2 = (int)((q0 >> 4)    | (((qv >> 4) & 3u) << 4)) - 32;
         const int a3 = (int)((q1 >> 4)    | (((qv >> 6) & 3u) << 4)) - 32;
-        __half* oh = out + half * 128;
-        oh[lane +  0] = __float2half(d * (float)sch[is + 0] * (float)a0);
-        oh[lane + 32] = __float2half(d * (float)sch[is + 2] * (float)a1);
-        oh[lane + 64] = __float2half(d * (float)sch[is + 4] * (float)a2);
-        oh[lane + 96] = __float2half(d * (float)sch[is + 6] * (float)a3);
+        __half* oh = out + half * 4 * stride;
+        oh[lane + 0 * stride] = __float2half(d * (float)sch[is + 0] * (float)a0);
+        oh[lane + 1 * stride] = __float2half(d * (float)sch[is + 2] * (float)a1);
+        oh[lane + 2 * stride] = __float2half(d * (float)sch[is + 4] * (float)a2);
+        oh[lane + 3 * stride] = __float2half(d * (float)sch[is + 6] * (float)a3);
     }
 }
 
@@ -315,6 +356,9 @@ __global__ void k_pf_moe_build_csr(
     int32_t* __restrict__ sorted_tok,
     float*   __restrict__ sorted_wt,
     int M, int top_k
+#if defined(FC_STRIX_HALO)
+    , int32_t* route_pos = nullptr
+#endif
 ) {
     const int tid = threadIdx.x; // 0..255
     __shared__ int s_cnt[512];
@@ -348,6 +392,11 @@ __global__ void k_pf_moe_build_csr(
             const int p = atomicAdd(&s_cur[e], 1);
             sorted_tok[p] = i / top_k;
             sorted_wt[p]  = expert_wts[i];
+#if defined(FC_STRIX_HALO)
+            if (route_pos) route_pos[i] = p;
+        } else if (route_pos) {
+            route_pos[i] = -1;
+#endif
         }
     }
 }
@@ -1273,6 +1322,9 @@ __global__ void k_pf_shexp_hc_combine_norm(
 
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #include "../hip/prefill_wmma.cuh"
+#if defined(FC_STRIX_HALO)
+#include "../hip/prefill_strix.cuh"
+#endif
 
 template <int AXIS = 0>
 static inline dim3 pf_gfx12_safe_grid_axis(dim3 g, dim3 b) {
@@ -1304,6 +1356,11 @@ int fc_blas_gemm(
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(FC_STRIX_HALO)
+    if (ggml_type == FC_TYPE_Q6_K && M >= 16 && N == 12288 && K == 2048) {
+        return fc_strix_q6_gemm(dev, W, x, y, M, N, K, s);
+    }
+#endif
     if (ggml_type == FC_TYPE_BF16 && (K & 15) == 0) {
         if (N <= 512 || M <= 16) {
             dim3 g_sn = pf_gfx12_safe_grid(dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4));
@@ -1320,6 +1377,11 @@ int fc_blas_gemm(
     if (ggml_type == FC_TYPE_Q8_0 && (K & 31) == 0) {
         const int nb_k = K >> 5;
         FcBlockQ8_1* qx = ensure_pf_qx(dev, (size_t)M * nb_k);
+#if defined(FC_STRIX_HALO)
+        if (M >= 32 && N >= 64 && (K & 127) == 0 && ((uintptr_t)x & 15) == 0) {
+            return fc_strix_q8_gemm(W, x, y, qx, M, N, nb_k, s);
+        }
+#endif
         k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(x, qx, nb_k);
         if (N <= 512 || M <= 16) {
             dim3 g_sn = pf_gfx12_safe_grid(dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4));
@@ -1418,6 +1480,19 @@ int fc_blas_hc_up_pre_mix(
     int M, int embd, int hc, int lr, void* stream
 ) {
     int dev = 0; cudaGetDevice(&dev);
+#if defined(FC_STRIX_HALO)
+    if (M >= 32 && embd == 2048 && hc == 4 && lr == 256 && up_type == FC_TYPE_Q8_0 &&
+        ((uintptr_t)lo & 15) == 0) {
+        auto* pack = reinterpret_cast<uint32_t*>(ensure_pf_qx(dev, (size_t)M * 8));
+        if (!pack) return (int)hipErrorOutOfMemory;
+        const dim3 block(32, 4);
+        const auto s = (cudaStream_t)stream;
+        k_strix_pack_q8<<<dim3(2, (M + 3) / 4), block, 0, s>>>((const float4*)lo, pack, M, 8);
+        k_strix_gemm_q8<false, true><<<dim3(64, (M + 31) / 32), block, 0, s>>>(
+            (const uint8_t*)W_up, pack, mixed, M, hc * embd, 8, xn);
+        return (int)cudaGetLastError();
+    }
+#endif
     FcPrefillWs& ws = ensure_pf_ws(dev, 0, 0, (size_t)M * hc * embd);
     int rc = fc_blas_gemm(W_up, up_type, lo, ws.tmp_f32, M, hc * embd, lr, stream);
     if (rc != 0) return rc;
@@ -1465,13 +1540,27 @@ int fc_moe_prefill_fused(
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
     // Allocate +16 extra safety rows in qh_sorted/xsum16_sorted so padded TM=16 reads at the end of CSR never OOB!
-    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K);
+    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K, s);
 
     const int nb_k = K >> 5;
     if (!(gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16)) {
         k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(cur_x, ws.qx_pf, nb_k);
     }
+#if defined(FC_STRIX_HALO)
+    const bool ordered = top_k == 8 && inter == 512 && N == 2048 &&
+        (down_type == FC_TYPE_Q6_K || down_type == FC_TYPE_Q8_0 || down_type == FC_TYPE_Q5_K);
+    // HIP never consumes xsum16_sorted. The allocation is aligned and
+    // has 32 int16 elements per route, so reuse one int32 per route.
+    auto* route_pos = ordered ? reinterpret_cast<int32_t*>(ws.xsum16_sorted) : nullptr;
+    if (ordered) {
+        // The HC projection's scratch is idle until this layer finishes.
+        ensure_pf_ws(dev, 0, 0, (size_t)M * top_k * N);
+        if (!ws.tmp_f32 || !route_pos) return (int)hipErrorOutOfMemory;
+    }
+    k_pf_moe_build_csr<<<1, 256, 0, s>>>(expert_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k, route_pos);
+#else
     k_pf_moe_build_csr<<<1, 256, 0, s>>>(expert_ids, expert_wts, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, M, top_k);
+#endif
 
     auto pf_rb = [](int dt, int dim) -> size_t {
         if (dt == FC_TYPE_BF16) return (size_t)dim * 2;
@@ -1487,6 +1576,14 @@ int fc_moe_prefill_fused(
     const int nb_i = inter >> 5;
     const size_t drb = pf_rb(down_type, inter);
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(FC_STRIX_HALO)
+    if (M >= 32 && K == 2048 && inter == 512 && gate_type == up_type &&
+        (gate_type == FC_TYPE_Q4_K || gate_type == FC_TYPE_Q5_K || gate_type == FC_TYPE_Q8_0)) {
+        if (gate_type == FC_TYPE_Q4_K) fc_strix_expert_pair<FC_TYPE_Q4_K>(W_gate, W_up, ws, s);
+        if (gate_type == FC_TYPE_Q5_K) fc_strix_expert_pair<FC_TYPE_Q5_K>(W_gate, W_up, ws, s);
+        if (gate_type == FC_TYPE_Q8_0) fc_strix_expert_pair<FC_TYPE_Q8_0>(W_gate, W_up, ws, s);
+    } else
+#endif
     if (gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16 && K == 2048 && (inter & 1) == 0) {
         k_hip_pf_moe_gu_bf16_splitk2<<<pf_gfx12_safe_grid(dim3(512, inter / 2), dim3(32, 4)), dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_gate, grb, (const uint8_t*)W_up, urb, (const float4*)cur_x,
@@ -1527,7 +1624,12 @@ int fc_moe_prefill_fused(
             ws.h_sorted, ws.qh_sorted, nb_i
         );
     }
-    cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
+#if defined(FC_STRIX_HALO)
+    if (!ordered)
+#endif
+    {
+        cudaMemsetAsync(block_out_tmp, 0, (size_t)M * N * sizeof(float), s);
+    }
     if (hip_dn_0lds && down_type == FC_TYPE_Q8_0) {
         k_hip_pf_moe_dn_512_q8_0_0lds<<<pf_gfx12_safe_grid_y(dim3(N / 16, 512), dim3(32, 4)), dim3(32, 4), 0, s>>>(
             (const uint8_t*)W_down, drb, ws.h_sorted,
@@ -1538,6 +1640,17 @@ int fc_moe_prefill_fused(
             (const uint8_t*)W_down, drb, ws.h_sorted,
             ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, block_out_tmp, N
         );
+#if defined(FC_STRIX_HALO)
+    } else if (ordered) {
+        if (down_type == FC_TYPE_Q6_K) {
+            fc_strix_down<FC_TYPE_Q6_K>(W_down, ws, s);
+        } else if (down_type == FC_TYPE_Q5_K) {
+            fc_strix_down<FC_TYPE_Q5_K>(W_down, ws, s);
+        } else {
+            fc_strix_down<FC_TYPE_Q8_0>(W_down, ws, s);
+        }
+        k_strix_sum_routes<<<dim3(N / 256, M), 256, 0, s>>>(ws.tmp_f32, route_pos, block_out_tmp, N);
+#endif
     } else {
         dim3 g_dn = pf_gfx12_safe_grid_y(dim3(N / 64, 512), dim3(32, 4));
         if (down_type == FC_TYPE_Q5_K) {
@@ -1684,7 +1797,7 @@ int fc_moe_prefill_hot_only(
 ) {
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
-    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K);
+    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K, s);
 
     const FcBlockQ8_1* qx_use = (const FcBlockQ8_1*)qx_in;
     if (qx_use == nullptr) {
@@ -1914,6 +2027,9 @@ extern "C" int fc_release_prefill_scratch(int dev) {
     (void)hipDeviceSynchronize();
 #else
     (void)cudaDeviceSynchronize();
+#endif
+#if defined(FC_STRIX_HALO)
+    ++g_pf_generation[dev];
 #endif
     if (ws.w_f16) { cudaFree(ws.w_f16); ws.w_f16 = nullptr; ws.w_f16_cap = 0; }
     if (ws.x_f16) { cudaFree(ws.x_f16); ws.x_f16 = nullptr; ws.x_f16_cap = 0; }

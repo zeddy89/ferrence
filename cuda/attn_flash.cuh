@@ -424,7 +424,7 @@ __global__ void k_attn_prep_qk_store_kv_mrope_q8(
 // ======================== DECODE / VERIFY (M=1..8) COOPERATIVE-LDS SPLIT-K FLASHDECODING ========================
 // Grid: (n_head_kv=2, FC_ATTN_NS_MAX=40), Block: (32, 8) -> 8 warps = 8 GQA query heads per KV head!
 // Each block streams K/V ONCE for ALL 8 GQA heads x ALL TM query tokens (up to 64x less KV traffic!).
-template<int TM, bool USE_DPOS, bool KV_Q8>
+template<int TM, bool USE_DPOS, bool KV_Q8, int TOTAL_M = TM>
 __global__ void k_attn_gqa_splitk_p1(
     const float* __restrict__ q,
     const void* __restrict__ k_cache,
@@ -436,6 +436,7 @@ __global__ void k_attn_gqa_splitk_p1(
     int n_head, int n_head_kv, FcKvSpillArg sp, int qsa_dense_cutoff_blocks = 0
 ) {
     constexpr int BK = 8;
+    static_assert(TM <= BK && TOTAL_M % TM == 0, "causal tail must fit a single KV tile");
     const int gqa      = n_head / n_head_kv;
     const int g_blocks = (gqa + 7) >> 3;
     const int kv_h     = blockIdx.x / g_blocks;
@@ -447,15 +448,20 @@ __global__ void k_attn_gqa_splitk_p1(
     const bool valid_h = (q_local < gqa);
     const int h        = kv_h * gqa + (valid_h ? q_local : 0);
 
-    const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
-    const int total_k   = pos_start + TM;
+    // Split a wide verifier across z. Phase 2 and the sparse cutoff use the
+    // full batch, even when this slice has no visible keys in the last split.
+    const int first_q = TOTAL_M == TM ? 0 : blockIdx.z * TM;
+    const int pos0 = USE_DPOS ? d_pos[0] : pos_start_imm;
+    const int pos_start = pos0 + first_q;
+    const int total_k = pos0 + TOTAL_M;
     if (qsa_dense_cutoff_blocks > 0 && ((total_k >> 2) > qsa_dense_cutoff_blocks)) return;
     const int n_splits  = fc_attn_choose_decode_splits(total_k);
     if (split_id >= n_splits) return;
 
     const int chunk   = (total_k + n_splits - 1) / n_splits;
     const int t_begin = split_id * chunk;
-    const int t_end   = (t_begin + chunk < total_k) ? (t_begin + chunk) : total_k;
+    const int limit = pos_start + TM;
+    const int t_end = (t_begin + chunk < limit) ? (t_begin + chunk) : limit;
 
     const float scale = 0.0625f; // 1.0 / sqrt(256)
 #if defined(__HIPCC__)
@@ -471,7 +477,7 @@ __global__ void k_attn_gqa_splitk_p1(
 
 #pragma unroll
     for (int tm = 0; tm < TM; ++tm) {
-        const float* qp = q + ((size_t)tm * n_head + h) * 256 + lane * 8;
+        const float* qp = q + ((size_t)(first_q + tm) * n_head + h) * 256 + lane * 8;
         const float4 q0 = *(const float4*)(qp);
         const float4 q1 = *(const float4*)(qp + 4);
 #if defined(__HIPCC__)
@@ -746,7 +752,7 @@ __global__ void k_attn_gqa_splitk_p1(
     if (!valid_h) return;
 #pragma unroll
     for (int tm = 0; tm < TM; ++tm) {
-        const size_t slot = ((size_t)split_id * TM + tm) * n_head + h;
+        const size_t slot = ((size_t)split_id * TOTAL_M + first_q + tm) * n_head + h;
         if (lane == 0) {
             part_m[slot] = m_max[tm];
             part_l[slot] = l_sum[tm];

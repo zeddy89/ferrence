@@ -31,6 +31,8 @@ Single-user greedy (`T=0.0`, DFlash2 ON). See **[docs/benchmarks.md](docs/benchm
 | **RTX 4080 (16 GB, TB5) + Strix Halo 8060S** | `hybrid` | `177B` `UD-Q4_K_XL` *(103.7 → 76.8 GiB)* | Hybrid overflow | `103–115 tok/s` |
 | **Strix Halo 8060S Solo** *(128 GB)* | `hip` | `35B-A3B` `Q8_0` *(55.3 → 34.5 GiB)* | Single APU | `46–68 tok/s` |
 
+In the [single-APU comparison](docs/strix-halo/README.md), the 8060S decoded **100.6 tok/s on Q4, 97.0 on Q5 and 87.2 on Q8** with stock ROCm. These are pooled rates over 40 requests per quant, including edits and long prompts. The earlier Q8 range in the table used a different workload.
+
 > *Why GGUF size > GPU footprint:* Qwen4's per-layer embedding (PLE) table (`10.8 GiB` on `UD-Q4_K_XL`, `20.3 GiB` on `Q8_0`, `26.9 GiB` on `177B`) stays in zero-copy mmap host RAM, so `UD-Q4_K_XL` fits completely on a 32 GB R9700 (auto GPU-Graph fast path, zero Halo calls) while `Q8_0` overflows cold experts to Strix Halo.
 >
 > ¹ *Desktop PCIe rig includes C8 batching, 84-SM Split-K attention, and `MADV_HUGEPAGE` tuning being merged to `master`.*  

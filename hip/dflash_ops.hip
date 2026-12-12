@@ -472,6 +472,27 @@ __global__ void k_topk16_stage1(
     }
 }
 
+#if defined(FC_STRIX_HALO)
+#include "strix_top16.cuh"
+#endif
+
+static void fc_top16_parts(
+    const float* logits, int32_t* ids, float* values, int rows, int vocab, cudaStream_t s
+) {
+    const dim3 grid(32, rows);
+#if defined(FC_STRIX_HALO)
+    if (vocab <= 16 * 256 * 32) {
+        k_strix_top16_parts<16, false><<<grid, 256, 0, s>>>(logits, ids, values, vocab);
+        return;
+    }
+    if (vocab <= 32 * 256 * 32) {
+        k_strix_top16_parts<32, false><<<grid, 256, 0, s>>>(logits, ids, values, vocab);
+        return;
+    }
+#endif
+    k_topk16_stage1<<<grid, 256, 0, s>>>(logits, ids, values, vocab);
+}
+
 __global__ void k_topk16_stage2(
     const int32_t* __restrict__ part_ids,  // [M, 512]
     const float* __restrict__ part_vals,   // [M, 512]
@@ -1126,8 +1147,7 @@ int fc_dflash2_select_draft(
     int n_draft, int n_vocab, int top_k, int rank, void* stream
 ) {
     cudaStream_t s = (cudaStream_t)stream;
-    dim3 g1(32, n_draft);
-    k_topk16_stage1<<<g1, 256, 0, s>>>(logits_draft, part_ids, part_vals, n_vocab);
+    fc_top16_parts(logits_draft, part_ids, part_vals, n_draft, n_vocab, s);
     k_topk16_stage2<<<n_draft, 256, 0, s>>>(part_ids, part_vals, cand_ids, cand_vals);
     dim3 block_w(32, 16);
     k_dflash2_selector_walk<<<1, block_w, 0, s>>>(
@@ -1188,8 +1208,7 @@ int fc_dflash2_select_draft_dmeta(
     int n_draft, int n_vocab, int top_k, int rank, void* stream
 ) {
     cudaStream_t s = (cudaStream_t)stream;
-    dim3 g1(32, n_draft);
-    k_topk16_stage1<<<g1, 256, 0, s>>>(logits_draft, part_ids, part_vals, n_vocab);
+    fc_top16_parts(logits_draft, part_ids, part_vals, n_draft, n_vocab, s);
     k_topk16_stage2<<<n_draft, 256, 0, s>>>(part_ids, part_vals, cand_ids, cand_vals);
     dim3 block_w(32, 16);
     k_dflash2_selector_walk_dmeta<<<1, block_w, 0, s>>>(

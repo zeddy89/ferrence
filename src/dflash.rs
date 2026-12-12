@@ -5,6 +5,29 @@ use std::os::raw::{c_int, c_void};
 use std::path::Path;
 use std::time::Instant;
 
+// The captured selector reads eight Q8_0 blocks per candidate, and
+// the host consumes exactly seven IDs followed by seven confidences.
+#[cfg(strix_halo)]
+fn check_strix_selector(
+    block: usize,
+    candidates: usize,
+    rank: usize,
+    max_batch: usize,
+    vocab: usize,
+    shortlist: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        (block, candidates, rank) == (8, 16, 256),
+        "Strix DFlash2 expects block size 8, top-k 16 and rank 256, got {block}/{candidates}/{rank}"
+    );
+    anyhow::ensure!(max_batch >= block, "DFlash2 needs --max-batch >= {block}");
+    anyhow::ensure!(
+        vocab >= candidates && (shortlist == 0 || shortlist >= candidates),
+        "DFlash2 needs at least {candidates} entries in both the vocabulary and shortlist"
+    );
+    Ok(())
+}
+
 struct DfTensor {
     buf: DevBuf,
     dtype: GgmlType,
@@ -124,7 +147,18 @@ pub struct DFlash2Drafter {
     graph_draft_slot1: *mut c_void,
 }
 
+// Until the next draft or checkpoint, a full ring of newer rows can
+// overwrite an earlier chunk without anyone observing its keys or values.
+// Retain a whole intersecting batch to preserve the projection's arithmetic.
+fn needs_draft_rows(remaining: usize, capacity: usize) -> bool {
+    remaining < capacity
+}
+
 impl DFlash2Drafter {
+    pub fn needs_prefill_taps(&self, remaining_to_checkpoint: usize) -> bool {
+        !cfg!(strix_halo) || needs_draft_rows(remaining_to_checkpoint, self.kv_cap)
+    }
+
     pub fn load(
         dflash_path: &Path,
         target_gguf: &GgufModel,
@@ -151,6 +185,15 @@ impl DFlash2Drafter {
         let conv_group = g.kv_u32("dflash.conv_group_size")? as usize;
         let sel_rank = g.kv_u32("dflash.selector_rank")? as usize;
         let sel_top_k = g.kv_u32("dflash.selector_top_k")? as usize;
+        #[cfg(strix_halo)]
+        check_strix_selector(
+            block_size,
+            sel_top_k,
+            sel_rank,
+            max_batch,
+            n_vocab,
+            draft_vocab,
+        )?;
         let swa_window = g.kv_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
         let causal = match g.kv.get("dflash.attention.causal") {
             Some(crate::gguf::GgufValue::Bool(b)) => *b,
@@ -165,6 +208,23 @@ impl DFlash2Drafter {
             .into_iter()
             .map(|x| x as usize)
             .collect();
+
+        #[cfg(strix_halo)]
+        {
+            let hp = crate::gguf::Qwen4HParams::from_gguf(target_gguf)?;
+            let projection = g.tensor_bytes("fc.weight")?.0;
+            // Tap offsets use the draft stride. Each feature must be written
+            // by a distinct layer before we take a suffix of the taps.
+            anyhow::ensure!(
+                embd == hp.n_embd
+                    && !target_layers.is_empty()
+                    && projection.dims == [target_layers.len() * embd, embd]
+                    && target_layers.iter().enumerate().all(|(i, &layer)| {
+                        layer < hp.n_layer && !target_layers[..i].contains(&layer)
+                    }),
+                "DFlash2 taps {target_layers:?} do not match the target and feature projection"
+            );
+        }
 
         // Borrow target's token_embd.weight when on same GPU (saves 286 MiB VRAM!), else copy to Stage 1 GPU
         let (_tok_embd_owned, tok_embd_ptr, tok_embd_dtype) = if let Some((ptr, dt)) = shared_tok_embd {
@@ -186,6 +246,8 @@ impl DFlash2Drafter {
         let mut layers = Vec::with_capacity(n_layer);
         let kv_cap = max_ctx.min(swa_window.max(2048) + 64);
         let kv_bytes = kv_cap * n_kv * head_dim * 2;
+        #[cfg(strix_halo)]
+        let max_batch = max_batch.min(kv_cap);
         for il in 0..n_layer {
             let p = format!("blk.{il}");
             layers.push(DfLayer {
@@ -211,6 +273,9 @@ impl DFlash2Drafter {
 
         let f = |n: usize| DevBuf::alloc(dev, n * 4);
         let n_draft = block_size - 1;
+        let qx_cols = n_ff.max(5 * embd);
+        #[cfg(strix_halo)]
+        let qx_cols = qx_cols.max(target_layers.len() * embd);
         println!(
             "Loaded DFlash2 drafter on GPU {} in {:.2}s: {} layers, B={}, mask={}, taps={:?}, top_k={}, rank={}",
             dev, t0.elapsed().as_secs_f64(), n_layer, block_size, mask_token_id, target_layers, sel_top_k, sel_rank
@@ -242,7 +307,7 @@ impl DFlash2Drafter {
             ffn_h: f(block_size * n_ff),
             ffn_out: f(block_size * embd),
             embd_out: f(block_size * embd),
-            qx_tmp: DevBuf::alloc(dev, max_batch.max(block_size) * (n_ff.max(5 * embd) / 32) * 36),
+            qx_tmp: DevBuf::alloc(dev, max_batch.max(block_size) * (qx_cols / 32) * 36),
             logits_7: f(n_draft * n_vocab),
             sel_gate: f(n_draft * sel_rank),
             part_ids: f(n_draft * 512),
@@ -343,6 +408,15 @@ impl DFlash2Drafter {
 
     pub fn inject_context_slot(&mut self, slot: usize, features_dev: *const f32, m: usize, pos_start: usize, stream: *mut c_void) {
         if m == 0 { return; }
+        // Injection is row-local. If a prefill exceeds the ring, only its
+        // suffix survives. A single launch writing two rows to the same
+        // modulo slot would race. Retain the absolute position for RoPE.
+        #[cfg(strix_halo)]
+        let (features_dev, m, pos_start) = {
+            let skip = m.saturating_sub(self.kv_cap);
+            let stride = self.target_layers.len() * self.embd;
+            (features_dev.wrapping_add(skip * stride), m - skip, pos_start + skip)
+        };
         let m_i = m as c_int;
         let embd = self.embd as c_int;
         let feat_dim = (self.target_layers.len() * self.embd) as c_int; // 10240
@@ -397,14 +471,16 @@ impl DFlash2Drafter {
         self.capture_draft_graph_for_slot(0, target_lm_head_ptr, target_lm_head_dt, stream);
     }
 
-    fn capture_draft_graph_for_slot(
-        &mut self,
+    // Keep graph capture and native Strix eager execution on the same
+    // fused normalization, quantization and selector path. Even a small
+    // confidence change can alter verification width and the next reply.
+    fn enqueue_draft_for_slot(
+        &self,
         slot: usize,
         target_lm_head_ptr: *const c_void,
         target_lm_head_dt: c_int,
         stream: *mut c_void,
     ) {
-        let t0 = Instant::now();
         let b = self.block_size as c_int;
         let n_draft = (self.block_size - 1) as c_int;
         let embd = self.embd as c_int;
@@ -414,12 +490,7 @@ impl DFlash2Drafter {
         let dyn_dim = (2 * self.conv_kern * (self.embd / self.conv_group)) as c_int;
         let dv = self.draft_vocab as c_int;
 
-        let mut g: *mut c_void = std::ptr::null_mut();
         unsafe {
-            cuda_check(fc_set_device(self.dev), "df cap set_dev");
-            cuda_check(fc_stream_sync(stream), "df cap sync");
-            cuda_check(fc_stream_begin_capture(stream), "df cap beg");
-
             cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df cap h2d toks");
             cuda_check(fc_memcpy_h2d_async(self.d_meta.ptr, self.meta_host.ptr, 3 * 4, stream), "df cap h2d meta");
             cuda_check(fc_embed_lookup_plain(
@@ -504,6 +575,23 @@ impl DFlash2Drafter {
                 n_draft, dv, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df cap select");
             cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * 8, stream), "df cap d2h");
+        }
+    }
+
+    fn capture_draft_graph_for_slot(
+        &mut self,
+        slot: usize,
+        target_lm_head_ptr: *const c_void,
+        target_lm_head_dt: c_int,
+        stream: *mut c_void,
+    ) {
+        let t0 = Instant::now();
+        let mut g: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            cuda_check(fc_set_device(self.dev), "df cap set_dev");
+            cuda_check(fc_stream_sync(stream), "df cap sync");
+            cuda_check(fc_stream_begin_capture(stream), "df cap beg");
+            self.enqueue_draft_for_slot(slot, target_lm_head_ptr, target_lm_head_dt, stream);
             cuda_check(fc_stream_end_capture(stream, &mut g), "df cap end");
         }
         if slot == 0 {
@@ -591,7 +679,7 @@ impl DFlash2Drafter {
     ) -> ([i32; 7], [f32; 7]) {
         let cur_ctx_len = if slot == 0 { self.ctx_len } else { self.slot1_ctx_len };
         let g = if slot == 0 { self.graph_draft } else { self.graph_draft_slot1 };
-        if !g.is_null() {
+        if cfg!(strix_halo) || !g.is_null() {
             unsafe {
                 let hp = self.blk_toks_host.ptr as *mut i32;
                 *hp = anchor_tok;
@@ -601,14 +689,13 @@ impl DFlash2Drafter {
                 *mp.add(1) = cur_ctx_len as i32;
                 *mp.add(2) = anchor_tok;
                 cuda_check(fc_set_device(self.dev), "df gl set_dev");
-                cuda_check(fc_graph_launch(g, stream), "df gl launch");
-                cuda_check(fc_stream_sync(stream), "df gl sync");
-                let mut res = [0i32; 7];
-                let mut conf = [0.0f32; 7];
-                std::ptr::copy_nonoverlapping(self.draft_out_host.ptr as *const i32, res.as_mut_ptr(), 7);
-                std::ptr::copy_nonoverlapping((self.draft_out_host.ptr as *const f32).add(7), conf.as_mut_ptr(), 7);
-                return (res, conf);
+                if g.is_null() {
+                    self.enqueue_draft_for_slot(slot, target_lm_head_ptr, target_lm_head_dt, stream);
+                } else {
+                    cuda_check(fc_graph_launch(g, stream), "df gl launch");
+                }
             }
+            return self.finish_draft_block_async(stream);
         }
         let b = self.block_size as c_int; // 8
         let n_draft = (self.block_size - 1) as c_int; // 7
@@ -730,6 +817,11 @@ impl Drop for DFlash2Drafter {
     }
 }
 
+// On Strix the draft block lives in separate buffers. Only the
+// accepted prefix is injected. A two-row verifier can therefore use
+// the last few context positions even when the draft has eight rows.
+pub const SINGLE_VERIFY_ROOM: usize = if cfg!(strix_halo) { 2 } else { 8 };
+
 /// Confidence-gated adaptive verify block size M in {2..=8} maximizing E[accepted_tokens(M)] / T(M).
 /// T(M) = measured Strix Halo (gfx1151) draft + verify_M round latency (ms) at draft_vocab=65536.
 pub fn default_verify_t_ms() -> [f64; 9] {
@@ -782,6 +874,16 @@ pub fn choose_verify_m_with_table(
 
 pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> usize {
     choose_verify_m_with_table(mode, gamma, confs, rem, &default_verify_t_ms())
+}
+
+/// Only rows through the first stop inside the response budget can
+/// advance the target, drafter and reusable prefix.
+pub fn committed_prefix(tokens: &[i32], remaining: usize, stops: &[i32]) -> usize {
+    let budget = remaining.min(tokens.len());
+    tokens[..budget]
+        .iter()
+        .position(|t| stops.contains(t))
+        .map_or(budget, |i| i + 1)
 }
 
 /// Lossless suffix/copy drafter over prompt + generated token history (0 GPU time!).
@@ -848,14 +950,29 @@ pub struct CopyDraft {
     pub drafts: Vec<i32>,       // 2..=15 draft tokens
     pub confs: Vec<f32>,        // per-token confidence derived from measured acceptance EMA + match length
     pub k: usize,               // number of draft tokens (drafts.len())
-    pub match_len: usize,       // matched suffix length (5..=24)
+    pub match_len: usize,       // matching history tokens (5..=24)
     pub widened_m16: bool,      // true when widened to 15 drafts (M=16) after a full copy accept
+}
+
+impl CopyDraft {
+    /// Copy proposals may end before a fixed verify width, particularly
+    /// near a request's token limit. Never verify padding as a proposal.
+    pub fn verify_width(&self, mode: &str, gamma: f32, rem: usize, times: &[f64; 9]) -> usize {
+        let k = self.k.min(7);
+        let mut conf = [0.0; 7];
+        conf[..k].copy_from_slice(&self.confs[..k]);
+        let cap = rem.min(k + 1);
+        debug_assert!(cap >= 2);
+        choose_verify_m_with_table(mode, gamma, &conf, cap, times).min(cap)
+    }
 }
 
 /// Full-context O(1) bigram suffix drafter with measured acceptance calibration
 /// and dynamic M=16 widening after full copy accepts (0 ms GPU time, 100% lossless).
 pub struct CopyDrafter {
     tokens: Vec<i32>,
+    #[cfg(strix_halo)]
+    prompt_len: usize,
     /// Maps bigram `(tok[i-1], tok[i])` -> up to last 16 end positions (`i + 1`) across full 256K history.
     index: std::collections::HashMap<u64, Vec<u32>>,
     /// Smoothed empirical per-token acceptance rate across recent copy rounds.
@@ -879,6 +996,8 @@ impl CopyDrafter {
     pub fn new(initial: &[i32]) -> Self {
         let mut d = Self {
             tokens: Vec::with_capacity(initial.len() + 1024),
+            #[cfg(strix_halo)]
+            prompt_len: initial.len(),
             index: std::collections::HashMap::with_capacity(initial.len().min(65536)),
             accept_ema: 0.86,
             prev_full_accept: false,
@@ -926,6 +1045,80 @@ impl CopyDrafter {
         self.prev_full_accept = false;
     }
 
+    /// During an edit, a changed token can break the exact suffix match even
+    /// when the surrounding prompt is a good predictor. Only use committed
+    /// tokens as evidence. The target still verifies every proposed token.
+    #[cfg(strix_halo)]
+    fn aligned_prompt(&self, rem: usize, allow_m16: bool) -> Option<CopyDraft> {
+        let n = self.tokens.len();
+        let width = (n - self.prompt_len).min(24);
+        if width < 12 || rem < 3 {
+            return None;
+        }
+        let prompt = &self.tokens[..self.prompt_len];
+        let tail = &self.tokens[n - width..];
+        let mut best = 0;
+        let mut end = 0;
+        // Six bigrams at most. The index bounds each bucket to 16 positions,
+        // so work per round is independent of the prompt length.
+        'search: for back in (0..width - 1).step_by(4) {
+            let key = Self::bigram_key(self.tokens[n - back - 2], self.tokens[n - back - 1]);
+            let Some(bucket) = self.index.get(&key) else {
+                continue;
+            };
+            for &pos in bucket.iter().rev() {
+                let at = pos as usize + back;
+                if at == end || at < width || at + 2 > prompt.len() {
+                    continue;
+                }
+                let score = prompt[at - width..at]
+                    .iter()
+                    .zip(tail)
+                    .filter(|(a, b)| a == b)
+                    .count();
+                if score > best {
+                    best = score;
+                    end = at;
+                    if score == width {
+                        break 'search;
+                    }
+                }
+            }
+        }
+        if 100 * best < 85 * width {
+            return None;
+        }
+        let available = (rem - 1).min(prompt.len() - end);
+        // Pay for the wider verifier only when the previous copy was
+        // fully accepted and the alignment covers more than a short anchor.
+        let widened_m16 = allow_m16 && self.prev_full_accept && best >= 12 && available >= 15;
+        let k = if widened_m16 { 15 } else { 7.min(available) };
+        let mut drafts = prompt[end..end + k].to_vec();
+        // Reuse a one-token replacement only after observing it at least
+        // twice in the aligned output with no conflicting examples.
+        if best < width {
+            let span = 48.min(end).min(n - self.prompt_len);
+            let aligned = prompt[end - span..end].iter().zip(&self.tokens[n - span..]);
+            for token in &mut drafts {
+                let mut examples = aligned
+                    .clone()
+                    .filter_map(|(&from, &to)| (from == *token).then_some(to));
+                if let (Some(a), Some(b)) = (examples.next(), examples.next()) {
+                    if a == b && a != *token && examples.all(|v| v == a) {
+                        *token = a;
+                    }
+                }
+            }
+        }
+        Some(CopyDraft {
+            drafts,
+            confs: vec![0.97; k],
+            k,
+            match_len: best,
+            widened_m16,
+        })
+    }
+
     /// Look up the longest recent suffix match across the ENTIRE context (no 16K cutoff).
     /// - `rem`: remaining tokens allowed by `max_tokens` (so max drafts <= `rem - 1`).
     /// - `allow_m16`: true when the engine supports graphed M=16 verify (all-hot single GPU).
@@ -933,6 +1126,10 @@ impl CopyDrafter {
         let n = self.tokens.len();
         if n < Self::MIN_MATCH + 2 || rem < 3 {
             return None;
+        }
+        #[cfg(strix_halo)]
+        if let Some(draft) = self.aligned_prompt(rem, allow_m16) {
+            return Some(draft);
         }
         // If empirical acceptance on this prompt collapsed (e.g., boilerplate false positives),
         // require a longer 7-token anchor before firing.
@@ -984,6 +1181,8 @@ impl CopyDrafter {
         // Dynamic M=16 widening: only after a fully accepted copy round when 15+ continuation
         // tokens exist and engine supports graphed M=16 verify!
         let widened_m16 = allow_m16 && self.prev_full_accept && avail_full >= 15 && rem >= 16;
+        #[cfg(strix_halo)]
+        let widened_m16 = widened_m16 && best_len >= 12 && best_end + 15 <= self.prompt_len;
         let max_k = if widened_m16 { 15 } else { (rem - 1).min(7) };
         let k = avail_full.min(max_k);
         if k < 2 {
@@ -1022,6 +1221,25 @@ mod copy_draft_tests {
     use super::copy_draft_suffix;
 
     #[test]
+    fn commit_limits_apply_together() {
+        let stops = [7, 9];
+        for len in 1..=16 {
+            for budget in 1..=16 {
+                for pos in 0..=len {
+                    let mut tokens = vec![0; len];
+                    if pos < len {
+                        tokens[pos] = stops[pos % 2];
+                    }
+                    assert_eq!(
+                        super::committed_prefix(&tokens, budget, &stops),
+                        len.min(budget).min(pos + 1)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_copy_draft_suffix_longest_and_recent() {
         // Older match of len 5 -> [100, 101, 102]; newer match of len 6 -> [200, 201, 202, 203]
         let mut h = vec![1, 2, 3, 4, 5, 100, 101, 102, 99, 0, 1, 2, 3, 4, 5, 200, 201, 202, 203, 77];
@@ -1035,6 +1253,76 @@ mod copy_draft_tests {
         // Short history (< MIN_MATCH) returns None
         let short = vec![1, 2, 3, 4, 9, 1, 2, 3, 4];
         assert!(copy_draft_suffix(&short, 7).is_none());
+    }
+
+    #[cfg(strix_halo)]
+    #[test]
+    fn prompt_alignment_uses_only_consistent_committed_edits() {
+        let mut prompt: Vec<i32> = (100..132).collect();
+        for i in [3, 13, 23, 28] {
+            prompt[i] = 9;
+        }
+        let mut history = super::CopyDrafter::new(&prompt);
+        assert!(history.aligned_prompt(64, false).is_none());
+        let mut edited = prompt[..24].to_vec();
+        for i in [3, 13, 23] {
+            edited[i] = 42;
+        }
+        history.push_slice(&edited);
+        let copy = history.draft(64, false).unwrap();
+        assert_eq!(copy.drafts, [124, 125, 126, 127, 42, 129, 130]);
+        assert_eq!(history.draft(3, false).unwrap().drafts, [124, 125]);
+        assert!(history.draft(2, false).is_none());
+        assert_eq!(history.draft(64, true).unwrap().drafts, copy.drafts);
+
+        let mut conflict = super::CopyDrafter::new(&prompt);
+        edited[13] = 71;
+        conflict.push_slice(&edited);
+        assert_eq!(conflict.aligned_prompt(64, false).unwrap().drafts[4], 9);
+        conflict.push_slice(&[44, 45, 46, 47]);
+        assert!(conflict.aligned_prompt(64, false).is_none());
+    }
+
+    #[cfg(strix_halo)]
+    #[test]
+    fn wide_copy_needs_a_committed_anchor_and_a_full_prompt_span() {
+        let mut prompt: Vec<i32> = (100..144).collect();
+        for i in [3, 13, 23, 28, 36] {
+            prompt[i] = 9;
+        }
+        let mut history = super::CopyDrafter::new(&prompt);
+        let mut edited = prompt[..24].to_vec();
+        for i in [3, 13, 23] {
+            edited[i] = 42;
+        }
+        history.push_slice(&edited);
+        assert_eq!(history.draft(64, true).unwrap().k, 7);
+        history.record_outcome(7, 7);
+        assert_eq!(history.draft(15, true).unwrap().k, 7);
+        assert_eq!(history.draft(64, false).unwrap().k, 7);
+        let wide = history.draft(16, true).unwrap();
+        assert!(wide.widened_m16);
+        assert_eq!(wide.k, 15);
+        assert_eq!(wide.drafts[4], 42);
+        assert_eq!(wide.drafts[12], 42);
+        history.note_dflash_round();
+        assert_eq!(history.draft(64, true).unwrap().k, 7);
+        history.push_slice(&wide.drafts[..7]);
+        history.record_outcome(7, 7);
+        // Only 13 more tokens are left in the prompt.
+        assert_eq!(history.draft(64, true).unwrap().k, 7);
+    }
+
+    #[test]
+    fn short_copy_never_verifies_zero_padding() {
+        let times = super::default_verify_t_ms();
+        let history = [14, 12, 14, 12, 14, 12, 14, 12];
+        let copy = super::CopyDrafter::new(&history).draft(80, false).unwrap();
+        assert_eq!(copy.k, 2);
+        assert_eq!(copy.verify_width("8", 1.15, 80, &times), 3);
+        assert_eq!(copy.verify_width("2", 1.15, 80, &times), 2);
+        assert!(copy.verify_width("auto", 1.15, 80, &times) <= 3);
+        assert_eq!(copy.verify_width("8", 1.15, 2, &times), 2);
     }
 
     #[test]
@@ -1078,4 +1366,59 @@ mod copy_draft_tests {
         assert!(!cd.prev_full_accept);
     }
 
+}
+
+#[cfg(all(test, strix_halo))]
+#[path = "strix_coverage.rs"]
+mod coverage;
+
+#[cfg(test)]
+mod draft_layout_tests {
+    use super::needs_draft_rows;
+
+    #[cfg(strix_halo)]
+    #[test]
+    fn selector_fits_the_captured_kernel_and_verify_buffers() {
+        use super::check_strix_selector as check;
+        assert!(check(8, 16, 256, 8, 248320, 0).is_ok());
+        assert!(check(8, 16, 256, 512, 248320, 98304).is_ok());
+        for (block, k, rank, batch, vocab, shortlist) in [
+            (7, 16, 256, 8, 32, 16),
+            (9, 16, 256, 16, 32, 16),
+            (8, 32, 256, 8, 32, 16),
+            (8, 16, 128, 8, 32, 16),
+            (8, 16, 256, 7, 32, 16),
+            (8, 16, 256, 8, 15, 16),
+            (8, 16, 256, 8, 32, 15),
+        ] {
+            assert!(check(block, k, rank, batch, vocab, shortlist).is_err());
+        }
+    }
+
+    #[test]
+    fn retained_rows_cover_every_slot_at_each_checkpoint() {
+        for capacity in [7_usize, 32, 2112] {
+            for batch in [1, 13, 256, 512, 2048, 2112, 4096] {
+                let mut all = vec![None; capacity];
+                let mut kept = all.clone();
+                let mut pos = 0;
+                for end in [3, 14, 2112, 4224, 8511, 15487] {
+                    while pos < end {
+                        let next = (pos + batch).min(end);
+                        for i in pos..next {
+                            all[i % capacity] = Some(i);
+                        }
+                        if needs_draft_rows(end - next, capacity) {
+                            let first = pos.max(next.saturating_sub(capacity));
+                            for i in first..next {
+                                kept[i % capacity] = Some(i);
+                            }
+                        }
+                        pos = next;
+                    }
+                    assert_eq!(kept, all, "capacity={capacity}, batch={batch}, end={end}");
+                }
+            }
+        }
+    }
 }

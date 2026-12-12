@@ -582,7 +582,7 @@ __global__ void k_hip_moe_wmma_proj(
 }
 
 // ======================== ZERO-SPILL GROUPED MoE DOWN WMMA_I8 (Q5_K / Q6_K) ========================
-template <int DTYPE>
+template <int DTYPE, bool PER_ROUTE = false>
 __global__ void k_hip_moe_wmma_dn(
     const uint8_t* __restrict__ W_down, size_t drb,
     const FcBlockQ8_1* __restrict__ qh_sorted,
@@ -615,7 +615,7 @@ __global__ void k_hip_moe_wmma_dn(
         const int n_t = min(32, cnt - p0);
         if (tid < 32) {
             const int idx = off + p0 + min(tid, n_t - 1);
-            s_tok[tid] = sorted_tok[idx];
+            s_tok[tid] = PER_ROUTE ? idx : sorted_tok[idx];
             s_wt[tid]  = sorted_wt[idx];
         }
         __syncthreads();
@@ -892,13 +892,23 @@ __global__ void k_hip_moe_wmma_dn(
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int mr = FC_PF_WMMA_C_ROW(k, half);
-            if (mr < n_t) atomicAdd(&block_out[(size_t)s_tok[mr] * N + row], s_wt[mr] * a0[k]);
+            if (mr < n_t) {
+                float* dst = &block_out[(size_t)s_tok[mr] * N + row];
+                const float value = s_wt[mr] * a0[k];
+                if constexpr (PER_ROUTE) *dst = value;
+                else atomicAdd(dst, value);
+            }
         }
         if (two_m) {
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int mr = 16 + FC_PF_WMMA_C_ROW(k, half);
-                if (mr < n_t) atomicAdd(&block_out[(size_t)s_tok[mr] * N + row], s_wt[mr] * a1[k]);
+                if (mr < n_t) {
+                    float* dst = &block_out[(size_t)s_tok[mr] * N + row];
+                    const float value = s_wt[mr] * a1[k];
+                    if constexpr (PER_ROUTE) *dst = value;
+                    else atomicAdd(dst, value);
+                }
             }
         }
         __syncthreads();

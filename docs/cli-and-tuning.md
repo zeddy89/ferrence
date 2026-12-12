@@ -14,7 +14,7 @@ This page covers the root crate. For the standalone CUDA TP2 runtime, see [NVFP4
 | `--no-autoload` | `false` | Don't load `default_model` on startup; wait for first request or `/api/models/load` |
 | `--model <PATH>` | *(none)* | Single-model mode: path to shard 1 GGUF (auto-discovers sibling shards) |
 | `--served-model-name <NAME>` | `qwen4-35b-a3b` | Model ID reported by `GET /v1/models` in single-model mode (repeatable) |
-| `--dflash <PATH>` | *(none)* | Path to DFlash2 draft GGUF for speculative decoding |
+| `--dflash <PATH>` | *(none)* | Path to DFlash2 draft GGUF for speculative decoding. The gfx1151 selector uses eight rows, top-k 16 and rank 256. Use a matching feature projection, a batch of at least eight and either the full vocabulary or a shortlist of at least 16. |
 | `--draft-vocab <N>` | `0` | Lossless DFlash2 draft vocab shortlist (`98304` for 35B, `65536` for 177B, `0` = full 248K) |
 | `--ple <PATH>` | *(none)* | Optional separate PLE Engram GGUF |
 
@@ -55,6 +55,9 @@ This page covers the root crate. For the standalone CUDA TP2 runtime, see [NVFP4
 | `FERRENCE_HYB_TOKE_VRAM=1` | `0` | Force `token_embd.weight` into hot GPU VRAM even in overflow hybrid mode |
 | `FERRENCE_RX_ZC=1` | `0` | Use zero-copy RX reads instead of coalesced DMA burst for cold MoE results |
 | `FERRENCE_WMMA_M` | `2` (`gfx12*`) / `16` (`gfx11*`) | Minimum `M` threshold for native small-M INT8 WMMA Q8_0 dense GEMM (`99` disables) |
+| `FERRENCE_PREFETCH_PLE=1` | `0` | On native Linux gfx1151, read the mapped per-layer embedding table during model load. The OS may reclaim these pages. Allow room for the table in addition to weights and KV. This can increase startup time and reduce disk stalls on early requests. |
+| `FERRENCE_NO_BATCHED_RECOVERY=1` | `0` | Fall back to per-layer speculative rollback on native gfx1151. Useful for numerical comparisons. |
+| `FERRENCE_COPY_M16=1` | `0` | Opt into 16-row copy verification with automatic sizing. On native gfx1151 this needs QSA, a previous fully accepted copy, a match of at least 12 tokens and 15 more prompt tokens. Keep it off for general chat. |
 | `FERRENCE_NO_COPY_DRAFT=1` | `0` | Disable lossless suffix/copy drafter before DFlash2 |
 | `FERRENCE_NO_ASYNC_DRAFT=1` | `0` | Disable overlapping GPU DFlash2 draft launch with SSE emission |
 | `FERRENCE_KV_VRAM_CTX` | `262144` | Tier-0 VRAM KV cap before spilling positions `vram_ctx..max_ctx` to zero-copy host RAM (`0` = keep all KV in VRAM) |
