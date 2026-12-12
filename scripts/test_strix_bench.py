@@ -190,6 +190,14 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(cases[0][1], cases[3][1])
         self.assertNotEqual(cases[0][1], next(requests_for(args, 2))[1])
 
+    def test_cached_branch(self):
+        args = SimpleNamespace(cases=["long", "resume", "branch"], rows=16, cache_mb=1024, tokens=64)
+        cases = list(requests_for(args, 1))
+        self.assertEqual([r[0] for r in cases], ["long", "extend", "switch", "restore", "resume", "branch"])
+        self.assertEqual(cases[1][1:], cases[4][1:])
+        self.assertTrue(cases[5][1]["prompt"].startswith(cases[0][1]["prompt"]))
+        self.assertNotEqual(cases[5][1], cases[1][1])
+
     def test_direct_replies(self):
         args = SimpleNamespace(cases=["chat", "brief", "invoice", "fix"], tokens=64)
         chat, brief, invoice, fix = list(requests_for(args, 0))

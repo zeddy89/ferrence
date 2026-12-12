@@ -138,6 +138,10 @@ def requests_for(args, rep):
                              "fn insert(v: &mut Vec<usize>) { let first = &v[0]; v.push(9); println!(\"{}\", first); }\n"},
         "sample": {"prompt": code},
         "tiny": {"prompt": "def fibonacci(n):\n    "},
+        # Short raw prompts stay below the grouped MoE prefill threshold.
+        "query": {"prompt": "SELECT date, sum(total) FROM orders\n"},
+        "hello": {"prompt": "User: How can I grow mint?\nAssistant:"},
+        "story": {"prompt": "My favorite time of the day is"},
         "sql": {"prompt": "Write an annotated SQL query computing a seven-day rolling average "
                            "of daily revenue for a bookstore, by category. Include days with no sales.\n\nSQL:\n"},
         "revision": {"prompt": 'Find each misspelling of "color" in this list of structs and replace '
@@ -168,16 +172,25 @@ def requests_for(args, rep):
             # last 1..10 positions with --reps 10 --tokens 10 --ctx 2048.
             room = 1 + rep % 10
             yield name, {"prompt": " A" * (args.ctx - room)}, min(room, args.tokens), 0
-        elif name == "long":
+        elif name in ("long", "resume", "branch"):
             rows = [f"Row {j}: apples {(j*47)%200}, oranges {(j*31)%300}, pears {(j*7)%70}.\n"
                     for j in range(args.rows)]
             rows.insert(args.rows // 3, "The audit passphrase is JUNIPER-4176.\n")
             prompt = (f"Inventory report {rep}.\n" + "".join(rows) +
                       "\nRepeat the audit passphrase first, then write a Python validation script for the inventory.\n\nAudit passphrase: ")
+            extended = prompt + "JUNIPER-4176.\nNow check the first three rows in detail.\n"
+            if name == "resume":
+                # Revisit the extension after the switch and the full restore.
+                yield name, {"prompt": extended}, 48, 0
+                continue
+            if name == "branch":
+                alternate = prompt + "JUNIPER-4176.\nCheck the last five rows instead.\n"
+                yield name, {"prompt": alternate}, 48, 0
+                continue
             yield name, {"prompt": prompt}, args.tokens, 0
             if args.cache_mb:
                 # Fixed input on both sides even if a previous generation differs.
-                yield "extend", {"prompt": prompt + "JUNIPER-4176.\nNow check the first three rows in detail.\n"}, 48, 0
+                yield "extend", {"prompt": extended}, 48, 0
                 yield "switch", {"prompt": "Give one synonym for 'glad'.\n"}, 8, 0
                 yield "restore", {"prompt": prompt}, 48, 0
         else:
@@ -383,6 +396,9 @@ def main():
         parser.error("Use positive lengths and repetitions, batch >= 16 and a nonnegative cache budget")
     if len(args.cases) != len(set(args.cases)):
         parser.error("Each case must be unique")
+    for extra in ("resume", "branch"):
+        if extra in args.cases and (not args.cache_mb or "long" not in args.cases[:args.cases.index(extra)]):
+            parser.error(f"{extra} requires a cache and an earlier long request")
     try:
         list(requests_for(args, 0))
     except KeyError as exc:

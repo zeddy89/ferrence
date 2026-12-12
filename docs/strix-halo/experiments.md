@@ -80,3 +80,30 @@ Cold PLE tests used the same executable, static timing table and fresh XFS refli
 `FERRENCE_PREFETCH_PLE=1` populates the Linux file mapping during loading. Use it for predictable service latency when enough memory is available. Q8 added more startup time than this short session recovered. The harness's `--prime-ple` is a separate control that warms both sides outside request timing.
 
 At 512 tokens, a 50-round M=8 replay on the original executable with the stock runtime took 33.57/35.17/41.52 ms for Q4/Q5/Q8. The alternate libhrx runtime took 32.48/34.11/40.69 ms. A no-op graph kernel took 1.72 versus 0.38 µs. These are separate runtime experiments. The benchmark does not change the production runtime or require a replacement library.
+
+## Incremental HTTP comparisons
+
+These are single paired measurements during development. Each arrow compares a change with its immediate control on the same prompts. All used Q5 except where labeled, Q8 KV and a static verification timing table. There were zero major page faults across these measured pairs. Some changes were tested together and some used instrumented builds. Earlier builds also predate the first-request fix above. Small fluctuations such as 0.1 tok/s are inconclusive. Use the [release comparisons](results/README.md) for the net result against master.
+
+The limit column shows prefill batch / output budget. Python, chat and long decode are in tokens/s. The long prompt size is in tokens and long prefill is in tokens/s. Exact counts cover the whole run, including cases outside the three displayed here. The wide-copy comparison had a different explanation after the requested edits.
+
+| Change | Batch / limit | Prompt | Python | Chat | Long decode | Long prefill | Exact |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q6 prefill and recovery | 512 / 256 | 11,397 | 94.7 → 94.9 | 70.0 → 70.2 | 69.2 → 69.3 | 969 → 1,128 | 4/4 |
+| Staged expert inputs and sampler | 512 / 256 | 8,529 | 95.4 → 95.5 | 70.6 → 70.7 | 92.6 → 92.8 | 1,213 → 1,308 | 4/4 |
+| Expert down projection and state replay | 512 / 256 | 17,129 | 95.5 → 96.3 | 70.7 → 71.4 | 67.3 → 68.0 | 1,291 → 1,345 | 4/4 |
+| HC mean and small Q6 | 512 / 288 | 12,351 | 94.5 → 94.6 | 71.8 → 71.9 | 68.9 → 68.9 | 1,351 → 1,404 | 5/5 |
+| Sparse Q8 tiles | 512 / 256 | 18,081 | 96.4 → 96.4 | 71.5 → 71.4 | 73.4 → 73.6 | 1,399 → 1,451 | 4/4 |
+| Score and merge | 1536 / 320 | 64,871 | 95.0 → 94.8 | 71.7 → 71.6 | 83.7 → 84.5 | 1,513 → 1,522 | 4/4 |
+| Mid-size Q6 | 512 / 224 | 17,129 | 98.0 → 97.9 | 71.3 → 71.2 | 68.7 → 68.7 | 1,442 → 1,439 | 9/9 |
+| Paired sparse attention | 512 / 320 | 17,129 | 94.8 → 94.8 | 71.5 → 71.6 | 65.9 → 66.1 | 1,460 → 1,462 | 4/4 |
+| Tiled convolution | 512 / 320 | 17,129 | 94.9 → 94.8 | 71.7 → 71.6 | 66.1 → 66.1 | 1,476 → 1,487 | 4/4 |
+| Packed recurrence | 512 / 320 | 17,129 | 94.8 → 94.8 | 71.6 → 71.6 | 66.1 → 66.0 | 1,493 → 1,498 | 4/4 |
+| One graph, Q4 | 512 / 384 | 17,129 | 105.8 → 107.3 | 66.6 → 67.6 | 85.6 → 86.9 | 1,464 → 1,451 | 4/4 |
+| One graph, Q5 | 512 / 384 | 17,129 | 94.0 → 95.4 | 69.9 → 71.0 | 65.5 → 66.5 | 1,498 → 1,493 | 4/4 |
+| One graph, Q5 reverse | 512 / 384 | 17,129 | 94.0 → 95.4 | 69.9 → 71.0 | 65.5 → 66.5 | 1,491 → 1,494 | 4/4 |
+| One graph, Q8 reverse | 512 / 384 | 17,129 | 82.4 → 83.5 | 59.9 → 60.8 | 84.3 → 85.5 | 1,496 → 1,503 | 4/4 |
+| Fold score reductions | 1536 / 256 | 65,122 | 96.3 → 96.2 | 71.4 → 71.4 | 91.0 → 91.0 | 1,592 → 1,608 | 4/4 |
+| Order workspace clears | 512 / 320 | 17,129 | 94.8 → 94.8 | 71.6 → 71.6 | 66.0 → 66.1 | 1,500 → 1,490 | 4/4 |
+| Fused router, rejected | 512 / 448 | 10,918 | 97.7 → 98.1 | 68.0 → 68.3 | 98.0 → 98.4 | 1,467 → 1,461 | 4/4 |
+| Wide copy guard, opt-in | 512 / 512 | 6,834 | 100.6 → 101.4 | 68.2 → 68.2 | 89.7 → 89.7 | 1,449 → 1,448 | 5/6 |
