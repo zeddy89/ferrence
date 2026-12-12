@@ -53,26 +53,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    pub fn fc_moe_down_hot_only_q8_1(
-        w_down: *const c_void,
-        down_type: c_int,
-        qh_in: *const c_void,
-        h_fb: *const f32,
-        hot_ids: *const i32,
-        expert_weights: *const f32,
-        shexp_out: *const f32,
-        shexp_gate_w: *const f32,
-        cur_x: *const f32,
-        shexp_scalar_scratch: *mut f32,
-        block_out: *mut f32,
-        m: c_int,
-        top_k: c_int,
-        n: c_int,
-        inter: c_int,
-        k: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
-
     pub fn fc_add_cold_and_hc_combine_norm_q8_1(
         block_out: *mut f32,
         cold_out: *const f32,
