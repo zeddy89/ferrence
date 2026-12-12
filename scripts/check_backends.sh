@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Compile, link, and exercise GPU-independent tests on a Linux build host.
+# With no arguments, check all AMD configurations. Run one target per CI job.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+check_backend() (
+    name=$1
+    case "$name" in
+        hip|hip-hybrid|hybrid|cuda) manifest=Cargo.toml; feature=$name ;;
+        tp2-hip|tp2-cuda) manifest=tp2/Cargo.toml; feature=${name#tp2-} ;;
+        *) echo "Unknown backend: $name" >&2; exit 2 ;;
+    esac
+    target=${CARGO_TARGET_DIR:-"$PWD/target/native-$name"}
+    args=(--locked --release --manifest-path "$manifest" --target-dir "$target"
+          --no-default-features --features "$feature")
+    echo "Checking $manifest with $feature"
+    # cargo check cannot catch references to kernels missing from a native archive.
+    cargo build "${args[@]}"
+    cargo test "${args[@]}" --no-run
+    bin="$target/release/ferrence"
+    libraries=$(readelf -d "$bin" | grep NEEDED)
+    echo "$libraries"
+    check_library() {
+        if grep -Eq "$1" <<<"$libraries"; then actual=yes; else actual=no; fi
+        if [[ "$actual" != "$2" ]]; then
+            echo "$name: expected $1=$2, found $actual" >&2
+            exit 1
+        fi
+    }
+    case "$feature" in
+        hip|hip-hybrid)
+            check_library libamdhip64 yes
+            check_library 'lib(cudart|cublas|cuda\.)' no
+            if [[ "$manifest" == Cargo.toml ]]; then
+                check_library 'lib(hipblas|rocblas)' no
+            fi ;;
+        hybrid) check_library libcudart yes; check_library libamdhip64 yes ;;
+        cuda) check_library libcudart yes; check_library libamdhip64 no ;;
+    esac
+    if [[ "$name" == tp2-hip ]]; then
+        if message=$(FERRENCE_DFLASH_TREE=1 "$bin" --tp 2 --probe 2>&1); then
+            echo "HIP unexpectedly accepted --tp 2" >&2
+            exit 1
+        fi
+        grep -F "HIP backend supports --tp 1" <<<"$message"
+    fi
+    if [[ "$manifest" == Cargo.toml ]]; then
+        # These suites allocate device buffers or execute kernels. They still
+        # have to compile and link above, even on a runner with no GPU.
+        cargo test "${args[@]}" -- --skip engine::hip_moe_tests --skip engine::qsa_tests --skip hybrid::tests
+    else
+        # The two-GPU integration tests are #[ignore] by default.
+        cargo test "${args[@]}"
+    fi
+)
+
+if (( $# == 0 )); then set -- hip hip-hybrid hybrid tp2-hip; fi
+for backend in "$@"; do check_backend "$backend"; done

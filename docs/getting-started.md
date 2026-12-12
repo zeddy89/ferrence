@@ -34,6 +34,17 @@ CARGO_TARGET_DIR=target-hybrid cargo build --release --no-default-features --fea
 CARGO_TARGET_DIR=target-hip-hybrid cargo build --release --no-default-features --features hip-hybrid
 ```
 
+### Backend regression checks
+
+On a Linux build host with Rust and the selected SDKs, run one or more checks from the repository root.
+
+```bash
+bash scripts/check_backends.sh hip hip-hybrid hybrid
+bash scripts/check_backends.sh tp2-hip tp2-cuda
+```
+
+The native build workflow uses clean runners without GPUs. The script links the release server and test binaries, checks the actual ELF dependencies and runs host tests. The two root HIP builds must link AMD HIP without CUDA or hipBLAS. The mixed build needs both runtimes. The separate `tp2-hip` pipeline uses hipBLAS. To run device tests, use `cargo test --release --locked --no-default-features --features <feature>` on compatible hardware. Set the architecture overrides below to match the devices first.
+
 ### Build & runtime overrides
 
 | Variable | Default | Purpose |

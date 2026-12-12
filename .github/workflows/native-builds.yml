@@ -1,0 +1,57 @@
+name: Native backend builds
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and link ${{ matrix.backend }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [hip, hip-hybrid, hybrid, tp2-hip, tp2-cuda]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Configure ROCm packages
+        if: matrix.backend != 'tp2-cuda'
+        run: |
+          curl -fsSL --retry 3 https://repo.radeon.com/rocm/rocm.gpg.key -o "$RUNNER_TEMP/rocm.key"
+          echo "2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b  $RUNNER_TEMP/rocm.key" | sha256sum -c -
+          gpg --dearmor < "$RUNNER_TEMP/rocm.key" | sudo tee /etc/apt/keyrings/rocm.gpg >/dev/null
+          echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2 noble main' | sudo tee /etc/apt/sources.list.d/rocm.list
+          printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600
+      - name: Configure CUDA packages
+        if: matrix.backend == 'hybrid' || matrix.backend == 'tp2-cuda'
+        run: |
+          curl -fsSL --retry 3 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o "$RUNNER_TEMP/cuda.deb"
+          echo "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba  $RUNNER_TEMP/cuda.deb" | sha256sum -c -
+          sudo dpkg -i "$RUNNER_TEMP/cuda.deb"
+      - name: Install compilers and userspace libraries
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          packages=()
+          if [[ "$BACKEND" != tp2-cuda ]]; then packages+=(hip-dev rocm-device-libs); fi
+          if [[ "$BACKEND" == tp2-hip ]]; then packages+=(hipblas-dev); fi
+          if [[ "$BACKEND" == hybrid || "$BACKEND" == tp2-cuda ]]; then
+            packages+=(cuda-nvcc-13-1 libcublas-dev-13-1)
+          fi
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y "${packages[@]}"
+      - name: Link server and test binaries and run host tests
+        env:
+          LD_LIBRARY_PATH: /opt/rocm/lib:/usr/local/cuda/lib64
+        run: bash scripts/check_backends.sh "${{ matrix.backend }}"

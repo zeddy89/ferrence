@@ -18,6 +18,19 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
+### HIP and backend boundaries
+
+Use the [root HIP builds](../docs/getting-started.md#2-build-ferrence) for supported AMD and mixed-vendor service deployments. The pipeline in this crate also compiles with HIP for GGUF testing. It needs hipBLAS and an offload target compatible with the installed AMD GPU.
+
+```bash
+HIP_ARCH=gfx1151 cargo build --release --locked --no-default-features --features hip
+./target/release/ferrence --probe
+```
+
+In this crate HIP selects the linear `--tp 1` GGUF pipeline. It rejects NVFP4 execution, `--tp 2`, `--tp-bf16` and the multi-slot self-test before allocating weights. HIP retains ordinary interleaved Q8_0 blocks. Both backends share the DFlash2 candidate, probability and feature-copy layouts in [common](common/). The tree verifier, fused recovery and compressed prefill transfers currently require CUDA.
+
+For a future HIP collective transport, `build.rs` sets `ferrence_tp` independently from `ferrence_cuda`. The [runtime dispatcher](src/runtime.rs) controls TP availability. [Native bindings](src/ffi.rs) separate required TP functions from optional CUDA verification and replay kernels. A new transport can implement the linear path first. The [native checks](../scripts/check_backends.sh) build servers and tests with real SDKs and check their dynamic dependencies. Compile and link coverage does not certify numerical parity on an AMD device.
+
 ## Serve
 
 Supply a Basalt v2 model and its matching Q8_0 DFlash2 draft. The weights are separate downloads. Adjust both paths and reserve enough system memory for the context and prefix cache. This example uses the benchmark settings and binds to loopback.
