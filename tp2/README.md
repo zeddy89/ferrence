@@ -2,7 +2,7 @@
 
 This crate runs Qwen4-35B-A3B NVFP4 with tensor parallelism across two CUDA devices. It includes the Basalt v2 loader, DFlash2 speculative decoding, a prefix cache and an OpenAI-compatible server. The [root crate](../README.md) has separate build instructions for GGUF, HIP, hybrid and vision workloads.
 
-The [single-user benchmarks](benchmarks/README.md) compare this version with the prior TP2 engine. The largest savings came from overlapping transfers between GPUs during prefill and reusing unchanged KV rows when a conversation continues.
+The [initial single-user benchmarks](benchmarks/README.md) cover overlapping transfers during prefill and reusing unchanged KV rows when a conversation continues. The [DFlash2 benchmarks](benchmarks/dflash.md) compare the next round of changes to how the server proposes and verifies tokens.
 
 ## Build
 
@@ -42,12 +42,15 @@ curl -fsS http://127.0.0.1:8080/v1/completions \
 
 ## Diagnostics
 
+The DFlash2 badge shows **committed tokens per verification round** across requests since startup. The eight is the maximum block size. The counter includes the target's correction or bonus token and can include a stop token. The DFlash2 panel breaks down the same measure for copied and neural proposals. Compare these values with decode tokens per second because wider blocks take longer to verify.
+
 The optimizations are on by default when their conditions apply. Set a switch before starting a new process to compare paths.
 
 | Setting | Effect |
 |---|---|
 | `FERRENCE_NO_PF_PIPELINE=1` | Use the original BF16 exchange for large host-staged prefill reductions. Direct GPU peer transfers and small messages already use the original path. |
 | `FERRENCE_NO_ROLLBACK_GRAPHS=1` | Run DFlash2 rollback operations individually while leaving other CUDA graphs enabled. |
+| `FERRENCE_COPY_MIN_MATCH=32` | Require this many matching tokens before reusing a continuation. The TP2 NVFP4 default is 32. Values 4–64 override the minimum, and 0 disables copy drafting. |
 | `FERRENCE_KV_VRAM_CTX=4096` | Exercise host KV spill at a small context. The default VRAM limit is 262,144 rows. |
 
 For paired HTTP checks and standalone CUDA tests, follow the [reproduction instructions](benchmarks/README.md#reproduction).

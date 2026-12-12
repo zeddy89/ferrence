@@ -1,3 +1,4 @@
+use crate::copy_draft::SuffixSpeculator;
 use crate::cache::PrefixCache;
 use crate::dflash::DFlash2Drafter;
 use crate::engine::{TOPK_BLOCKS, TOPK_CANDIDATES, TOPK_PER_BLK};
@@ -522,76 +523,6 @@ where
     emitted
 }
 
-/// Zero-cost O(1) suffix / n-gram speculator over the request prompt + generated token stream.
-/// When editing code, repeating identifiers, or emitting boilerplate, supplies instant 0.00ms drafts
-/// that are still 100% losslessly verified by the target model.
-struct SuffixSpeculator {
-    tokens: Vec<i32>,
-    gram4: HashMap<[i32; 4], (usize, usize)>,
-}
-
-impl SuffixSpeculator {
-    fn from_prompt(prompt: &[i32]) -> Self {
-        let cap = prompt.len().min(65536);
-        let mut s = Self {
-            tokens: Vec::with_capacity(prompt.len() + 512),
-            gram4: HashMap::with_capacity(cap),
-        };
-        for &t in prompt {
-            s.push(t);
-        }
-        s
-    }
-
-    #[inline]
-    fn push(&mut self, tok: i32) {
-        let idx = self.tokens.len();
-        self.tokens.push(tok);
-        if idx >= 3 {
-            let k = [self.tokens[idx - 3], self.tokens[idx - 2], self.tokens[idx - 1], tok];
-            let e = self.gram4.entry(k).or_insert((usize::MAX, usize::MAX));
-            e.1 = e.0;
-            e.0 = idx;
-        }
-    }
-
-    /// Look up the most recent prior occurrence of the trailing `>= min_match` n-gram.
-    /// Returns `Some((drafts, n_avail))` where `n_avail in 3..=7` is the number of valid follow-on tokens.
-    fn lookup(&self, min_match: usize) -> Option<([i32; 7], usize)> {
-        let n = self.tokens.len();
-        if n < min_match.max(4) + 1 {
-            return None;
-        }
-        let last = n - 1;
-        let k = [self.tokens[last - 3], self.tokens[last - 2], self.tokens[last - 1], self.tokens[last]];
-        let &(i0, i1) = self.gram4.get(&k)?;
-        let m_end = if i0 < last { i0 } else { i1 };
-        if m_end == usize::MAX || m_end + 3 >= last {
-            return None;
-        }
-        // Verify full match length >= min_match
-        let mut mlen = 4usize;
-        while mlen < min_match && m_end >= mlen && last >= mlen {
-            if self.tokens[m_end - mlen] != self.tokens[last - mlen] {
-                return None;
-            }
-            mlen += 1;
-        }
-        if mlen < min_match {
-            return None;
-        }
-        let avail = (last - m_end).min(7);
-        if avail < 3 {
-            return None;
-        }
-        let mut out = [0i32; 7];
-        for j in 0..avail {
-            out[j] = self.tokens[m_end + 1 + j];
-        }
-        Some((out, avail))
-    }
-}
-
 fn sample_logits(
     logits: &[f32],
     temp: f32,
@@ -985,6 +916,7 @@ struct ActiveSlot {
     parser: Qwen4OutputParser,
     raw_text: String,
     raw_comp_text: String,
+    utf8: crate::tokenizer::Utf8StreamDecoder,
     gen_count: usize,
     sent_role: bool,
     hit_eos: bool,
@@ -1015,9 +947,13 @@ impl ActiveSlot {
             self.hit_eos = true;
             return false;
         }
-        let raw_piece = tok.decode_token(t);
-        let (piece, stopped) = apply_stop_check(&mut self.raw_text, &raw_piece, &self.req.stops);
+        let raw_piece = self.utf8.push_token(tok, t);
         self.gen_count += 1;
+        self.emit_piece(&raw_piece)
+    }
+
+    fn emit_piece(&mut self, raw_piece: &str) -> bool {
+        let (piece, stopped) = apply_stop_check(&mut self.raw_text, raw_piece, &self.req.stops);
 
         if self.req.is_chat {
             if !piece.is_empty() {
@@ -1059,6 +995,10 @@ impl ActiveSlot {
     }
 
     fn finish_and_send(mut self, tel: &TelemetryHandle) {
+        let tail = self.utf8.finish();
+        if !tail.is_empty() && !self.client_disconnected {
+            self.emit_piece(&tail);
+        }
         if self.req.is_chat {
             let tail_evs = self.parser.finish();
             if self.req.is_stream && !self.client_disconnected && !tail_evs.is_empty() {
@@ -1666,6 +1606,7 @@ fn run_multi_slot_loop(
                 parser,
                 raw_text: String::new(),
                 raw_comp_text: String::new(),
+                utf8: crate::tokenizer::Utf8StreamDecoder::new(),
                 gen_count: 0,
                 sent_role: false,
                 hit_eos: false,
@@ -2207,6 +2148,7 @@ pub fn serve(
             parser,
             raw_text: String::new(),
             raw_comp_text: String::new(),
+            utf8: crate::tokenizer::Utf8StreamDecoder::new(),
             gen_count: 0,
             sent_role: false,
             hit_eos: false,
@@ -2224,16 +2166,15 @@ pub fn serve(
         let mut alive = slot.start_stream_if_needed() && slot.push_token(next_tok, tok, eos_id);
         let mut promoted = false;
 
-        if use_df {
+        if use_df && alive && slot.gen_count < slot.req.max_tokens {
             let (lm_ptr, lm_dt) = eng.lm_head_info();
             let s1_stream = eng.stage1_stream();
-            {
-                let df = dflash.as_deref_mut().unwrap();
-                df.note_prompt(&qj.prompt_ids, lm_ptr, s1_stream);
-                df.note_prompt(&[slot.pending_tok], lm_ptr, s1_stream);
-            }
-            let mut suffix = SuffixSpeculator::from_prompt(&qj.prompt_ids);
+            let sfx_min = crate::copy_draft::min_match(eng.is_tp2_nvfp4(), slot.req.temp > 1e-5);
+            let mut suffix = SuffixSpeculator::new(&qj.prompt_ids, sfx_min != 0);
             suffix.push(slot.pending_tok);
+            // Submit one gather. The asynchronous host-to-device copies in
+            // note_prompt share a single pair of pinned staging buffers.
+            dflash.as_deref_mut().unwrap().note_prompt(suffix.tokens(), lm_ptr, s1_stream);
             let mut ema_dec_tps: f64 = 0.0;
 
             while alive && slot.gen_count < slot.req.max_tokens && eng.pos() + 8 <= eng.max_ctx() {
@@ -2258,7 +2199,6 @@ pub fn serve(
                 let pos0 = eng.pos();
                 let rem = slot.req.max_tokens - slot.gen_count;
                 let t_round = Instant::now();
-                let sfx_min = if slot.req.temp > 1e-5 { 6usize } else { 4usize };
                 let (drafts, m_use, draft_q, is_copy, draft_ms) = if let Some((sd, n_avail)) = suffix.lookup(sfx_min) {
                     let mu = (n_avail + 1).min(rem.max(1)).clamp(2, 8);
                     (sd, mu, None, true, 0.0)
@@ -2400,7 +2340,10 @@ pub fn serve(
                     if ema_dec_tps > g.best_decode_tps { g.best_decode_tps = ema_dec_tps; }
                     g.dflash.total_rounds += 1;
                     g.dflash.total_commits += n_commit as u64;
-                    if is_copy { g.dflash.copy_draft_hits += 1; }
+                    if is_copy {
+                        g.dflash.copy_draft_hits += 1;
+                        g.dflash.copy_commits += n_commit as u64;
+                    }
                     if m_use < g.dflash.m_hist.len() { g.dflash.m_hist[m_use] += 1; }
                     g.dflash.avg_accept = g.dflash.total_commits as f64 / g.dflash.total_rounds.max(1) as f64;
                     g.dflash.last_draft_ms = draft_ms;
@@ -2765,7 +2708,7 @@ mod tests {
     #[test]
     fn test_suffix_speculator() {
         let prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 100, 101, 1, 2, 3, 4];
-        let mut sfx = SuffixSpeculator::from_prompt(&prompt);
+        let mut sfx = SuffixSpeculator::new(&prompt, true);
         let (drafts, avail) = sfx.lookup(4).expect("should match 4-gram [1,2,3,4]");
         assert_eq!(avail, 7);
         assert_eq!(drafts, [5, 6, 7, 8, 9, 10, 11]);

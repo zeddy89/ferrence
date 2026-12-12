@@ -446,7 +446,13 @@
     $('df-mode').textContent = df.verify_mode || '-';
     $('df-acc').textContent = df.total_rounds > 0 ? `${df.avg_accept.toFixed(2)} / 8` : '-';
     $('df-rounds').textContent = fmtInt(df.total_rounds);
-    $('df-copy').textContent = `${fmtInt(df.copy_draft_hits || 0)} hits`;
+    const copies = df.copy_draft_hits || 0;
+    const neural = df.total_rounds - copies;
+    $('df-copy').textContent = fmtInt(copies);
+    $('df-copy-yield').textContent = copies && df.copy_commits != null
+      ? (df.copy_commits / copies).toFixed(2) : '-';
+    $('df-neural-yield').textContent = neural && df.copy_commits != null
+      ? ((df.total_commits - df.copy_commits) / neural).toFixed(2) : '-';
     $('df-draft-ms').textContent = df.last_draft_ms > 0 ? `${df.last_draft_ms.toFixed(2)} ms` : '-';
     $('df-verify-ms').textContent = df.last_verify_ms > 0 ? `${df.last_verify_ms.toFixed(2)} ms` : '-';
 

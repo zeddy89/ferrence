@@ -1,5 +1,7 @@
 # Single-user Ferrence performance on the RTX 5080 and RTX 4080
 
+These measurements cover the first TP2 optimization pass. The [DFlash2 follow-up](dflash.md) measures the subsequent changes to proposal selection and verification.
+
 The biggest improvement was in long conversations. A 16-token follow-up after a roughly 90K-token prompt needed **65 ms of prompt processing**, down from 394 ms. Cold prefill rose **16–17%**, and single-user decode improved **2–3%** on the main workloads.
 
 ## Measured results
@@ -71,9 +73,11 @@ work=$(mktemp -d)
 git -C .. archive 0fc45cb6e5689d0c582816f8ac4b7f0c0c96805b:tp2 | tar -x -C "$work"
 cargo build --manifest-path "$work/Cargo.toml" --locked --release --target-dir "$work/target"
 base="$work/target/release/ferrence"
-cargo build --locked --release --target-dir target
-cargo test --locked --release --target-dir target
-candidate=target/release/ferrence
+mkdir -p "$work/candidate" target
+git -C .. archive ed6c09558bdbb535f1ffbdc3a2cf52dd142db003:tp2 | tar -x -C "$work/candidate"
+cargo build --manifest-path "$work/candidate/Cargo.toml" --locked --release --target-dir "$work/candidate/target"
+cargo test --manifest-path "$work/candidate/Cargo.toml" --locked --release --target-dir "$work/candidate/target"
+candidate="$work/candidate/target/release/ferrence"
 
 flags=(-O3 --use_fast_math -std=c++17 -Icuda -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120a,code=sm_120a)
 nvcc "${flags[@]}" scripts/test_fp4_unpack.cu -o target/test_fp4_unpack
