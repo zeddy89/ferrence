@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
-#[command(name = "ferrence", about = "Qwen4 inference with CUDA or ROCm HIP")]
+#[command(name = "ferrence", version, about = "Qwen4 inference with CUDA or ROCm HIP")]
 struct Args {
     /// Path to shard 1 GGUF (auto-discovers sibling shards)
     #[arg(long)]
@@ -139,7 +139,8 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let n = unsafe { ffi::fc_device_count() };
     let backend = if cfg!(feature = "hip") { "HIP" } else { "CUDA" };
-    println!("Ferrence v0.1.0 — {n} {backend} device(s)");
+    let version = env!("CARGO_PKG_VERSION");
+    println!("Ferrence v{version} — {n} {backend} device(s)");
     for dev in 0..n {
         let mut info = ffi::FerrenceDeviceInfo {
             device_id: 0, name: [0; 128], sm_major: 0, sm_minor: 0,
