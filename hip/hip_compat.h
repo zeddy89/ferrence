@@ -27,6 +27,7 @@ static __device__ __forceinline__ __half fc_ushort_as_half(uint16_t u) {
 
 // CUDA runtime API -> HIP runtime API thin compatibility layer for kernel translation units
 #define cudaError_t               hipError_t
+#define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaSuccess               hipSuccess
 #define cudaStream_t              hipStream_t
 #define cudaEvent_t               hipEvent_t
