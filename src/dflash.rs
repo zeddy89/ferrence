@@ -124,7 +124,18 @@ pub struct DFlash2Drafter {
     graph_draft_slot1: *mut c_void,
 }
 
+// Until the next draft or checkpoint, a full ring of newer rows can
+// overwrite an earlier chunk without anyone observing its keys or values.
+// Retain a whole intersecting batch to preserve the projection's arithmetic.
+fn needs_draft_rows(remaining: usize, capacity: usize) -> bool {
+    remaining < capacity
+}
+
 impl DFlash2Drafter {
+    pub fn needs_prefill_taps(&self, remaining_to_checkpoint: usize) -> bool {
+        !cfg!(strix_halo) || needs_draft_rows(remaining_to_checkpoint, self.kv_cap)
+    }
+
     pub fn load(
         dflash_path: &Path,
         target_gguf: &GgufModel,
@@ -186,6 +197,8 @@ impl DFlash2Drafter {
         let mut layers = Vec::with_capacity(n_layer);
         let kv_cap = max_ctx.min(swa_window.max(2048) + 64);
         let kv_bytes = kv_cap * n_kv * head_dim * 2;
+        #[cfg(strix_halo)]
+        let max_batch = max_batch.min(kv_cap);
         for il in 0..n_layer {
             let p = format!("blk.{il}");
             layers.push(DfLayer {
@@ -343,6 +356,15 @@ impl DFlash2Drafter {
 
     pub fn inject_context_slot(&mut self, slot: usize, features_dev: *const f32, m: usize, pos_start: usize, stream: *mut c_void) {
         if m == 0 { return; }
+        // Injection is row-local. If a prefill exceeds the ring, only its
+        // suffix survives. A single launch writing two rows to the same
+        // modulo slot would race. Retain the absolute position for RoPE.
+        #[cfg(strix_halo)]
+        let (features_dev, m, pos_start) = {
+            let skip = m.saturating_sub(self.kv_cap);
+            let stride = self.target_layers.len() * self.embd;
+            (features_dev.wrapping_add(skip * stride), m - skip, pos_start + skip)
+        };
         let m_i = m as c_int;
         let embd = self.embd as c_int;
         let feat_dim = (self.target_layers.len() * self.embd) as c_int; // 10240
@@ -1078,4 +1100,36 @@ mod copy_draft_tests {
         assert!(!cd.prev_full_accept);
     }
 
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::needs_draft_rows;
+
+    #[test]
+    fn retained_rows_cover_every_slot_at_each_checkpoint() {
+        for capacity in [7_usize, 32, 2112] {
+            for batch in [1, 13, 256, 512, 2048, 2112, 4096] {
+                let mut all = vec![None; capacity];
+                let mut kept = all.clone();
+                let mut pos = 0;
+                for end in [3, 14, 2112, 4224, 8511, 15487] {
+                    while pos < end {
+                        let next = (pos + batch).min(end);
+                        for i in pos..next {
+                            all[i % capacity] = Some(i);
+                        }
+                        if needs_draft_rows(end - next, capacity) {
+                            let first = pos.max(next.saturating_sub(capacity));
+                            for i in first..next {
+                                kept[i % capacity] = Some(i);
+                            }
+                        }
+                        pos = next;
+                    }
+                    assert_eq!(kept, all, "capacity={capacity}, batch={batch}, end={end}");
+                }
+            }
+        }
+    }
 }

@@ -422,6 +422,11 @@ fn main() -> Result<()> {
             let mut next_tok = 0i32;
             while off < prompt_ids.len() {
                 let end = (off + args.max_batch).min(prompt_ids.len());
+                if !df.needs_prefill_taps(prompt_ids.len() - end) {
+                    eng.forward_prefill_only(&prompt_ids[off..end])?;
+                    off = end;
+                    continue;
+                }
                 let pos0 = eng.pos;
                 if end < prompt_ids.len() {
                     eng.forward_dflash_prefill_only(&prompt_ids[off..end])?;

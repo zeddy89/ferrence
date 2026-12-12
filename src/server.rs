@@ -1929,7 +1929,12 @@ pub fn serve_registry(addr: &str, registry: ModelRegistry, autoload: bool) -> Re
                     let target_end = next_cp.min(prompt_ids.len());
                     let end = (off + mb).min(target_end);
                     let pos0 = eng.pos;
-                    if end < prompt_ids.len() {
+                    if !df.needs_prefill_taps(target_end - end) {
+                        if let Err(e) = eng.forward_prefill_only(&prompt_ids[off..end]) {
+                            prefill_err = Some(e.to_string());
+                            break;
+                        }
+                    } else if end < prompt_ids.len() {
                         if let Err(e) = eng.forward_dflash_prefill_only(&prompt_ids[off..end]) {
                             prefill_err = Some(e.to_string());
                             break;
