@@ -467,6 +467,17 @@ __global__ void k_ple_gate_norm(
     }
 }
 
+// Pin the rounding order. Otherwise ptxas can contract different pairs of
+// products in the linear and branched kernels, changing later quantization.
+static __device__ __forceinline__ float fc_conv4(
+    float w0, float w1, float w2, float w3, float x0, float x1, float x2, float x3
+) {
+    float y = __fmul_rn(w0, x0);
+    y = __fmaf_rn(w1, x1, y);
+    y = __fmaf_rn(w2, x2, y);
+    return __fmaf_rn(w3, x3, y);
+}
+
 // Dilated depthwise causal conv (kern=4, dil=3, hist=9) + SiLU + res_hc += gated + conv_out
 // Grid: (ceil(hc_dim/256)), Block: (256)
 __global__ void k_ple_dilated_conv_add(
@@ -496,7 +507,7 @@ __global__ void k_ple_dilated_conv_add(
         buf[9] = normed[idx];
         // out = sum_{k=0..3} w[k] * buf[k * dil]
         // k=0 -> buf[0] (t-9), k=1 -> buf[3] (t-6), k=2 -> buf[6] (t-3), k=3 -> buf[9] (t)
-        float acc = w[0] * buf[0] + w[1] * buf[3] + w[2] * buf[6] + w[3] * buf[9];
+        float acc = fc_conv4(w[0], w[1], w[2], w[3], buf[0], buf[3], buf[6], buf[9]);
         float conv_out = fc_silu(acc);
         res_hc[idx] += gated[idx] + conv_out;
         // shift history left by 1
@@ -525,7 +536,7 @@ __global__ void k_gdn_conv_silu_io(
     float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2];
     for (int t = 0; t < M; ++t) {
         float x = qkv_z[(size_t)t * total_qkvz_dim + ch];
-        float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+        float y = fc_conv4(w0, w1, w2, w3, s0, s1, s2, x);
         qkv_out[(size_t)t * qkv_dim + ch] = fc_silu(y);
         s0 = s1; s1 = s2; s2 = x;
     }
@@ -562,7 +573,7 @@ __global__ void k_gdn_conv_silu_parallel(
     float s2 = load_in(t0 - 1);
     for (int t = t0; t < t1; ++t) {
         const float x = qkv_z[(size_t)t * total_qkvz_dim + ch];
-        const float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+        const float y = fc_conv4(w0, w1, w2, w3, s0, s1, s2, x);
         qkv_out[(size_t)t * qkv_dim + ch] = fc_silu(y);
         s0 = s1; s1 = s2; s2 = x;
     }
@@ -626,10 +637,23 @@ __global__ void k_gdn_beta_alpha(
     gate_out[(size_t)tok * n_v_heads + h] = sp * ssm_a[h];
 }
 
+// Pointer table shared with ReplayLayer in tp_engine.rs. Saved activations
+// already contain the committed path when an alternate branch was selected.
+struct FcReplayLayer {
+    float* state;
+    float* conv;
+    const float* conv_snapshot;
+    const float* raw;
+    const float* qkv;
+    const float* gate;
+    const float* beta;
+};
+
 // Step 3: Exact Gated Delta Net recurrence matching llama.cpp gated_delta_net_cuda<128>
 // Each warp owns 4 columns (cols_per_warp=4, lanes_per_col=8, rows_per_lane=16).
 // 4 warps/CTA -> 16 cols/CTA -> 8 CTAs per head -> 32 * 8 = 256 CTAs total!
 // Grid: (n_v_heads=32, 8), Block: (32, 4)
+template<bool TREE = false, bool REPLAY = false>
 __global__ void k_gdn_recurrence_128_io(
     const float* __restrict__ qkv_conv, // [M, 8192]
     const float* __restrict__ gate,     // [M, 32]
@@ -637,8 +661,22 @@ __global__ void k_gdn_recurrence_128_io(
     const float* __restrict__ state_in, // [32, 128 (col), 128 (row)]
     float* __restrict__ state_out,      // [32, 128 (col), 128 (row)] (may alias state_in)
     float* __restrict__ out,            // [M, 32, 128]
-    int M, int n_k_heads, int n_v_heads
+    int M, int n_k_heads, int n_v_heads, const int32_t* tree_meta = nullptr,
+    const FcReplayLayer* replay = nullptr
 ) {
+    static_assert(!(TREE && REPLAY));
+    if constexpr (REPLAY) {
+        const FcReplayLayer& layer = replay[blockIdx.z];
+        qkv_conv = layer.qkv;
+        gate = layer.gate;
+        beta = layer.beta;
+        state_in = layer.state;
+        state_out = layer.state;
+    }
+    // One group per leaf. GDN starts at the same committed state for each
+    // path. A single leaf writes each shared ancestor's output.
+    const int path = TREE ? tree_meta[9 + blockIdx.z] : 0;
+    if (TREE && path == 0) return;
     constexpr int S_v = 128;
     constexpr int cols_per_warp = 4;
     constexpr int lanes_per_col = 8;
@@ -652,7 +690,7 @@ __global__ void k_gdn_recurrence_128_io(
     const int col = (blockIdx.y * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
 
     const float* st_in_col = state_in + ((size_t)h * S_v + col) * S_v;
-    float* st_out_col = state_out + ((size_t)h * S_v + col) * S_v;
+    float* st_out_col = TREE ? nullptr : state_out + ((size_t)h * S_v + col) * S_v;
     float s_shard[rows_per_lane];
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
@@ -665,6 +703,7 @@ __global__ void k_gdn_recurrence_128_io(
     const int v_base = 2 * n_k_heads * S_v;
 
     for (int t = 0; t < M; ++t) {
+        if (TREE && !(path & (1 << t))) continue;
         const float* q_t = qkv_conv + (size_t)t * qkv_stride + h_qk * S_v;
         const float* k_t = qkv_conv + (size_t)t * qkv_stride + k_base + h_qk * S_v;
         const float* v_t = qkv_conv + (size_t)t * qkv_stride + v_base + h * S_v;
@@ -679,7 +718,7 @@ __global__ void k_gdn_recurrence_128_io(
         for (int r = 0; r < rows_per_lane; ++r) {
             const int i = r * lanes_per_col + lane_in_col;
             k_reg[r] = k_t[i];
-            q_reg[r] = q_t[i];
+            if (!REPLAY) q_reg[r] = q_t[i];
             kv_shard += s_shard[r] * k_reg[r];
         }
         // reduce within 8-lane segment
@@ -693,22 +732,55 @@ __global__ void k_gdn_recurrence_128_io(
 #pragma unroll
         for (int r = 0; r < rows_per_lane; ++r) {
             s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
-            attn_partial += s_shard[r] * q_reg[r];
+            if (!REPLAY) attn_partial += s_shard[r] * q_reg[r];
         }
 #pragma unroll
         for (int off = lanes_per_col / 2; off > 0; off >>= 1) {
             attn_partial += __shfl_xor_sync(0xffffffff, attn_partial, off, lanes_per_col);
         }
-        if (lane_in_col == 0) {
+        if (!REPLAY && lane_in_col == 0 && (!TREE || (path & (1 << (8 + t))))) {
             out[((size_t)t * n_v_heads + h) * S_v + col] = attn_partial * scale;
         }
     }
 
+    if (TREE) return;
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
         st_out_col[r * lanes_per_col + lane_in_col] = s_shard[r];
     }
 }
+
+// All recurrent layers replay independently. A full commit (m == 0)
+// takes the convolution snapshots while the recurrent pool uses one D2D copy.
+static __global__ void k_replay_conv(const FcReplayLayer* layers, int m, int dim, int stride) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= dim) return;
+    const FcReplayLayer& layer = layers[blockIdx.y];
+    float* st = layer.conv + 3 * ch;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int t = m + j - 3;
+        st[j] = m == 0 ? layer.conv_snapshot[3 * ch + j]
+              : t < 0 ? st[t + 3] : layer.raw[t * stride + ch];
+    }
+}
+
+extern "C" int fc_tp_replay(
+    const void* table, int count, int m, int nk, int nv, int stride, void* stream
+) {
+    auto layers = static_cast<const FcReplayLayer*>(table);
+    auto s = static_cast<cudaStream_t>(stream);
+    const int dim = (2 * nk + nv) * 128;
+    k_replay_conv<<<dim3((dim + 255) / 256, count), 256, 0, s>>>(layers, m, dim, stride);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess || !m) return (int)err;
+    // Only the recurrent state survives rollback. Omit the query projection.
+    k_gdn_recurrence_128_io<false, true><<<dim3(nv, 8, count), dim3(32, 4), 0, s>>>(
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m, nk, nv, nullptr, layers);
+    return (int)cudaGetLastError();
+}
+
+#include "tree_verify.cuh"
 
 // Step 4: GDN output RMSNorm * sigmoid(z)
 // Grid: (n_v_heads=32, M), Block: (32)

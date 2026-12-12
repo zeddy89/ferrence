@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <type_traits>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,11 +13,12 @@
 //       gate_up + W4A16 (cvt.e2m1x2 -> m16n8k16.f16) on outlier-heavy SwiGLU down!
 //   - "w4a16": W4A16 Tensor Core on both gate_up and down (zero 4-bit activation quantization!).
 //   - "w4a4":  Native sm_120a FP4xFP4 Tensor Core on both gate_up and down (peak throughput!).
-// All modes use M_TILE = 32 (2 x m16 MMA tiles/CTA) and BF16 tmp_out reduce (zero overflow!).
+// The gate uses tiles of 32. W4A16 down can combine two tiles of the same expert.
 
 struct PfMoeTile {
     int16_t exp_id;
-    int16_t tok_cnt;   // 1..32
+    uint8_t tok_cnt;   // gate/up rows, 1..32
+    uint8_t down_cnt;  // paired down rows, 1..64, or zero for a covered tile
     int32_t tok_start;
 };
 
@@ -244,7 +246,9 @@ static __global__ void k_moe_pf_build_tiles_256_m32(
         PfMoeTile tile;
         tile.exp_id = (int16_t)tid;
         const int rem = orig_c - (t << 5);
-        tile.tok_cnt = (int16_t)(rem < 32 ? rem : 32);
+        tile.tok_cnt = (uint8_t)(rem < 32 ? rem : 32);
+        // Consecutive tiles for this expert point at adjacent sorted tokens.
+        tile.down_cnt = (t & 1) ? 0 : (uint8_t)(rem < 64 ? rem : 64);
         tile.tok_start = off_c + (t << 5);
         tiles[off_t + t] = tile;
     }
@@ -708,8 +712,9 @@ static __global__ void __launch_bounds__(256) k_moe_pf_down_w4a4_m32_bf16(
     if (has_hi) { write_bf16(g + 16, d0_0b, d1_0b, d0_1b, d1_1b); write_bf16(g + 24, d2_0b, d3_0b, d2_1b, d3_1b); }
 }
 
-// ======================== 4B. W4A16 DOWN (M_TILE=32 + BF16 tmp_out) ========================
-static __global__ void __launch_bounds__(256) k_moe_pf_down_w4a16_m32_bf16(
+// ======================== 4B. W4A16 DOWN (M_TILE=32/64 + BF16 tmp_out) ========================
+template<int TILE>
+static __global__ void __launch_bounds__(256) k_moe_pf_down_w4a16_bf16(
     const uint8_t* __restrict__ W_down, size_t down_exp_stride, size_t down_rb,
     const uint16_t* __restrict__ h_f16_perm, const float* __restrict__ h_scales,
     const PfMoeTile* __restrict__ tiles, const int32_t* __restrict__ d_n_tiles,
@@ -719,18 +724,20 @@ static __global__ void __launch_bounds__(256) k_moe_pf_down_w4a16_m32_bf16(
 ) {
     const int tile_idx = blockIdx.y;
     if (tile_idx >= *d_n_tiles) return;
-    __shared__ uint16_t s_A[32][264];
-    __shared__ int32_t  s_tok[32], s_slot[32];
-    __shared__ float    s_comb_scale[32];
+    __shared__ __align__(16) uint16_t s_A[TILE][264];
+    __shared__ int32_t  s_tok[TILE], s_slot[TILE];
+    __shared__ float    s_comb_scale[TILE];
 
     const PfMoeTile tile = tiles[tile_idx];
-    const int tok_cnt = (int)tile.tok_cnt, tok_start = tile.tok_start, exp_id = (int)tile.exp_id;
+    const int tok_cnt = TILE == 64 ? tile.down_cnt : tile.tok_cnt;
+    if (!tok_cnt) return;
+    const int tok_start = tile.tok_start, exp_id = (int)tile.exp_id;
     const uint8_t* d_exp = W_down + (size_t)exp_id * down_exp_stride;
     const float s_down = *(const float*)d_exp;
     const uint8_t* d_data = d_exp + 16;
     const int lane = threadIdx.x, wid = threadIdx.y, tid = wid * 32 + lane, g = lane >> 2, t = lane & 3;
 
-    if (tid < 32) {
+    if (tid < TILE) {
         if (tid < tok_cnt) {
             int tk = sorted_tok[tok_start + tid], sl = sorted_slot[tok_start + tid];
             s_tok[tid] = tk; s_slot[tid] = sl;
@@ -738,25 +745,25 @@ static __global__ void __launch_bounds__(256) k_moe_pf_down_w4a16_m32_bf16(
         } else { s_tok[tid] = 0; s_slot[tid] = 0; s_comb_scale[tid] = 0.0f; }
     }
     const int n_base = blockIdx.x * 128, nb_i = inter >> 6;
-    const bool has_hi = (tok_cnt > 16);
+
     const uint8_t* d_row0 = d_data + (size_t)(n_base + (wid * 2 + 0) * 8 + g) * down_rb;
     const uint8_t* d_row1 = d_data + (size_t)(n_base + (wid * 2 + 1) * 8 + g) * down_rb;
 
-    float d0_0a=0, d1_0a=0, d2_0a=0, d3_0a=0, d0_1a=0, d1_1a=0, d2_1a=0, d3_1a=0;
-    float d0_0b=0, d1_0b=0, d2_0b=0, d3_0b=0, d0_1b=0, d1_1b=0, d2_1b=0, d3_1b=0;
-
-    const int m0_ld = tid >> 4, m1_ld = m0_ld + 16, c8_ld = tid & 15;
-    const bool v0_ld = (m0_ld < tok_cnt), v1_ld = (m1_ld < tok_cnt);
-    const uint4* h_base0 = reinterpret_cast<const uint4*>(h_f16_perm + (size_t)(tok_start + m0_ld) * inter);
-    const uint4* h_base1 = reinterpret_cast<const uint4*>(h_f16_perm + (size_t)(tok_start + m1_ld) * inter);
-
+    static_assert(TILE == 32 || TILE == 64);
+    constexpr int fragments = TILE / 16;
+    float acc[fragments][2][4] = {};
+    const int c8 = tid & 15;
     for (int b0 = 0; b0 < nb_i; b0 += 4) {
-        const int k8_off = b0 * 8;
-        *reinterpret_cast<uint4*>(&s_A[m0_ld][c8_ld * 8])       = v0_ld ? h_base0[k8_off + c8_ld]      : make_uint4(0,0,0,0);
-        *reinterpret_cast<uint4*>(&s_A[m0_ld][(c8_ld+16) * 8])  = v0_ld ? h_base0[k8_off + c8_ld + 16] : make_uint4(0,0,0,0);
-        if (has_hi) {
-            *reinterpret_cast<uint4*>(&s_A[m1_ld][c8_ld * 8])      = v1_ld ? h_base1[k8_off + c8_ld]      : make_uint4(0,0,0,0);
-            *reinterpret_cast<uint4*>(&s_A[m1_ld][(c8_ld+16) * 8]) = v1_ld ? h_base1[k8_off + c8_ld + 16] : make_uint4(0,0,0,0);
+#pragma unroll
+        for (int f = 0; f < fragments; ++f) {
+            if (f * 16 >= tok_cnt) continue;
+            const int m = f * 16 + (tid >> 4);
+            const uint4* row = reinterpret_cast<const uint4*>(h_f16_perm + (size_t)(tok_start + (m < tok_cnt ? m : 0)) * inter);
+#pragma unroll
+            for (int j = 0; j < 32; j += 16) {
+                *reinterpret_cast<uint4*>(&s_A[m][(c8 + j) * 8]) =
+                    m < tok_cnt ? row[b0 * 8 + c8 + j] : make_uint4(0, 0, 0, 0);
+            }
         }
         __syncthreads();
 #pragma unroll
@@ -784,21 +791,16 @@ static __global__ void __launch_bounds__(256) k_moe_pf_down_w4a16_m32_bf16(
                 const __half2 w1_1 = __hmul2(fc_e2m1x2_to_h2(bd1[4 + sb * 8 + 4 + t]), sc1[sb]);
                 const uint32_t b0_1 = *reinterpret_cast<const uint32_t*>(&w1_0);
                 const uint32_t b1_1 = *reinterpret_cast<const uint32_t*>(&w1_1);
-                {
-                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A[g][k_off + 2 * t]);
-                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A[g + 8][k_off + 2 * t]);
-                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A[g][k_off + 2 * t + 8]);
-                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A[g + 8][k_off + 2 * t + 8]);
-                    fc_mma_f16_m16n8k16(d0_0a, d1_0a, d2_0a, d3_0a, a0, a1, a2, a3, b0_0, b1_0);
-                    fc_mma_f16_m16n8k16(d0_1a, d1_1a, d2_1a, d3_1a, a0, a1, a2, a3, b0_1, b1_1);
-                }
-                if (has_hi) {
-                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A[g + 16][k_off + 2 * t]);
-                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A[g + 24][k_off + 2 * t]);
-                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A[g + 16][k_off + 2 * t + 8]);
-                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A[g + 24][k_off + 2 * t + 8]);
-                    fc_mma_f16_m16n8k16(d0_0b, d1_0b, d2_0b, d3_0b, a0, a1, a2, a3, b0_0, b1_0);
-                    fc_mma_f16_m16n8k16(d0_1b, d1_1b, d2_1b, d3_1b, a0, a1, a2, a3, b0_1, b1_1);
+#pragma unroll
+                for (int f = 0; f < fragments; ++f) {
+                    if (f * 16 >= tok_cnt) continue;
+                    const int m = f * 16 + g;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A[m][k_off + 2 * t]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A[m + 8][k_off + 2 * t]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A[m][k_off + 2 * t + 8]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A[m + 8][k_off + 2 * t + 8]);
+                    fc_mma_f16_m16n8k16(acc[f][0][0], acc[f][0][1], acc[f][0][2], acc[f][0][3], a0, a1, a2, a3, b0_0, b1_0);
+                    fc_mma_f16_m16n8k16(acc[f][1][0], acc[f][1][1], acc[f][1][2], acc[f][1][3], a0, a1, a2, a3, b0_1, b1_1);
                 }
             }
         }
@@ -815,9 +817,11 @@ static __global__ void __launch_bounds__(256) k_moe_pf_down_w4a16_m32_bf16(
             *reinterpret_cast<uint32_t*>(row_out + col0_1) = *reinterpret_cast<const uint32_t*>(&p1);
         }
     };
-    write_bf16(g, d0_0a, d1_0a, d0_1a, d1_1a);
-    write_bf16(g + 8, d2_0a, d3_0a, d2_1a, d3_1a);
-    if (has_hi) { write_bf16(g + 16, d0_0b, d1_0b, d0_1b, d1_1b); write_bf16(g + 24, d2_0b, d3_0b, d2_1b, d3_1b); }
+#pragma unroll
+    for (int f = 0; f < fragments; ++f) {
+        write_bf16(g + 16 * f, acc[f][0][0], acc[f][0][1], acc[f][1][0], acc[f][1][1]);
+        write_bf16(g + 16 * f + 8, acc[f][0][2], acc[f][0][3], acc[f][1][2], acc[f][1][3]);
+    }
 }
 
 // Vectorized BF16 reduce + shexp_gate_scalar combine
@@ -947,10 +951,19 @@ static inline int fc_launch_nvfp4_pf_down_tc(
             ws.tiles, ws.d_n_tiles, ws.sorted_tok, ws.sorted_slot, expert_weights, tmp_bf16, top_k, N, inter
         );
     } else {
-        k_moe_pf_down_w4a16_m32_bf16<<<g_dn, b_dn, 0, s>>>(
-            W_down, d_exp_stride, drb, ws.h_f16_perm, ws.h_scales,
-            ws.tiles, ws.d_n_tiles, ws.sorted_tok, ws.sorted_slot, expert_weights, tmp_bf16, top_k, N, inter
-        );
+        // Doubling the token tile shares the decoded weights across
+        // more routes once prefill has enough work per expert.
+        auto run = [&](auto size) {
+            k_moe_pf_down_w4a16_bf16<decltype(size)::value><<<g_dn, b_dn, 0, s>>>(
+                W_down, d_exp_stride, drb, ws.h_f16_perm, ws.h_scales,
+                ws.tiles, ws.d_n_tiles, ws.sorted_tok, ws.sorted_slot, expert_weights, tmp_bf16, top_k, N, inter
+            );
+        };
+        // Small Blackwell batches benefit from the lower shared memory
+        // footprint. Ada benefits from 64 even with partially filled tiles.
+        if (inter == 256 && (M >= 1536 || !fc_is_sm120(dev)))
+            run(std::integral_constant<int, 64>{});
+        else run(std::integral_constant<int, 32>{});
     }
 
     dim3 g_r((N / 4 + 255) / 256, M);

@@ -34,6 +34,28 @@ CARGO_TARGET_DIR=target-hybrid cargo build --release --no-default-features --fea
 CARGO_TARGET_DIR=target-hip-hybrid cargo build --release --no-default-features --features hip-hybrid
 ```
 
+### Backend regression checks
+
+On a Linux build host with Rust and the selected SDKs, run one or more checks from the repository root.
+
+```bash
+bash scripts/check_backends.sh hip hip-hybrid hybrid
+bash scripts/check_backends.sh cuda tp2-hip tp2-cuda
+```
+
+The [native build workflow](../.github/workflows/native-builds.yml) uses clean Linux runners without GPUs. It links release servers and test binaries, inspects their ELF dependencies and runs host tests, including expert allocation for both hybrid configurations. The two root HIP builds must link HIP without CUDA or hipBLAS. The mixed build needs both runtimes.
+
+The separate `tp2-hip` pipeline uses hipBLAS. Four additional compile checks exercise its Rust TP dispatcher with neither optional kernel set, tree verification alone, batched recovery alone and both enabled. These checks protect a future collective port. HIP TP2 execution is still unavailable.
+
+The two `tp2-` jobs also build the [portable DFlash test](../tp2/scripts/test_dflash_portable.cpp). On a matching GPU, use the corresponding executable to check the selector, probabilities and feature copies without model weights. The paths below assume the default target directories. The argument is the device ordinal.
+
+```bash
+target/native-tp2-hip/release/test-dflash-hip 0
+target/native-tp2-cuda/release/test-dflash-cuda 0
+```
+
+For root device tests use `cargo test --release --locked --no-default-features --features <feature>`. Set the architecture overrides below to match your GPUs before building.
+
 ### Build & runtime overrides
 
 | Variable | Default | Purpose |

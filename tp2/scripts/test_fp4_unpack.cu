@@ -2,6 +2,8 @@
 #include "basalt_kernels.cuh"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 #define CHECK(call) do { cudaError_t e = (call); if (e != cudaSuccess) { \
     std::fprintf(stderr, "%s: %s\n", #call, cudaGetErrorString(e)); return 1; } } while (0)
@@ -24,9 +26,60 @@ __global__ void check_groups(int *bad) {
     }
 }
 
+// Exercise the real reduction, both the singleton and shared expert paths.
+static int test_down_guard() {
+    constexpr int n = 128, row_bytes = 4 * 36, bytes = 16 + n * row_bytes;
+    std::vector<uint8_t> w(bytes, 0x77); // E2M1 +6 in every nibble
+    float scale = 1.f;
+    std::memcpy(w.data(), &scale, sizeof(scale));
+    for (int off = 16; off < bytes; off += 36)
+        std::memset(w.data() + off, 0x38, 4); // E4M3 +1
+    uint8_t* weight;
+    float *hidden, *mix, *out;
+    MoeGroupMeta* meta;
+    CHECK(cudaMalloc(&weight, bytes));
+    CHECK(cudaMalloc(&hidden, 8 * 256 * sizeof(float)));
+    CHECK(cudaMalloc(&mix, 8 * sizeof(float)));
+    CHECK(cudaMalloc(&out, 8 * n * sizeof(float)));
+    CHECK(cudaMalloc(&meta, sizeof(MoeGroupMeta)));
+    CHECK(cudaMemcpy(weight, w.data(), bytes, cudaMemcpyHostToDevice));
+    std::vector<float> ones(8, 1.f), result(8 * n);
+    CHECK(cudaMemcpy(mix, ones.data(), 8 * sizeof(float), cudaMemcpyHostToDevice));
+    for (int count : {1, 2, 8}) {
+        MoeGroupMeta group{};
+        group.n_unique = 1;
+        group.count[0] = count;
+        for (int i = 0; i < count; ++i) group.toks[0][i] = i;
+        CHECK(cudaMemcpy(meta, &group, sizeof(group), cudaMemcpyHostToDevice));
+        for (float x : {0.f, 1.f, 1024.f, 2048.f, -8192.f}) {
+            std::vector<float> input(8 * 256, x);
+            CHECK(cudaMemcpy(hidden, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK(cudaMemset(out, 0xff, result.size() * sizeof(float)));
+            k_moe_down_nvfp4_grouped_k256<<<1, dim3(32, 8)>>>(
+                weight, bytes, row_bytes, hidden, mix, meta, out, 1, n);
+            CHECK(cudaGetLastError());
+            CHECK(cudaMemcpy(result.data(), out, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < count * n; ++i) {
+                if (result[i] != x * 6.f * 256.f) {
+                    std::fprintf(stderr, "MoE count %d, input %g, index %d produced %g\n",
+                                 count, x, i, result[i]);
+                    return 1;
+                }
+            }
+        }
+    }
+    CHECK(cudaFree(weight));
+    CHECK(cudaFree(hidden));
+    CHECK(cudaFree(mix));
+    CHECK(cudaFree(out));
+    CHECK(cudaFree(meta));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const int device = argc > 1 ? std::atoi(argv[1]) : 0;
     CHECK(cudaSetDevice(device));
+    if (test_down_guard()) return 1;
     uint32_t *buf, out[256];
     CHECK(cudaMalloc(&buf, sizeof(out)));
     unpack<<<1, 256>>>(buf);

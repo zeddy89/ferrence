@@ -2575,7 +2575,7 @@ static int launch_row_fp8_bf16(
             k_gemm_row_fp8_tc_m8_bf16_sk16<<<dim3(N / 16, sk), dim3(32, 4), 0, s>>>(
                 (const uint8_t*)W, rb, (const __nv_bfloat16*)x_bf16, g_fp8_tc_part[dev], M, N, K
             );
-            k_gemm_row_fp8_tc_m8_reduce<HC_SILU><<<dim3((N + 127) / 128, M), 128, 0, s>>>(
+            k_gemm_row_fp8_tc_m8_reduce<HC_SILU><<<dim3((N + 63) / 64, M), 64, 0, s>>>(
                 g_fp8_tc_part[dev], (const uint8_t*)W, rb, y, M, N, K, sk, inv_hc
             );
         } else {

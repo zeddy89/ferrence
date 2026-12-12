@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
-#[command(name = "ferrence", about = "Zero-Python Rust + CUDA 13.4 Qwen4-35B-A3B Inference Engine")]
+#[command(name = "ferrence", about = "Qwen4 inference with CUDA or ROCm HIP")]
 struct Args {
     /// Path to shard 1 GGUF (auto-discovers sibling shards)
     #[arg(long)]
@@ -134,7 +134,8 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     let n = unsafe { ffi::fc_device_count() };
-    println!("Ferrence v0.1.0 — {n} CUDA device(s)");
+    let backend = if cfg!(feature = "hip") { "HIP" } else { "CUDA" };
+    println!("Ferrence v0.1.0 — {n} {backend} device(s)");
     for dev in 0..n {
         let mut info = ffi::FerrenceDeviceInfo {
             device_id: 0, name: [0; 128], sm_major: 0, sm_minor: 0,
@@ -142,9 +143,14 @@ fn main() -> Result<()> {
             l2_cache_bytes: 0, persisting_l2_max_bytes: 0,
         };
         ffi::cuda_check(unsafe { ffi::fc_device_info(dev, &mut info) }, "fc_device_info");
+        let compute = if cfg!(feature = "hip") {
+            format!("CUs={}", info.multi_processor_count)
+        } else {
+            format!("sm_{}{}, {} SMs", info.sm_major, info.sm_minor, info.multi_processor_count)
+        };
         println!(
-            "  GPU {}: {} (sm_{}{}, {} SMs, {:.2}/{:.2} GiB free, L2={:.1} MiB, persistL2={:.1} MiB)",
-            info.device_id, info.name_str(), info.sm_major, info.sm_minor, info.multi_processor_count,
+            "  GPU {}: {} ({}, {:.2}/{:.2} GiB free, L2={:.1} MiB, persistL2={:.1} MiB)",
+            info.device_id, info.name_str(), compute,
             info.free_mem_bytes as f64 / 1073741824.0, info.total_mem_bytes as f64 / 1073741824.0,
             info.l2_cache_bytes as f64 / 1048576.0, info.persisting_l2_max_bytes as f64 / 1048576.0,
         );

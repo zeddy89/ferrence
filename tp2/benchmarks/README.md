@@ -1,5 +1,7 @@
 # Single-user Ferrence performance on the RTX 5080 and RTX 4080
 
+For the latest results see [the 168-request comparison, Basalt workloads and quality checks](verification.md).
+
 These measurements cover the first TP2 optimization pass. The [DFlash2 follow-up](dflash.md) measures the subsequent changes to proposal selection and verification.
 
 The biggest improvement was in long conversations. A 16-token follow-up after a roughly 90K-token prompt needed **65 ms of prompt processing**, down from 394 ms. Cold prefill rose **16–17%**, and single-user decode improved **2–3%** on the main workloads.
