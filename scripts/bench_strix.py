@@ -13,7 +13,11 @@ from pathlib import Path
 import socket
 import subprocess
 import time
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+# Keep all benchmark traffic on the loopback interface, even on proxy hosts.
+OPENER = build_opener(ProxyHandler({}))
 
 
 def digest(value):
@@ -23,8 +27,32 @@ def digest(value):
 def call(base, path, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
     req = Request(base + path, data=data, headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=900) as response:
+    with OPENER.open(req, timeout=900) as response:
         return json.load(response)
+
+
+def fingerprint(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def runtime_id(pid):
+    # Identify the actual loaded HIP runtime. libhrx and stock ROCm can
+    # present the same soname and produce different graph timings.
+    libraries = set()
+    with Path(f"/proc/{pid}/maps").open() as mappings:
+        for entry in mappings:
+            fields = entry.split(maxsplit=5)
+            if len(fields) == 6 and fields[5].startswith("/"):
+                path = Path(fields[5].strip())
+                if path.name.startswith(("libamdhip64.so", "libhrx.so")):
+                    libraries.add(path)
+    if not libraries:
+        raise RuntimeError("No HIP runtime mapped in the benchmark server")
+    return sorted(fingerprint(lib) for lib in libraries)
 
 
 def chat(*turns):
@@ -46,6 +74,15 @@ def requests_for(args, rep):
         "edit": chat("Return only the following code with the multiplier on line 11 changed to 97. Preserve every other line exactly.\n\n" +
                      "".join(f"def transform_{i:02}(x): return x * {2*i+1} + {i}\n" for i in range(1, 24))),
         "sample": {"prompt": code},
+        "tiny": {"prompt": "def fibonacci(n):\n    "},
+        "sql": {"prompt": "Write an annotated SQL query computing a seven-day rolling average "
+                           "of daily revenue for a bookstore, by category. Include days with no sales.\n\nSQL:\n"},
+        "revision": {"prompt": 'Find each misspelling of "color" in this list of structs and replace '
+                               'it with "colour", then print the entire corrected list verbatim.\n' +
+                               "".join(f"struct Tile{i} {{ int size; string color; float weight; }};\n"
+                                       for i in range(24)) + "\nCorrected list:\n"},
+        "french": chat("En français, explique le fonctionnement du cycle de l’eau à un enfant de neuf ans. "
+                       "Propose deux expériences faciles."),
     }
     for name in args.cases:
         if name == "long":
@@ -92,10 +129,14 @@ def measure(base, config, old, name, body, n, temp, rep):
     pre_ms = timing["prompt_ms"]
     rec = dict(config, case=name, rep=rep, temp=temp, request=digest(payload), sha256=digest(reply),
                finish=choice["finish_reason"], prompt=prompt, output=output, cached=cached, mode=mode,
-               wall_s=wall, prompt_ms=pre_ms, restore_ms=timing["cache_restore_ms"],
+               wall_s=wall, limit=n, prompt_ms=pre_ms, restore_ms=timing["cache_restore_ms"],
                prefill=1000 * (prompt - cached) / pre_ms if pre_ms else 0,
                decode=timing["predicted_per_second"], rounds=rounds, commits=commits,
                accept=last["dflash_accept"], copies=last["copy_hits"], m2_to_8=hist)
+    if sum(hist) != rounds:
+        # The server's histogram only includes M=2..8. Wider copy rounds use M=16.
+        if os.getenv("FERRENCE_COPY_M16") != "1" or rounds < sum(hist):
+            raise RuntimeError("DFlash round totals and size histogram disagree")
     if name in ("long", "restore"):
         rec["recall"] = "JUNIPER-4176" in reply
     return now, rec
@@ -112,14 +153,18 @@ def run(args, exe, run_id, output):
         sock.bind(("127.0.0.1", args.port))
     base = "http://" + addr
     cmd = [exe, "--model", args.model, "--draft-vocab", str(args.vocab),
-           "--kv-quant", "q8", "--max-ctx", str(args.ctx), "--max-batch", str(args.batch),
+           "--kv-quant", args.kv, "--max-ctx", str(args.ctx), "--max-batch", str(args.batch),
            "--verify-m", args.verify, "--adapt-gamma", str(args.gamma),
            "--prefix-cache-mb", str(args.cache_mb), "--served-model-name", "strix", "--serve", addr]
     if args.dflash:
         cmd += ["--dflash", args.dflash]
     if args.no_graphs:
         cmd.append("--no-graphs")
-    config = dict(run=run_id, binary=exe.name, build=hashlib.sha256(exe.read_bytes()).hexdigest(),
+    config = dict(run=run_id, binary=exe.name, build=fingerprint(exe),
+                  schema=2, kv=args.kv, cases=args.cases, repetitions=args.reps,
+                  flags={key: os.environ[key] for key in (
+                      "FERRENCE_NO_ASYNC_DRAFT", "FERRENCE_COPY_M16", "FERRENCE_KV_VRAM_CTX",
+                      "FERRENCE_NO_BATCHED_RECOVERY") if key in os.environ},
                   model=Path(args.model).name, draft=Path(args.dflash).name if args.dflash else None,
                   vocab=args.vocab, ctx=args.ctx, batch=args.batch, cache_mb=args.cache_mb,
                   verify=args.verify, gamma=args.gamma, graphs=not args.no_graphs,
@@ -144,6 +189,7 @@ def run(args, exe, run_id, output):
                 time.sleep(0.2)
             else:
                 raise RuntimeError(f"Startup timed out, see {log_path}")
+            config["runtime"] = runtime_id(proc.pid)
             old = call(base, "/api/metrics")
             for rep in range(-1, args.reps):
                 cases = requests_for(args, rep) if rep >= 0 else [
@@ -171,6 +217,7 @@ def main():
     parser.add_argument("--dflash", help="Omit for autoregressive decoding")
     parser.add_argument("--output", required=True)
     parser.add_argument("--port", type=int, default=18064)
+    parser.add_argument("--kv", choices=["q8", "f16"], default="q8")
     parser.add_argument("--ctx", type=int, default=65536)
     parser.add_argument("--rows", type=int, default=720)
     parser.add_argument("--cases", type=lambda s: s.split(","), default="code,chat,edit,long")
@@ -183,6 +230,21 @@ def main():
     parser.add_argument("--vocab", type=int, default=98304)
     parser.add_argument("--no-graphs", action="store_true")
     args = parser.parse_args()
+    if args.verify not in ("auto", "2", "3", "4", "5", "6", "7", "8"):
+        parser.error("Use --verify auto or 2..8")
+    if min(args.rows, args.reps, args.tokens, args.ctx) < 1 or args.batch < 16 or args.cache_mb < 0:
+        parser.error("Use positive lengths and repetitions, batch >= 16 and a nonnegative cache budget")
+    if len(args.cases) != len(set(args.cases)):
+        parser.error("Each case must be unique")
+    try:
+        list(requests_for(args, 0))
+    except KeyError as exc:
+        parser.error(f"Unknown case {exc}")
+    # Fail before loading any model if an incremental build reused the old executable.
+    if len({fingerprint(Path(exe)) for exe in args.binary}) != len(args.binary):
+        parser.error("Repeated executable hash. Check builds or use --reps to measure one binary")
+    if len({Path(exe).name for exe in args.binary}) != len(args.binary):
+        parser.error("Use a unique filename for each executable")
     with open(args.output, "x") as out:
         for run_id, exe in enumerate(args.binary):
             run(args, exe, run_id, out)

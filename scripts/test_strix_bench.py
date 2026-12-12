@@ -1,0 +1,80 @@
+"""CPU-only regression tests for the isolated live benchmark and comparator."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from bench_strix import requests_for
+from compare_strix import matches, pairs, rates
+
+
+class BenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.path = Path(root.name) / "result.jsonl"
+        self.rows = []
+        for run, name in enumerate(["candidate", "base"]):
+            for rep, case in ((-1, "warmup"), (0, "code")):
+                self.rows.append(dict(
+                    run=run, binary=name, build=name, model="q5", draft="q8", vocab=98304,
+                    schema=2, runtime=["runtime"], flags={}, kv="q8", cases=["code"], repetitions=1,
+                    ctx=65536, batch=512, cache_mb=0, verify="auto", gamma=1.15, temp=0,
+                    static=False, graphs=True, copy=True, request=case, case=case, rep=rep,
+                    sha256="reply", mode="misses", finish="length", prompt=20, limit=9,
+                    output=9, cached=0, decode=50 + run, prefill=100, accept=4,
+                    copies=0, commits=8, rounds=2, m2_to_8=[0, 0, 0, 2, 0, 0, 0],
+                    prompt_ms=200, restore_ms=0, wall_s=0.4))
+
+    def read(self):
+        self.path.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+        return list(pairs(self.path, "base"))
+
+    def test_reverse_order_and_output_drift(self):
+        self.rows[1]["sha256"] = "other"
+        a, b = self.read()[1]
+        self.assertEqual(a["binary"], "base")
+        self.assertFalse(matches(a, b))
+        self.assertEqual(rates([b]), (50, 4, 100, 200, 75, 0.4))
+
+    def test_stale_build(self):
+        for row in self.rows:
+            row["build"] = "same"
+        with self.assertRaisesRegex(ValueError, "identical executable"):
+            self.read()
+
+    def test_missing_both_requests(self):
+        self.rows = self.rows[::2]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.read()
+
+    def test_mismatch(self):
+        for key, value in (("request", "wrong"), ("runtime", ["other"]), ("batch", 128),
+                           ("kv", "f16"), ("cached", 8), ("temp", 0.8), ("flags", {"tuned": "1"}),
+                           ("decode", 0), ("rounds", 5), ("wall_s", float("nan"))):
+            with self.subTest(key=key):
+                old = self.rows[1][key]
+                self.rows[1][key] = value
+                with self.assertRaises(ValueError):
+                    self.read()
+                self.rows[1][key] = old
+
+    def test_cold_and_cached_workloads(self):
+        args = SimpleNamespace(cases=["long"], rows=16, cache_mb=1024, tokens=64)
+        cases = list(requests_for(args, 1))
+        self.assertEqual([r[0] for r in cases], ["long", "extend", "switch", "restore"])
+        self.assertIn("JUNIPER-4176", cases[0][1]["prompt"])
+        self.assertTrue(cases[1][1]["prompt"].startswith(cases[0][1]["prompt"]))
+        self.assertEqual(cases[0][1], cases[3][1])
+        self.assertNotEqual(cases[0][1], next(requests_for(args, 2))[1])
+
+    def test_pooled_time_excludes_first_tokens(self):
+        row = self.rows[1]
+        slower = dict(row, decode=25, output=5, commits=4, rounds=1, m2_to_8=[0, 0, 0, 1, 0, 0, 0])
+        self.assertAlmostEqual(rates([row, slower])[0], 12 / (8 / 50 + 4 / 25))
+
+
+if __name__ == "__main__":
+    unittest.main()

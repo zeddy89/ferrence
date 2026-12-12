@@ -14,29 +14,62 @@ from pathlib import Path
 import statistics
 
 
+SETTINGS = ("draft", "vocab", "ctx", "batch", "cache_mb", "verify", "gamma",
+            "graphs", "static", "copy", "schema", "kv", "runtime", "flags", "cases", "repetitions")
+
+
+def validate_run(path, run):
+    first = run[0]
+    constant = ("binary", "build", "model", *SETTINGS)
+    if any(any(r.get(k) != first.get(k) for k in constant) for r in run):
+        raise ValueError(f"{path} changed configuration within a run")
+    if first.get("schema") == 2:
+        if not first["runtime"] or any(k not in first for k in constant):
+            raise ValueError(f"{path} missing benchmark metadata")
+        names = list(first["cases"])
+        if first["cache_mb"] and "long" in names:
+            i = names.index("long") + 1
+            names[i:i] = ["extend", "switch", "restore"]
+        expected = [(-1, "warmup")] + [(i, case) for i in range(first["repetitions"]) for case in names]
+        if [(r["rep"], r["case"]) for r in run] != expected or len(expected) < 2:
+            raise ValueError(f"{path} incomplete workload")
+    for i, rec in enumerate(run):
+        if not all(math.isfinite(rec[f]) and rec[f] >= 0
+                   for f in ("decode", "prefill", "prompt_ms", "wall_s", "restore_ms", "accept")):
+            raise ValueError(f"{path} row {i} has invalid timings or acceptance")
+        n = rec["output"]
+        if (n < 1 or n > rec.get("limit", n) or not 0 <= rec["cached"] <= rec["prompt"]
+                or rec["wall_s"] == 0 or (n > 1 and not rec["decode"])):
+            raise ValueError(f"{path} row {i} invalid token counts or missing timing")
+        if rec["case"] in ("long", "restore") and rec.get("recall") is not True:
+            raise ValueError(f"{path} row {i} failed retrieval on {rec['binary']}")
+        if rec["draft"]:
+            hist = rec["m2_to_8"]
+            wide = rec["rounds"] - sum(hist)
+            if (len(hist) != 7 or min(hist) < 0 or wide < 0
+                    or (wide and rec.get("flags", {}).get("FERRENCE_COPY_M16") != "1")
+                    or rec["commits"] != n - 1 or not 0 <= rec["copies"] <= rec["rounds"]):
+                raise ValueError(f"{path} row {i} inconsistent DFlash counters")
+
+
 def pairs(path, baseline):
     with path.open() as stream:
         rows = [json.loads(line) for line in stream]
     runs = [[r for r in rows if r["run"] == i] for i in range(2)]
     if not runs[0] or len(runs[0]) != len(runs[1]) or len(rows) != 2 * len(runs[0]):
         raise ValueError(f"{path} needs two complete runs of the same length")
-    if any(len({r["build"] for r in run}) != 1 for run in runs):
-        raise ValueError(f"{path} contains multiple binaries within one run")
+    for run in runs:
+        validate_run(path, run)
+    if runs[0][0]["build"] == runs[1][0]["build"]:
+        raise ValueError(f"{path} identical executable hashes")
     if runs[1][0]["binary"] == baseline:
         runs.reverse()
     if runs[0][0]["binary"] != baseline or runs[1][0]["binary"] == baseline:
         raise ValueError(f"{path} needs exactly one run of {baseline}")
     for i, (a, b) in enumerate(zip(*runs)):
-        for field in ("case", "rep", "request", "model", "draft", "vocab", "ctx", "batch",
-                      "cache_mb", "verify", "gamma", "temp", "graphs", "static", "copy",
-                      "mode", "cached", "prompt"):
-            if a[field] != b[field]:
-                raise ValueError(f"{path} row {i} differs in {field}: {a[field]} vs {b[field]}")
-        for rec in (a, b):
-            if not all(math.isfinite(rec[f]) and rec[f] >= 0 for f in ("decode", "prefill", "prompt_ms", "wall_s")):
-                raise ValueError(f"{path} row {i} has invalid timings")
-            if rec.get("recall") is False:
-                raise ValueError(f"{path} row {i} failed retrieval on {rec['binary']}")
+        for field in (*SETTINGS, "case", "rep", "request", "model", "limit", "temp", "mode", "cached", "prompt"):
+            if a.get(field) != b.get(field):
+                raise ValueError(f"{path} row {i} differs in {field}: {a.get(field)} vs {b.get(field)}")
         yield a, b
 
 
@@ -45,10 +78,14 @@ def rates(rows):
     seconds = sum((r["output"] - 1) / r["decode"] for r in rows if r["decode"])
     commits = sum(r["commits"] for r in rows)
     rounds = sum(r["rounds"] for r in rows)
+    proposed = sum(sum((m - 1) * count for m, count in enumerate(r["m2_to_8"], 2))
+                   + 15 * (r["rounds"] - sum(r["m2_to_8"])) for r in rows)
     return (tokens / seconds if seconds else 0,
             commits / rounds if rounds else 0,
             statistics.median(r["prefill"] for r in rows),
-            statistics.median(r["prompt_ms"] for r in rows))
+            statistics.median(r["prompt_ms"] for r in rows),
+            100 * (commits - rounds) / proposed if proposed else 0,
+            statistics.median(r["wall_s"] for r in rows))
 
 
 def matches(a, b):
@@ -62,24 +99,28 @@ def main():
     parser.add_argument("--allow-drift", action="store_true")
     args = parser.parse_args()
     cases = collections.defaultdict(list)
-    builds = set()
+    builds, settings = set(), set()
     drift = total = 0
     for path in args.paths:
         for a, b in pairs(path, args.baseline):
             total += 1
             drift += not matches(a, b)
             builds.add((a["build"], b["build"]))
+            settings.add(json.dumps([a.get(k) for k in SETTINGS], sort_keys=True))
             if a["case"] != "warmup":
                 cases[(a["model"], a["case"])].append((a, b))
     if len(builds) != 1:
         raise ValueError("Compare a single pair of builds per invocation")
-    print("model case n exact | decode tok/s delta | committed/round | prefill tok/s | prompt ms")
+    if len(settings) != 1:
+        raise ValueError("Compare a single benchmark configuration per invocation")
+    print("model case n exact | decode tok/s delta | committed/round | accepted % | prefill tok/s | prompt ms | wall s")
     for (model, name), group in sorted(cases.items()):
         a, b = (rates(rows) for rows in zip(*group))
         same = sum(matches(*pair) for pair in group)
         delta = f"{100 * (b[0]/a[0]-1):+.1f}%" if a[0] else "n/a"
         print(f"{model} {name:8} {len(group):3} {same:3} | {a[0]:6.2f} {b[0]:6.2f} {delta:>7} | "
-              f"{a[1]:4.2f} {b[1]:4.2f} | {a[2]:6.1f} {b[2]:6.1f} | {a[3]:7.1f} {b[3]:7.1f}")
+              f"{a[1]:4.2f} {b[1]:4.2f} | {a[4]:4.1f} {b[4]:4.1f} | {a[2]:6.1f} {b[2]:6.1f} | "
+              f"{a[3]:7.1f} {b[3]:7.1f} | {a[5]:5.2f} {b[5]:5.2f}")
     print(f"{total-drift}/{total} exact replies, lengths and finish reasons including warmups")
     if drift and not args.allow_drift:
         raise SystemExit("Output drift detected")
