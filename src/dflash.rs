@@ -5,8 +5,14 @@ use std::os::raw::{c_int, c_void};
 use std::path::Path;
 use std::time::Instant;
 
-// The captured selector reads eight Q8_0 blocks per candidate, and
-// the host consumes exactly seven IDs followed by seven confidences.
+// Both graph and eager paths copy exactly seven IDs and seven confidences
+// from the output allocated for block_size - 1 proposals.
+fn check_draft_block(block: usize) -> Result<()> {
+    anyhow::ensure!(block == 8, "DFlash2 expects block size 8, got {block}");
+    Ok(())
+}
+
+// The captured selector reads eight Q8_0 blocks per candidate.
 #[cfg(strix_halo)]
 fn check_strix_selector(
     block: usize,
@@ -17,8 +23,8 @@ fn check_strix_selector(
     shortlist: usize,
 ) -> Result<()> {
     anyhow::ensure!(
-        (block, candidates, rank) == (8, 16, 256),
-        "Strix DFlash2 expects block size 8, top-k 16 and rank 256, got {block}/{candidates}/{rank}"
+        (candidates, rank) == (16, 256),
+        "Strix DFlash2 expects top-k 16 and rank 256, got {candidates}/{rank}"
     );
     anyhow::ensure!(max_batch >= block, "DFlash2 needs --max-batch >= {block}");
     anyhow::ensure!(
@@ -181,6 +187,7 @@ impl DFlash2Drafter {
         let rope_base = g.kv_f32("dflash.rope.freq_base")?;
         let rms_eps = g.kv_f32("dflash.attention.layer_norm_rms_epsilon")?;
         let block_size = g.kv_u32("dflash.block_size")? as usize;
+        check_draft_block(block_size)?;
         let conv_kern = g.kv_u32("dflash.conv_kernel_size")? as usize;
         let conv_group = g.kv_u32("dflash.conv_group_size")? as usize;
         let sel_rank = g.kv_u32("dflash.selector_rank")? as usize;
@@ -1376,6 +1383,14 @@ mod coverage;
 mod draft_layout_tests {
     use super::needs_draft_rows;
 
+    #[test]
+    fn draft_block_matches_the_fixed_host_output() {
+        assert!(super::check_draft_block(8).is_ok());
+        for block in [0, 1, 7, 9, usize::MAX] {
+            assert!(super::check_draft_block(block).is_err());
+        }
+    }
+
     #[cfg(strix_halo)]
     #[test]
     fn selector_fits_the_captured_kernel_and_verify_buffers() {
@@ -1383,8 +1398,6 @@ mod draft_layout_tests {
         assert!(check(8, 16, 256, 8, 248320, 0).is_ok());
         assert!(check(8, 16, 256, 512, 248320, 98304).is_ok());
         for (block, k, rank, batch, vocab, shortlist) in [
-            (7, 16, 256, 8, 32, 16),
-            (9, 16, 256, 16, 32, 16),
             (8, 32, 256, 8, 32, 16),
             (8, 16, 128, 8, 32, 16),
             (8, 16, 256, 7, 32, 16),

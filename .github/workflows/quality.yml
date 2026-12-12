@@ -33,6 +33,12 @@ jobs:
             cargo metadata --locked --format-version 1 --manifest-path "$manifest" \
               --filter-platform x86_64-unknown-linux-gnu > /dev/null
           done
+      - name: Test host memory allocation without a GPU
+        run: |
+          for backend in root tp2; do
+            rustc --edition=2021 -O --cfg "$backend" --test scripts/test_host_memory.rs -o "$RUNNER_TEMP/test_host_memory"
+            "$RUNNER_TEMP/test_host_memory"
+          done
       - name: Test release preparation and publication without GitHub writes
         run: |
           python3 -B scripts/test_prepare_release.py
