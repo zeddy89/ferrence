@@ -294,3 +294,17 @@ A second Q5 counter pass measured 2,620 projection dispatches per build across t
 On gfx1151, the SDK computes `MemUnitBusy` from the maximum `TA_TA_BUSY` count divided by the maximum `GRBM_GUI_ACTIVE` count. This includes stalls. It cannot distinguish DRAM traffic from cache hits. `LDSBankConflict` uses the ratio of summed `SQC_LDS_BANK_CONFLICT` and `SQC_LDS_IDX_ACTIVE` counts. It describes activity in local data share and does not directly predict the time a layout change would save.
 
 During optimized prefill, the grouped WMMA gate and up kernels showed 15.09% bank conflict each, down showed 20.83% and the FP16 dense kernel showed 10.00%. The raw SQ busy and starvation counts have different scales. The analysis leaves them out.
+
+### Q5 prefill traffic
+
+In the 512-token prompt phase of the [same replay](../reproduce.md#latency-and-counters), three groups of WMMA projections saved 127.4 ms of kernel time. That accounts for about 74% of the 173 ms reduction in elapsed prefill time. The trace and both counter passes agree on the number of launches for each group.
+
+| Group | Launches | Kernel ms | Read requests, GB | Write requests, GB | Memory unit busy |
+|---|---:|---:|---:|---:|---:|
+| Expert gate and up | 80 → 78 | 123.9 → 89.9 | 60.97 → 19.51 | 0.67 → 6.08 | 94.4% → 86.0% |
+| Expert down | 40 → 39 | 65.2 → 44.8 | 24.55 → 12.48 | 1.31 → 1.30 | 97.9% → 85.6% |
+| Dense FP16 | 70 → 69 | 97.2 → 24.2 | 11.56 → 4.34 | 0.76 → 0.74 | 97.7% → 65.5% |
+
+The [profile script](../../../scripts/profile_strix.py) labels these groups `Prefill`. The FP16 group includes both the original 64×64 kernel and the new tiled kernel, excluding the separate weight converters. The candidate also skips the last mixer's unused work during this state-only prefill. The request counts use the same 32-byte conversion as decode. Reuse in cache can make the rates exceed physical memory bandwidth. The three groups together went from 99.83 to 44.43 GB of requests.
+
+Gate and up projections now issue far more writes. Their reported `VGPR_Count` and `Scratch_Size` rose from 152 and 0 to 256 and 88. This makes register spills worth testing, along with LDS layout. The down projection's scratch size remained zero. These counters alone cannot attribute all writes to spills.

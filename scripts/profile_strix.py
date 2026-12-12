@@ -25,6 +25,20 @@ def projection(kernel):
                               "k_q6k_direct_xsum_tpl<8>"))
 
 
+def prefill_group(kernel):
+    # These WMMA projections occur only in the prompt phase of the
+    # documented M8 replay. The Strix down projection has Down=true.
+    if kernel.startswith("k_strix_expert_projection<"):
+        return "Prefill down" if kernel.endswith(", true>") else "Prefill gate/up"
+    if kernel.startswith("k_hip_moe_wmma_proj<"):
+        return "Prefill gate/up"
+    if kernel.startswith("k_hip_moe_wmma_dn<"):
+        return "Prefill down"
+    if kernel in ("k_hip_wmma_dense_f16_64x64", "k_strix_gemm_f16"):
+        return "Prefill dense FP16"
+    return None
+
+
 def timestamps(row):
     return int(row["Start_Timestamp"]), int(row["End_Timestamp"])
 
@@ -57,6 +71,16 @@ def trace(rows, batches, rounds):
             elapsed = sum(ns for k, ns in costs.items() if projection(k))
             print(f"Selected projections {elapsed/scale:.3f} ms per step, "
                   f"{100*elapsed/(stop-begin):.1f}% of elapsed time")
+        if label == "prefill":
+            launches = Counter(name(r) for r in rows[lo:hi])
+            groups = Counter()
+            totals = Counter()
+            for k, ns in costs.items():
+                if group := prefill_group(k):
+                    groups[group] += ns
+                    totals[group] += launches[k]
+            for group, ns in sorted(groups.items()):
+                print(f"{group} {ns/1e6:.3f} ms total n={totals[group]}")
         for k, ns in costs.most_common(12):
             print(f"{ns/scale:7.3f} ms  {k}")
 
@@ -89,6 +113,8 @@ def utilization(rows):
     for kernel, ns, counts in collect(rows, keys):
         if projection(kernel):
             by_kernel["Selected projections"].append((ns, counts))
+        if group := prefill_group(kernel):
+            by_kernel[group].append((ns, counts))
         by_kernel[kernel].append((ns, counts))
     if "Selected projections" not in by_kernel:
         raise ValueError("No M8 projection kernels found")
@@ -104,10 +130,14 @@ def counters(rows, rounds=None):
     # This measures requests at the counter, including effects of caching.
     keys = ("GCEA_RDRAM_SIZE_REQ_sum", "GCEA_WDRAM_SIZE_REQ_sum")
     rates = defaultdict(list)
+    groups = defaultdict(Counter)
     requested = duration = 0
     for kernel, ns, counts in collect(rows, keys):
         size = 32 * sum(counts.values())
         rates[kernel].append(size / ns)
+        if group := prefill_group(kernel):
+            groups[group].update(counts)
+            groups[group]["n"] += 1
         if projection(kernel):
             requested += size
             duration += ns
@@ -116,6 +146,9 @@ def counters(rows, rounds=None):
         # the last round. Count both reads and writes in decimal GB.
         print(f"Selected projections {requested / (1e9 * (rounds + 4)):.3f} GB per step, "
               f"{requested / duration:.1f} GB/s")
+    for group, totals in sorted(groups.items()):
+        read, write = (totals[k] * 32 / 1e9 for k in keys)
+        print(f"{group} read={read:.3f} GB write={write:.3f} GB total={read+write:.3f} GB n={totals['n']}")
     for kernel, vals in sorted(rates.items()):
         print(f"{median(vals):7.1f} GB/s  n={len(vals):5d}  {kernel}")
 

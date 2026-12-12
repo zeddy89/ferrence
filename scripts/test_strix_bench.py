@@ -149,6 +149,23 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             counters(rows)
 
+    def test_profile_prefill_groups(self):
+        names = ["k_strix_expert_projection<13, false, false>",
+                 "k_strix_expert_projection<13, true, false>",
+                 "k_strix_expert_projection<14, false, true>",
+                 "k_strix_gemm_f16", "k_hip_wmma_dense_f16_64x64",
+                 "k_hip_moe_wmma_proj<13, true>", "k_hip_moe_wmma_dn<14>",
+                 "k_hip_wmma_dense_bf16", "k_q6k_direct_xsum_tpl<8>"]
+        rows = [dict(Kernel_Name=k, Agent_Id="0", Dispatch_Id=i, Start_Timestamp=0,
+                     End_Timestamp=10, Counter_Value=1_000_000 if rw == "R" else 250_000,
+                     Counter_Name=f"GCEA_{rw}DRAM_SIZE_REQ_sum")
+                for i, k in enumerate(names) for rw in "RW"]
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            counters(rows)
+        self.assertIn("Prefill gate/up read=0.096 GB write=0.024 GB total=0.120 GB n=3", output.getvalue())
+        self.assertIn("Prefill down read=0.064 GB write=0.016 GB total=0.080 GB n=2", output.getvalue())
+        self.assertIn("Prefill dense FP16 read=0.064 GB write=0.016 GB total=0.080 GB n=2", output.getvalue())
+
     def test_profile_utilization(self):
         rows = []
         for i, duration, mem, lds in [(0, 1, 60, 10), (1, 3, 80, 50)]:
