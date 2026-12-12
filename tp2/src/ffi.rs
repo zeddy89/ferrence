@@ -45,6 +45,10 @@ extern "C" {
         meta: *const i32, m: c_int, heads: c_int, kv_heads: c_int,
         rope_dim: c_int, base: f32, eps: f32, stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_tp_replay(
+        table: *const c_void, count: c_int, m: c_int, nk: c_int, nv: c_int,
+        stride: c_int, stream: *mut c_void,
+    ) -> c_int;
     pub fn fc_tree_compact(
         buffers: *const c_void, count: c_int, start: c_int, path: u32, stream: *mut c_void,
     ) -> c_int;

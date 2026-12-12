@@ -258,7 +258,21 @@ struct TreeRows {
     vram_ctx: i32,
 }
 
+// Borrowed device addresses, one record per recurrent layer. The buffers
+// belong to this engine and remain at stable addresses for graph replay.
+#[repr(C)]
+struct ReplayLayer {
+    state: *mut f32,
+    conv: *mut f32,
+    conv_snapshot: *const f32,
+    raw: *const f32,
+    qkv: *const f32,
+    gate: *const f32,
+    beta: *const f32,
+}
+
 struct TpVerifyRankBufs {
+    replay_layers: Option<DevBuf>,
     tree_graphs: [*mut c_void; 9],
     tree_rows: Option<DevBuf>,
     gdn_snap: DevBuf,
@@ -1365,7 +1379,29 @@ impl<'a> Tp2Engine<'a> {
                 Some(DevBuf::alloc(dev, 8 * self.hp.hc * self.hp.n_embd * 4))
             } else { None };
             let verify_logits_half = DevBuf::alloc(dev, 8 * v_half * 4);
+            let replay_layers = if self.hp_loc.ssm_d_state == 128 && self.hp.ssm_d_conv == 4 && g_idx > 0 {
+                let mut rows = Vec::with_capacity(g_idx);
+                for (il, state) in self.layer_states[rank].iter().enumerate() {
+                    if let TpLayerState::Gdn { conv_state, ssm_ptr } = state {
+                        rows.push(ReplayLayer {
+                            state: *ssm_ptr,
+                            conv: conv_state.as_f32_mut(),
+                            conv_snapshot: conv_snaps[il].as_ref().unwrap().as_f32(),
+                            raw: saved_qkv_raw[il].as_ref().unwrap().as_f32(),
+                            qkv: saved_qkv_conv[il].as_ref().unwrap().as_f32(),
+                            gate: saved_gate[il].as_ref().unwrap().as_f32(),
+                            beta: saved_beta[il].as_ref().unwrap().as_f32(),
+                        });
+                    }
+                }
+                assert_eq!(rows.len(), g_idx);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(rows.as_ptr().cast(), rows.len() * std::mem::size_of::<ReplayLayer>())
+                };
+                Some(DevBuf::upload(dev, bytes))
+            } else { None };
             rbufs.push(TpVerifyRankBufs {
+                replay_layers,
                 tree_graphs: [std::ptr::null_mut(); 9], tree_rows: None,
                 gdn_snap, spec_ssm_ptrs, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
                 ple_snap, ple_saved_normed, verify_logits_half,
@@ -1884,18 +1920,6 @@ impl<'a> Tp2Engine<'a> {
     fn enqueue_rollback(&self, rank: usize, replay_rows: usize) {
         let s = &self.ranks[rank];
         let vr = &self.verify.as_ref().unwrap().ranks[rank];
-        if replay_rows == 0 {
-            unsafe {
-                cuda_check(fc_memcpy_d2d_async(self.gdn_pools[rank].ptr, vr.gdn_snap.ptr, self.gdn_pools[rank].bytes, s.stream), "tp cm gdn");
-                for il in 0..self.hp.n_layer {
-                    if let (TpLayerState::Gdn { conv_state, .. }, Some(ref csnap)) = (&self.layer_states[rank][il], &vr.conv_snaps[il]) {
-                        cuda_check(fc_memcpy_d2d_async(conv_state.ptr, csnap.ptr, conv_state.bytes, s.stream), "tp cm conv");
-                    }
-                }
-            }
-            return;
-        }
-
         let nc = replay_rows as c_int;
         let n_k = self.hp_loc.ssm_n_group as c_int; // 8
         let n_v = self.hp_loc.ssm_dt_rank as c_int; // 16
@@ -1904,9 +1928,26 @@ impl<'a> Tp2Engine<'a> {
         let total_qkvz_loc = qkv_dim_loc + self.hp_loc.ssm_d_inner as c_int; // 6144
 
         unsafe {
-            if let (Some(ref ps), Some(ref pcs), Some(ref psv)) = (&vr.ple_snap, &self.ple_conv_states[rank], &vr.ple_saved_normed) {
+            if replay_rows == 0 {
+                cuda_check(fc_memcpy_d2d_async(self.gdn_pools[rank].ptr, vr.gdn_snap.ptr, self.gdn_pools[rank].bytes, s.stream), "tp cm gdn");
+            } else if let (Some(ref ps), Some(ref pcs), Some(ref psv)) = (&vr.ple_snap, &self.ple_conv_states[rank], &vr.ple_saved_normed) {
                 cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, s.stream), "tp rb ple");
                 cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, 8192, 9, 8192, s.stream), "tp rb ple adv");
+            }
+            if let Some(table) = &vr.replay_layers {
+                let count = table.bytes / std::mem::size_of::<ReplayLayer>();
+                cuda_check(fc_tp_replay(
+                    table.ptr, count as c_int, nc, n_k, n_v, total_qkvz_loc, s.stream,
+                ), "tp replay layers");
+                return;
+            }
+            if replay_rows == 0 {
+                for il in 0..self.hp.n_layer {
+                    if let (TpLayerState::Gdn { conv_state, .. }, Some(ref csnap)) = (&self.layer_states[rank][il], &vr.conv_snaps[il]) {
+                        cuda_check(fc_memcpy_d2d_async(conv_state.ptr, csnap.ptr, conv_state.bytes, s.stream), "tp cm conv");
+                    }
+                }
+                return;
             }
             for il in 0..self.hp.n_layer {
                 if let TpLayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[rank][il] {
@@ -3237,5 +3278,49 @@ impl<'a> RunEngine<'a> {
             Self::Pipeline(_) => panic!("multi-slot logits require --tp 2"),
             Self::Tp2(e) => e.read_batched_logits_row(row),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "needs two idle GPUs and FERRENCE_TEST_MODEL"]
+fn rollback_layers_match_separate_kernels() {
+    use std::path::Path;
+    let path = std::env::var("FERRENCE_TEST_MODEL").unwrap();
+    let model = ModelSource::open(Path::new(&path), None).unwrap();
+    let hp = model.hparams().unwrap();
+    let mut tp = Tp2Engine::new(&model, hp, 8192, 256, true, true, true, true, 1).unwrap();
+    tp.enable_dflash_verify(vec![20, 24, 28, 32, 36]);
+    let prefix: Vec<_> = (0..126).map(|i| (i * 991 + 333) % 25000).collect();
+    let block = [122, 382, 8888, 105, 202, 5678, 901, 5];
+
+    // Swapping out both tables and graphs selects the original layer loop.
+    // Restore them before dropping the engine so graph destruction stays local.
+    let mut tables = [None, None];
+    let mut graphs = [[std::ptr::null_mut(); 8]; 2];
+    for n in 1..=8 {
+        let mut run = |batched: bool| {
+            tp.reset();
+            tp.forward_dflash_prefill_only(&prefix).unwrap();
+            tp.forward_dflash_step(&block, true, true).unwrap();
+            assert_eq!(
+                tp.verify.as_ref().unwrap().ranks[0].replay_layers.is_some(),
+                batched
+            );
+            tp.rollback_verify(8, n);
+            let snap = tp.snapshot_prefix();
+            for (r, vr) in tp.verify.as_mut().unwrap().ranks.iter_mut().enumerate() {
+                std::mem::swap(&mut tables[r], &mut vr.replay_layers);
+                std::mem::swap(&mut graphs[r], &mut vr.rollback_graphs);
+            }
+            snap
+        };
+        let a = run(true);
+        let b = run(false);
+        assert_eq!(a.tokens, b.tokens);
+        assert!(a.ple_conv == b.ple_conv, "PLE after {n} rows");
+        assert!(a.gdn_convs == b.gdn_convs, "convolutions after {n} rows");
+        assert!(a.gdn_pool_s0 == b.gdn_pool_s0, "rank 0 after {n} rows");
+        assert!(a.gdn_pool_s1 == b.gdn_pool_s1, "rank 1 after {n} rows");
     }
 }
