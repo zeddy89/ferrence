@@ -68,6 +68,18 @@ The optional `--check-replies` reads each `<stem>-replies.jsonl` alongside its m
 
 For clock and temperature sampling, set `GPU` to the sysfs device directory of the measured card (for example `/sys/class/drm/card1/device`). Check the card assignment locally. In the loop above, prefix each benchmark command with `python3 scripts/strix_telemetry.py "$GPU" "$result.csv"`. Keep the CSV next to its corresponding JSONL with the same stem. Use these readings to check for changes in temperature, power or clock distribution. The wrapper reads the system state and leaves the performance policy alone.
 
+For the repeatability check, repeat the master-first arm with the fixed timing table. Keep the automatic width selection.
+
+```bash
+for quant in Q8 Q4 Q5
+do
+    stem="$out/static-$quant"
+    FERRENCE_STATIC_TMS=1 python3 scripts/bench_strix.py --model "${!quant}" "${common[@]}" \
+        --output "$stem.jsonl" --replies "$stem-replies.jsonl" "$out/base" "$out/perf"
+    python3 scripts/compare_strix.py --check-replies --allow-drift --details "$stem.jsonl"
+done
+```
+
 ### Additional controls
 
 ```bash

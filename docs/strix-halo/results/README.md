@@ -142,6 +142,20 @@ Compare every unordered pair of repetitions of an identical request on the same 
 
 Live adaptive timing was active for all three columns. Even after ordering the expert sums, different timings can select different verification widths. A single changed token can affect the rest of a reply. For an arithmetic check we also locked the grouping.
 
+### Static timing with variable widths
+
+Setting `FERRENCE_STATIC_TMS=1` fixes the time estimate for each width. The verifier still adapts to draft confidence, remaining length and copy matches. One [master-first comparison](../reproduce.md#matched-http-requests) per quant used the same prompts twice, without a reverse pass.
+
+| Weights | Decode tok/s | Commits/round | Accepted % | Mean width | HTTP seconds | Exact |
+|---|---:|---:|---:|---:|---:|---:|
+| [Q4](static-q4.jsonl) | 89.60 → 98.28 (+9.7%) | 2.55 → 2.73 | 47.18 → 50.12 | 4.29 → 4.44 | 118.79 → 102.25 | 7/20 |
+| [Q5](static-q5.jsonl) | 88.25 → 97.41 (+10.4%) | 2.62 → 2.80 | 47.69 → 51.33 | 4.39 → 4.51 | 126.83 → 102.06 | 5/20 |
+| [Q8](static-q8.jsonl) | 79.62 → 86.09 (+8.1%) | 2.65 → 2.82 | 48.37 → 52.06 | 4.41 → 4.50 | 129.35 → 112.52 | 6/20 |
+
+Among the nine requests with identical inputs on both repetitions, the candidate matched **27/27** replies within the same process. The verification histograms, copy counts, rounds and commits repeated too. Master matched 8/27 replies. With live timing, the corresponding within-process counts across both orders were 28/54 and 21/54. Repeated runs of one build test repeatability. They cannot establish agreement across builds.
+
+Excluding the three edits left +2.8%, +2.9% and +0.7% faster decode here. The two inventory prompts contain different report numbers. At Q5 the candidate decoded those answers at 64.59 and 119.41 tok/s. Both included the requested key. This spread is a reason to measure more than one continuation when tuning the timing table.
+
 ### Fixed-width serving
 
 Use a 384-token limit on the same ten tasks, fix M at eight, disable copy drafting and use the static timing table. Each comparison has one measured repetition. The [ordered control](../reproduce.md#numerical-controls) removes the variable prefill addition order. Only the master comparison includes that source of variation.
