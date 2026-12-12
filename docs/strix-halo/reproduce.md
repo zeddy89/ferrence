@@ -323,7 +323,9 @@ done
 export FERRENCE_REPLAY_M8_ONLY=1
 for quant in Q5 Q4 Q8
 do
-    for build in base perf
+    pair=(base perf)
+    if [[ $quant == Q4 ]]; then pair=(perf base); fi
+    for build in "${pair[@]}"
     do
         "$out/$build" --model "${!quant}" --kv-quant q8 --max-ctx 65536 --max-batch 512 \
             --draft-vocab 98304 --verify-m auto --adapt-gamma 1.15 \

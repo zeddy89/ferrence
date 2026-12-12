@@ -135,3 +135,29 @@ Each row is a separate master → candidate comparison with one repetition. [Com
 - The two cached follow-ups reused 17,128 rows each. The fast restore took 5.31 → 5.13 ms and the full restore after a different request took 15.52 → 15.53 ms. The candidate's four uncached answers and round histograms matched the separate spill run exactly. The cached and spill cases use different settings and are not pooled.
 - With graphs disabled, the Q5 build at `d293e94` used a different drafter path. For conversation the eager run needed 137 verification rounds while both graphed INT8 KV controls took 132. For the 17K case the candidate returned the same text in 130 rounds across all three runs, but used slightly different widths. The target-only graph comparison in the numerical tests keeps the drafter graph enabled.
 - The sampling check used temperature 0.6 for Python and zero for the loop fix, invoice and direct conversation. On the sampled portion alone, decode rose from 91.88 to 98.89 tok/s for 256-token outputs. This tests execution through the sampler. It provides no evidence of a change in the distribution of generated text.
+
+## Controlled verifier latency
+
+Use the [latency and counter commands](../reproduce.md#latency-and-counters). With the drafter disabled, the engine processes a fixed sequence of eight-row verification blocks, keeping four tokens per step. The first step starts after a 512-token prompt. Each process warms up four times and then runs 320 measured rounds. Q4 ran candidate first, Q5 and Q8 ran master first.
+
+| Model | Median verify ms | p90 verify ms | Verify + rollback medians ms | Change |
+|---|---:|---:|---:|---:|
+| Q4 | 33.23 → 32.52 | 34.30 → 33.62 | 33.30 → 32.52 | −2.3% |
+| Q5 | 34.78 → 34.12 | 35.89 → 35.15 | 34.85 → 34.12 | −2.1% |
+| Q8 | 41.15 → 40.56 | 42.88 → 42.26 | 41.22 → 40.57 | −1.6% |
+
+The last timing column follows the CLI. It adds separately computed medians before rounding. The rollback timer mostly measures submission. Subsequent verification waits for the preceding GPU recovery to finish. These numbers exclude drafting, HTTP, output formatting and reply-length variation. The much larger decode change in the live suite depends on getting more output per verification.
+
+### Dispatch traces
+
+Each trace has one prompt batch and 15 complete replay intervals, measured between consecutive embedding launches. Profiling adds overhead. The last four columns are for M=8. The projection column is the combined time of the selected grouped expert, direct Q6_K and DP4A kernels.
+
+| Model | Prefill kernels | Prefill ms | Kernels per round | Round ms | Projection ms | Time outside kernels ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Q4 | 1,730 → 1,622 | 418.42 → 326.33 | 939 → 889 | 34.48 → 33.59 | 20.09 → 19.72 | 2.37 → 2.04 |
+| Q5 | 1,760 → 1,652 | 491.00 → 318.42 | 999 → 949 | 35.59 → 35.15 | 24.99 → 24.84 | 2.26 → 2.16 |
+| Q8 | 1,732 → 1,624 | 431.45 → 340.12 | 901 → 851 | 42.63 → 41.82 | 28.69 → 28.39 | 2.28 → 1.98 |
+
+In Q5 prefill, the grouped expert kernels fell from 189.05 to 134.68 ms. The FP16 dense matrix kernel went from 97.23 to 21.94 ms, with conversion work accounted for separately. The optimized build still spent 11.65 ms packing Q8 activations. The time with no kernel running during prefill increased from 8.43 to 11.37 ms even as the total fell. These gaps include the cost of tracing.
+
+With M=8, the optimized projections still occupied 58.7%, 70.7% and 67.9% of the interval on Q4, Q5 and Q8. The separate Q5 counter pass measured 5.105 GB per step and 210.4 GB/s for these kernels, close to the baseline's 5.118 GB and 208.5 GB/s. The change reduces time elsewhere while leaving the main weight traffic nearly unchanged.
