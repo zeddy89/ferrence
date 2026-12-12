@@ -44,6 +44,28 @@ All six intervals include zero. The widest upper bound is on the small Q4 set. T
 
 For both sets on all three models, the candidate and the [ordered control](reproduce.md#numerical-controls) produced byte-identical score files. This comparison includes the example, token position, supplied token, top prediction and loss printed to 12 decimal places. The separate full-logit replay checks the actual FP32 bit patterns. It also includes speculative rejections and state recovery, which this fixed-text test does not exercise.
 
+## Assistant tokens against BF16
+
+The [public Basalt reference](https://huggingface.co/datasets/jesdga/basalt-quality-v2/blob/e14d1967ab5158458babf2b79c894667b6df20f5/qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors) contains BF16 predictions on assistant text. For a first comparison I took every fifth conversation starting at zero. This gave **84 conversations with 45,424 scored assistant positions** on each quant. Every next token was present in the reference shortlist. Two of the 84 conversations exceeded 8,000 tokens.
+
+The [test](reproduce.md#public-assistant-reference) prefills the initial context before the first scored prediction. It then feeds the same supplied tokens to both builds in groups of eight, including intermediate user turns. The drafter is off. Each position contributes once, so a long answer has more weight. Higher agreement and lower KL divergence indicate closer predictions to BF16. A perplexity ratio of 1 means equal average log loss.
+
+| Weights | First-choice agreement, % | KL, nats | Perplexity / BF16 |
+|---|---:|---:|---:|
+| Q4 | 95.4517 → 95.4121 | 0.041367 → 0.040817 | 1.022857 → 1.021389 |
+| Q5 | 95.8568 → 95.9141 | 0.034118 → 0.034210 | 1.013997 → 1.014074 |
+| Q8 | 96.2333 → 96.2047 | 0.028477 → 0.029120 | 1.008704 → 1.009277 |
+
+Agreement uses the first listed reference token even when the top probability is tied. KL combines all tokens outside the stored list into one bucket. The measured probabilities use a full-vocabulary normalization. Each cell below gives the candidate minus the baseline and a paired 95% bootstrap interval from resampling whole conversations. Agreement changes are in percentage points.
+
+| Weights | Agreement change, pp | KL change, nats | Ratio change |
+|---|---:|---:|---:|
+| Q4 | −0.0396 [−0.1920, +0.1062] | −0.000550 [−0.001864, +0.000770] | −0.001467 [−0.003433, +0.000431] |
+| Q5 | +0.0572 [−0.0799, +0.1961] | +0.000092 [−0.000818, +0.001022] | +0.000077 [−0.001946, +0.002086] |
+| Q8 | −0.0286 [−0.1750, +0.1177] | +0.000643 [−0.000301, +0.001644] | +0.000573 [−0.001476, +0.002640] |
+
+All nine intervals include zero. The screen has one pass per build, with the candidate first for Q5 and master first for Q4 and Q8. It cannot separate small quality shifts from run-to-run variation. Agreement under teacher forcing also cannot test whether a free-running response follows instructions or finishes within budget.
+
 ## Replaying identical token blocks
 
 The [baseline self-comparison](reproduce.md#baseline-self-comparison) runs the original atomic prefill twice, A and B. The first two prompts use six and seven tokens. They bypass grouped prefill. **All 237 verifier rows** across these two prompts matched byte for byte for A, B and the candidate on every quant. The prompt prediction, draft IDs and confidence bits matched too.

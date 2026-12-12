@@ -59,7 +59,7 @@ Only **36 of 120** live replies matched master exactly, counting text, reasoning
 - The extended Q5 comparison was identical on another 756 rows, through a 36,947-token prompt, with the control collecting the entire draft history. These comparisons include the first request after loading. The [first-call race](experiments.md#first-request-mismatch) had to be fixed before they passed.
 - The ordered control contains prefill and ring fixes. It isolates the effects of later changes. [Master against itself](quality.md#replaying-identical-token-blocks) changed 38–45 top predictions in 261 grouped-prefill verification rows per quant. The candidate changed 36–50 against master. The same 237 short-prompt rows matched exactly across all comparisons.
 
-In the [fixed-text quality tests](quality.md), the Q4 model assigned slightly lower probability to the small set of expected answers. Average loss rose by 0.0046 nats per token, above all six baseline passes. On 5,606 Rust and documentation tokens it fell by 0.0022. The results for Q5 were also mixed. Q8 loss fell on both sets. All six paired intervals included zero.
+In the [fixed-text quality tests](quality.md), the Q4 model assigned slightly lower probability to the small set of expected answers. Average loss rose by 0.0046 nats per token, above all six baseline passes. On 5,606 Rust and documentation tokens it fell by 0.0022. The results for Q5 were also mixed. Q8 loss fell on both sets. All six paired intervals included zero. A [separate BF16 check](quality.md#assistant-tokens-against-bf16) covered 45,424 assistant positions per quant. The paired intervals for top prediction agreement, KL divergence and relative perplexity all included zero change.
 
 ## Where the time goes
 
