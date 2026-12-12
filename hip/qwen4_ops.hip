@@ -502,7 +502,6 @@ __global__ void k_gdn_recurrence_128_io(
     const int col = (blockIdx.y * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
 
     const float* st_in_col = state_in + ((size_t)h * S_v + col) * S_v;
-    float* st_out_col = state_out + ((size_t)h * S_v + col) * S_v;
     float s_shard[rows_per_lane];
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
@@ -554,6 +553,11 @@ __global__ void k_gdn_recurrence_128_io(
         }
     }
 
+#if defined(FC_STRIX_HALO)
+    // The single-user verifier replays precisely the committed prefix.
+    if (!state_out) return;
+#endif
+    float* st_out_col = state_out + ((size_t)h * S_v + col) * S_v;
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
         st_out_col[r * lanes_per_col + lane_in_col] = s_shard[r];
@@ -566,8 +570,6 @@ __global__ void k_gdn_recurrence_128_io(
 struct FcReplayLayer {
     float* state;
     float* conv;
-    const float* spec_state;
-    const float* spec_conv;
     const float* raw;
     const float* qkv;
     const float* gate;
@@ -622,29 +624,11 @@ static __global__ void k_strix_replay(
     }
 }
 
-static __global__ void k_strix_commit(const FcReplayLayer* layers, int n_state, int n_conv) {
-    const auto& layer = layers[blockIdx.y];
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_state) {
-        ((float4*)layer.state)[i] = ((const float4*)layer.spec_state)[i];
-    }
-    if (i < n_conv) {
-        ((float4*)layer.conv)[i] = ((const float4*)layer.spec_conv)[i];
-    }
-}
-
 extern "C" int fc_strix_recover(
     const FcReplayLayer* layers, int count, int m, int nk, int nv, int stride, void* stream
 ) {
-    if (m == 0) {
-        const int n_state = nv * 128 * 128 / 4;
-        const int n_conv = (2 * nk + nv) * 128 * 3 / 4;
-        k_strix_commit<<<dim3(n_state / 256, count), 256, 0, (cudaStream_t)stream>>>(
-            layers, n_state, n_conv);
-    } else {
-        k_strix_replay<<<dim3(nv, 8, count), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-            layers, m, nk, nv, stride);
-    }
+    k_strix_replay<<<dim3(nv, 8, count), dim3(32, 4), 0, (cudaStream_t)stream>>>(
+        layers, m, nk, nv, stride);
     return (int)cudaGetLastError();
 }
 #endif

@@ -230,6 +230,19 @@ pub struct VerifyRollbackBufs {
     hyb_graphs: Vec<Option<HybridVerifyGraphSet>>, // len 9 (indices 2..=8)
 }
 
+impl VerifyRollbackBufs {
+    // The native single-user replay reconstructs even a fully accepted
+    // block. A null output suppresses writing a throwaway SSM snapshot.
+    // C2 uses its separate two-slot rollback and always keeps snapshots.
+    fn single_spec_state(&self, layer: usize) -> *mut f32 {
+        #[cfg(strix_halo)]
+        if self.recovery.is_some() {
+            return std::ptr::null_mut();
+        }
+        self.spec_ssm_ptrs[layer].unwrap()
+    }
+}
+
 impl Drop for VerifyRollbackBufs {
     fn drop(&mut self) {
         unsafe {
@@ -2159,7 +2172,7 @@ impl Qwen4Engine {
             cuda_check(unsafe { fc_stream_sync(self.s0.stream) }, "v8 sync s0");
             cuda_check(unsafe { fc_stream_begin_capture(self.s0.stream) }, "v8 beg s0");
             unsafe {
-                // V2C zero-copy: split GDN writes speculative state directly to gdn_snap_s0!
+                // Record GDN inputs for speculative recovery.
                 if let (Some(ref ps), Some(ref pcs)) = (&vb.ple_snap, &self.ple_conv_state) {
                     cuda_check(fc_memcpy_d2d_async(ps.ptr, pcs.ptr, pcs.bytes, self.s0.stream), "v8 snap ple");
                 }
@@ -2182,7 +2195,7 @@ impl Qwen4Engine {
                         qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
                         gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
                         beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
-                        spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                        spec_ssm_out: vb.single_spec_state(il),
                         spec_conv_out: vb.conv_snaps[il].as_ref().unwrap().as_f32_mut(),
                     })
                 } else { None };
@@ -2240,7 +2253,7 @@ impl Qwen4Engine {
                         qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
                         gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
                         beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
-                        spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                        spec_ssm_out: vb.single_spec_state(il),
                         spec_conv_out: vb.conv_snaps[il].as_ref().unwrap().as_f32_mut(),
                     })
                 } else { None };
@@ -2322,7 +2335,7 @@ impl Qwen4Engine {
                     qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
                     gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
                     beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
-                    spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                    spec_ssm_out: vb.single_spec_state(il),
                     spec_conv_out: vb.conv_snaps[il].as_ref().unwrap().as_f32_mut(),
                 })
             } else {
@@ -2818,7 +2831,7 @@ impl Qwen4Engine {
         if snapshot_and_record {
             unsafe {
                 cuda_check(fc_set_device(self.weights.stage0_dev), "snap s0");
-                // V2C zero-copy: split GDN writes spec state directly to gdn_snap_s0
+                // Record GDN inputs for speculative recovery.
                 if let (Some(ref ps), Some(ref pcs)) = (&vb.ple_snap, &self.ple_conv_state) {
                     cuda_check(fc_memcpy_d2d_async(ps.ptr, pcs.ptr, pcs.bytes, self.s0.stream), "snap ple");
                 }
@@ -2850,7 +2863,7 @@ impl Qwen4Engine {
                     qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
                     gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
                     beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
-                    spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                    spec_ssm_out: vb.single_spec_state(il),
                     spec_conv_out: vb.conv_snaps[il].as_ref().unwrap().as_f32_mut(),
                 })
             } else { None };
@@ -2905,7 +2918,7 @@ impl Qwen4Engine {
                     qkv_conv: vb.saved_qkv_conv[il].as_ref().unwrap().as_f32_mut(),
                     gdn_gate: vb.saved_gate[il].as_ref().unwrap().as_f32_mut(),
                     beta: vb.saved_beta[il].as_ref().unwrap().as_f32_mut(),
-                    spec_ssm_out: vb.spec_ssm_ptrs[il].unwrap(),
+                    spec_ssm_out: vb.single_spec_state(il),
                     spec_conv_out: vb.conv_snaps[il].as_ref().unwrap().as_f32_mut(),
                 })
             } else { None };
@@ -3065,7 +3078,7 @@ impl Qwen4Engine {
         if n_commit == block_len {
             #[cfg(strix_halo)]
             if let Some(ref recovery) = vb.recovery {
-                recovery.apply(self, 0); // Copy speculative SSM and convolution state.
+                recovery.apply(self, n_commit);
                 return;
             }
             // All accepted: commit speculative GDN + conv states into main states async!

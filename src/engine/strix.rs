@@ -7,8 +7,6 @@ use super::*;
 struct ReplayLayer {
     state: *mut f32,
     conv: *mut f32,
-    spec_state: *const f32,
-    spec_conv: *const f32,
     raw: *const f32,
     qkv: *const f32,
     gate: *const f32,
@@ -54,8 +52,6 @@ impl Recovery {
                 layers[stage].push(ReplayLayer {
                     state: *ssm_ptr,
                     conv: conv_state.as_f32_mut(),
-                    spec_state: vb.spec_ssm_ptrs[il]?,
-                    spec_conv: vb.conv_snaps[il].as_ref()?.as_f32(),
                     raw: vb.saved_qkv_raw[il].as_ref()?.as_f32(),
                     qkv: vb.saved_qkv_conv[il].as_ref()?.as_f32(),
                     gate: vb.saved_gate[il].as_ref()?.as_f32(),
@@ -75,7 +71,7 @@ impl Recovery {
         if layers.is_empty() {
             return None;
         }
-        // repr(C), eight pointers, no padding.
+        // repr(C), six pointers, no padding.
         let bytes = unsafe {
             std::slice::from_raw_parts(layers.as_ptr().cast(), std::mem::size_of_val(layers))
         };
@@ -150,8 +146,6 @@ mod tests {
             let conv = input(DIM * 3);
             let expected_state = DevBuf::alloc(dev, state.bytes);
             let expected_conv = DevBuf::alloc(dev, conv.bytes);
-            let spec_state = input(NV * 128 * 128);
-            let spec_conv = input(DIM * 3);
             let raw = input(MAX_VERIFY_M * STRIDE);
             let qkv = input(MAX_VERIFY_M * DIM);
             let gate = input(MAX_VERIFY_M * NV);
@@ -159,8 +153,6 @@ mod tests {
             layers.push(ReplayLayer {
                 state: state.as_f32_mut(),
                 conv: conv.as_f32_mut(),
-                spec_state: spec_state.as_f32(),
-                spec_conv: spec_conv.as_f32(),
                 raw: raw.as_f32(),
                 qkv: qkv.as_f32(),
                 gate: gate.as_f32(),
@@ -171,8 +163,6 @@ mod tests {
                 conv,
                 expected_state,
                 expected_conv,
-                spec_state,
-                spec_conv,
                 raw,
                 qkv,
                 gate,
@@ -181,54 +171,68 @@ mod tests {
         }
         let table = Recovery::upload(dev, &layers).unwrap();
         let out = DevBuf::alloc(dev, MAX_VERIFY_M * NV * 128 * 4);
-        // Chain prefixes so the reference includes the previously committed state.
-        for m in (1..MAX_VERIFY_M).chain([0]) {
+        let verify_out = DevBuf::alloc(dev, out.bytes);
+        // Include full commits. Chain prefixes to exercise nonzero incoming state.
+        for m in 1..=MAX_VERIFY_M {
             unsafe {
-                for [state, conv, expected, expected_conv, spec, spec_conv, raw, qkv, gate, beta] in
-                    &data
-                {
-                    let (s, c) = if m == 0 {
-                        (spec, spec_conv)
-                    } else {
-                        (state, conv)
-                    };
+                for [state, conv, expected, expected_conv, raw, qkv, gate, beta] in &data {
                     cuda_check(
-                        fc_memcpy_d2d_async(expected.ptr, s.ptr, s.bytes, stream),
+                        fc_memcpy_d2d_async(expected.ptr, state.ptr, state.bytes, stream),
                         "copy state",
                     );
                     cuda_check(
-                        fc_memcpy_d2d_async(expected_conv.ptr, c.ptr, c.bytes, stream),
+                        fc_memcpy_d2d_async(expected_conv.ptr, conv.ptr, conv.bytes, stream),
                         "copy conv",
                     );
-                    if m > 0 {
-                        cuda_check(
-                            fc_conv_state_advance(
-                                expected_conv.as_f32_mut(),
-                                raw.as_f32(),
-                                m as _,
-                                DIM as _,
-                                3,
-                                STRIDE as _,
-                                stream,
-                            ),
-                            "advance conv",
-                        );
-                        cuda_check(
-                            fc_gdn_recurrence(
-                                qkv.as_f32(),
-                                gate.as_f32(),
-                                beta.as_f32(),
-                                expected.as_f32_mut(),
-                                out.as_f32_mut(),
-                                m as _,
-                                NK as _,
-                                NV as _,
-                                128,
-                                stream,
-                            ),
-                            "replay state",
-                        );
-                    }
+                    cuda_check(
+                        fc_conv_state_advance(
+                            expected_conv.as_f32_mut(),
+                            raw.as_f32(),
+                            m as _,
+                            DIM as _,
+                            3,
+                            STRIDE as _,
+                            stream,
+                        ),
+                        "advance conv",
+                    );
+                    cuda_check(
+                        fc_gdn_recurrence(
+                            qkv.as_f32(),
+                            gate.as_f32(),
+                            beta.as_f32(),
+                            expected.as_f32_mut(),
+                            out.as_f32_mut(),
+                            m as _,
+                            NK as _,
+                            NV as _,
+                            128,
+                            stream,
+                        ),
+                        "reference state",
+                    );
+                    cuda_check(
+                        fc_gdn_recurrence_split(
+                            qkv.as_f32(),
+                            gate.as_f32(),
+                            beta.as_f32(),
+                            state.as_f32(),
+                            std::ptr::null_mut(),
+                            verify_out.as_f32_mut(),
+                            m as _,
+                            NK as _,
+                            NV as _,
+                            128,
+                            stream,
+                        ),
+                        "read-only verification",
+                    );
+                    cuda_check(fc_stream_sync(stream), "check verifier");
+                    let n = m * NV * 128;
+                    assert!(
+                        read(&verify_out)[..n] == read(&out)[..n],
+                        "GDN output m={m}"
+                    );
                 }
                 cuda_check(
                     fc_strix_recover(
