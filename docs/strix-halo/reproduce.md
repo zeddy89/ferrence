@@ -485,6 +485,25 @@ STRIX_MODEL="$Q5" STRIX_FULL_TAPS=1 STRIX_LONG_REPLAY=1 STRIX_TRACE="$out/long-s
 cmp "$out/long-perf.ref" "$out/long-strict.ref"
 ```
 
+### Original kernels in router order
+
+The two ordered controls above use the new prefill implementation. For an independent check use the original WMMA down projection and the original atomic additions. The [test patch](../../scripts/strix_order_reference.patch) runs a separate pass for each router slot. It assumes distinct top-eight expert IDs. The model has 256 experts, and the baseline reserves 512 buckets. The other 256 buckets have no rows. It deliberately computes the projection eight times. Apply it to a fresh test build only.
+
+```bash
+dest="$out/serial.src"
+mkdir "$dest"
+git archive 3f36fa9 | tar -xf - -C "$dest"
+(cd "$dest" && patch -p1 -F0) < scripts/strix_order_reference.patch
+git show ed68c0b:src/strix_replay.rs | sed 's/!df.needs_prefill_taps(remaining)/false/' > "$dest/src/strix_replay.rs"
+printf '\n#[cfg(test)]\nmod strix_replay;\n' >> "$dest/src/main.rs"
+for quant in Q4 Q5 Q8
+do
+    STRIX_MODEL="${!quant}" STRIX_FULL_TAPS=1 STRIX_TRACE="$out/$quant-serial.ref" \
+        run_test serial strix_replay::replay_logits
+    cmp "$out/$quant-perf.ref" "$out/$quant-serial.ref"
+done
+```
+
 ### Prompt batch size
 
 The built-in prompt test uses a fixed repeating token sequence, a 256-token warm-up and three measurements with a state reset before each. These are synthetic target prefill numbers. Compare them with HTTP prefill separately.
