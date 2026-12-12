@@ -78,6 +78,21 @@ Clocks used the host's existing high performance preset. The maximum reported cl
 | Q8 AB | 322 | 2,596 / 2,900 / 2,900 | 66 / 82 | 91.1 / 129.4 |
 | Q8 BA | 306 | 2,590 / 2,900 / 2,900 | 68 / 83 | 92.1 / 129.6 |
 
+### Memory during requests
+
+This subset starts immediately after each warm-up and ends when the measured replies finish. The [telemetry sampler](../../../scripts/strix_telemetry.py) counts completed rows in each paired JSONL. For a session with N records including warm-up and offset B in the file, keep samples with B < rows < B + N. This gives one sample per second to within the time spent reading sysfs. Every retained sample reported 100% GPU busy. The APU still ran at different frequencies across workloads and builds.
+
+| Run | Samples | Peak GTT GiB | Mean MHz | Mean reported W | Estimated kJ |
+|---|---:|---:|---:|---:|---:|
+| Q4 | 238 → 201 | 25.611 → 25.645 | 2,854 → 2,841 | 102.8 → 104.6 | 24.46 → 21.04 |
+| Q5 | 255 → 205 | 27.641 → 27.673 | 2,881 → 2,849 | 100.0 → 103.0 | 25.59 → 21.10 |
+| Q8 | 267 → 222 | 37.900 → 37.930 | 2,874 → 2,855 | 97.6 → 99.4 | 26.16 → 22.17 |
+| Million-token Q5 | 2,089 → 966 | 31.250 → 31.351 | 2,720 → 2,462 | 97.1 → 97.2 | 203.31 → 94.09 |
+
+`mem_info_gtt_used` is the device-wide GTT reading. Peak `mem_info_vram_used` was 1.896 GiB on both builds and 1.909 GiB during the million-token runs. Neither counter measures the whole model's memory footprint. In particular, file-backed embedding pages and the host KV allocation also use system memory.
+
+To estimate energy, multiply each session's mean `power1_average` reading in watts by its total measured HTTP seconds, then sum across sessions. The candidate drew slightly more reported power during the primary measurements and finished sooner. These estimates cover that sensor during the requests. They exclude startup, omit the rest of the system's power draw and have no external power-meter validation.
+
 ## Sensitivity to the type of response
 
 The first subset removes all three edit tasks. The second keeps only identical answers on the live servers. It tends to select shorter or more predictable answers. Neither subset replaces fixed-token replay. The final column reports how many responses match under the full workload.
@@ -136,6 +151,19 @@ Each row is a separate master → candidate comparison with one repetition. [Com
 - With graphs disabled, the Q5 build at `d293e94` used a different drafter path. For conversation the eager run needed 137 verification rounds while both graphed INT8 KV controls took 132. For the 17K case the candidate returned the same text in 130 rounds across all three runs, but used slightly different widths. The target-only graph comparison in the numerical tests keeps the drafter graph enabled.
 - The sampling check used temperature 0.6 for Python and zero for the loop fix, invoice and direct conversation. On the sampled portion alone, decode rose from 91.88 to 98.89 tok/s for 256-token outputs. This tests execution through the sampler. It provides no evidence of a change in the distribution of generated text.
 
+### Isolating the long QSA tile change
+
+The [506,597-token Q5 comparison](cap40long.jsonl) starts at `b997c63` with all production changes except the new score tile sizes in `d293e94`. It uses batch 1,536, capacity 524,288, static timings, automatic width and the default spill threshold of 262,144. [Commands](../reproduce.md#additional-controls).
+
+| Measurement | Before tile change | After | Change |
+|---|---:|---:|---:|
+| Prefill tok/s | 1,275.89 | 1,296.92 | +1.65% |
+| Prompt seconds | 397.05 | 390.61 | −6.44 s |
+| Decode tok/s | 80.82 | 80.83 | +0.01% |
+| Total seconds | 400.40 | 393.96 | −6.44 s |
+
+This single pair produced identical replies, including the requested key. Both sides used 99 rounds, including two copies, and accepted 51.15% of drafts. All seven verification width counts matched. Neither had major page faults. The measured mean GPU clock during the request was 2,518 → 2,473 MHz. This isolates the final tile change, which applies only to the later part of a long prompt. The much larger million-token gain compares the full set of optimizations against master.
+
 ### Wider copy verification on Q5
 
 Compare the same binary with [eight rows](wp8.jsonl) and [up to sixteen](wp16.jsonl). The [six requests](../reproduce.md#additional-controls) use a 512-token cap and static timings. They ran once in each mode, eight first. The engine selected 16 only after fully accepting a previous copy and finding a strong prompt match. The count is total rounds minus the sum of the M=2 through M=8 histogram.
@@ -150,6 +178,21 @@ Compare the same binary with [eight rows](wp8.jsonl) and [up to sixteen](wp16.js
 | Inventory | 64.54 → 64.52 | 1.93 → 1.93 | 0 | Yes |
 
 The three edits pooled at 178.32 → 206.76 tok/s. All six requests pooled at 99.38 → 102.64 tok/s and took 38.98 → 38.06 seconds. Both struct revisions had all 24 corrected lines and started repeating the list. The fraction of repeated eight-word sequences rose from 21.3% to 31.8%. Keep this mode opt-in. The two controlled single sessions do not establish a general advantage.
+
+### Alternate HIP runtime
+
+The host already had a separate libhrx installation with library file `libamdhip64.so.7.9999.0` and SHA-256 `b242c47e72abe89ffa207a49944c9f4993d5633d1b0493e3be0a3b66b6136cc0`. The [alternate run](althrx.jsonl) selected it for that process only. The [stock control](wp8.jsonl) used the same candidate binary with eight-row copy verification, static timings and a warm embedding mapping. Both ran the six tasks in the table above. [Reproduction](../reproduce.md#optional-runtime-comparison).
+
+| Candidate on Q5 | Stock ROCm | libhrx |
+|---|---:|---:|
+| Pooled decode tok/s | 99.38 | 104.02 |
+| Long prefill tok/s | 1,477.8 | 1,465.8 |
+| Total HTTP seconds | 38.98 | 37.90 |
+| Mean reported W during requests | 105.7 | 112.9 |
+
+Decode improved 4.7% with the alternate runtime. All six answers matched exactly, including round counts and verification width histograms. The independent 498-row replay produced the [same Q5 SHA-256](../quality.md#ordered-replay-hashes). This is one pair of sessions at different times. The extra reported power, short test and slightly slower long prefill make this worth retesting before changing the runtime.
+
+Comparing **master to the candidate within libhrx** gave 98.97 → 104.02 decode tok/s and 907.09 → 1,465.82 long prefill tok/s. One of six answers matched. Long decode alone fell from 90.91 to 67.55 tok/s with different text. Keep those numbers separate from the same-binary comparison.
 
 ### Longer answers on Q5
 
