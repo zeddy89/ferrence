@@ -1200,4 +1200,4 @@ int fc_dflash_gqa_attn_dmeta_q8_1(const float* q, const void* kc, const void* vc
     return (int)cudaGetLastError();
 }
 
-} // extern "C" 
+} // extern "C"

@@ -1788,4 +1788,4 @@ int fc_attn_gqa_causal_gated_dpos_m_q8_1_kvq8(
 }
 
 
-} // extern "C" 
+} // extern "C"

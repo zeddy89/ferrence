@@ -4054,4 +4054,4 @@ int fc_gemv_q8_1_triple(
     return fc_gemv_q8_1(W2, dt2, qx_ptr, x_fb, y2, M, N2, K, stream);
 }
 
-} // extern "C"  
+} // extern "C"

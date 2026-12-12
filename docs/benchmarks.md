@@ -1,5 +1,7 @@
 # Benchmarks & Operating Regimes
 
+The [single-user CUDA TP2 measurements](../tp2/benchmarks/README.md) cover Qwen4-35B-A3B NVFP4 on an RTX 5080 and RTX 4080. They include cold prefill, decode, prefix reuse and forced KV spill tests against the previous TP2 build.
+
 All numbers below are measured on real hardware with **DFlash2 speculative decoding ON** and **Q8_0 KV cache (`--kv-quant q8`)** unless noted otherwise.
 
 > **Benchmark methodology note:** For strict kernel-only A/B comparisons without speculative acceptance drift, use the deterministic teacher-forced graphed verify harness (`--bench-replay --replay-ctx 512|4096`). For fixed-M live HTTP runs without suffix copy-draft overrides, pass `FERRENCE_NO_COPY_DRAFT=1`.

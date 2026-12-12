@@ -560,4 +560,3 @@ int fc_host_unregister(void* ptr);
 #ifdef __cplusplus
 }
 #endif
-
