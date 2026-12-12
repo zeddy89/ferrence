@@ -5,6 +5,7 @@ mod dflash;
 mod draft_tree;
 mod draft_policy;
 mod engine;
+mod expert_activity;
 mod ffi;
 mod gguf;
 mod kv_snapshot;

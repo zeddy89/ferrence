@@ -12,6 +12,33 @@ use anyhow::{bail, Result};
 use std::os::raw::{c_int, c_void};
 use std::rc::Rc;
 
+impl RunEngine<'_> {
+    /// Called by the worker only after a successful, synchronized decode.
+    /// The two ranks use the same expert IDs. One compact rank-0 copy at
+    /// most every 50 ms covers all layers and all active batch slots.
+    pub fn sample_router(&mut self, width: usize) -> Option<Vec<i32>> {
+        let Self::Tp2(tp) = self else { return None };
+        let now = std::time::Instant::now();
+        if !(1..=8).contains(&width)
+            || tp.last_router_sample.is_some_and(|t| now.duration_since(t).as_millis() < 50)
+        {
+            return None;
+        }
+        tp.last_router_sample = Some(now);
+        let s = &tp.ranks[0];
+        let count = tp.hp.n_layer * width * tp.hp.n_expert_used;
+        let mut ids = vec![0i32; count];
+        unsafe {
+            if fc_set_device(s.dev) != 0
+                || fc_memcpy_d2h(ids.as_mut_ptr().cast(), s.expert_ids.ptr, count * 4) != 0
+            {
+                return None;
+            }
+        }
+        Some(ids)
+    }
+}
+
 struct RankScratch {
     dev: c_int,
     stream: *mut c_void,
@@ -123,7 +150,9 @@ impl RankScratch {
             ple_gated: a.clone(),
             ple_normed: f(m * hc_dim),
             router_logits: f(m * hp.n_expert),
-            expert_ids: f(m * hp.n_expert_used),
+            // Retain per-layer router IDs for a sampled decode step.
+            // Larger prefill chunks still reuse a single scratch region.
+            expert_ids: f(m.max(8 * hp.n_layer) * hp.n_expert_used),
             expert_wts: f(m * hp.n_expert_used),
             moe_h: a.clone(),
             shexp_h: f(m * hp_loc.n_ff_shexp),
@@ -337,6 +366,7 @@ pub struct Tp2Engine<'a> {
     pub kv_q8: bool,
     pub verify: Option<TpVerifyBufs>,
     multi_slot: Option<MultiSlotState>,
+    last_router_sample: Option<std::time::Instant>,
 }
 
 impl<'a> Drop for Tp2Engine<'a> {
@@ -554,6 +584,7 @@ impl<'a> Tp2Engine<'a> {
             kv_q8,
             verify: None,
             multi_slot: None,
+            last_router_sample: None,
         };
         let clamped_slots = max_slots.clamp(1, 8);
         if clamped_slots > 1 {
@@ -935,6 +966,7 @@ impl<'a> Tp2Engine<'a> {
         lw: &LayerWeights,
         m: c_int,
         skip_pre_combine: bool,
+        layer: usize,
     ) {
         let embd = hp.n_embd as c_int;
         let hc = hp.hc as c_int;
@@ -975,9 +1007,13 @@ impl<'a> Tp2Engine<'a> {
         );
 
         unsafe {
+            // Decode graphs have a fixed width. Let the router write its
+            // usual outputs back-to-back, with no extra per-layer kernel.
+            let offset = if m <= 8 { layer * m as usize * hp.n_expert_used } else { 0 };
+            let ids = s.expert_ids.as_i32_mut().add(offset);
             if m >= 16 {
                 cuda_check(fc_blas_gemm(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "tp blas_router");
-                cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "tp router_topk");
+                cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), ids, s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "tp router_topk");
                 cuda_check(fc_blas_dense_gate_up_swiglu(
                     lw.ffn_gate_shexp.ptr(), lw.ffn_gate_shexp.dt(),
                     lw.ffn_up_shexp.ptr(), lw.ffn_up_shexp.dt(),
@@ -988,12 +1024,12 @@ impl<'a> Tp2Engine<'a> {
                 cuda_check(fc_moe_gate_up_swiglu_q8_1(
                     lw.ffn_gate_exps.ptr(), lw.ffn_gate_exps.dt(),
                     lw.ffn_up_exps.ptr(), lw.ffn_up_exps.dt(),
-                    std::ptr::null(), s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(), std::ptr::null_mut(),
+                    std::ptr::null(), s.cur.as_f32(), ids, s.moe_h.as_f32_mut(), std::ptr::null_mut(),
                     m, top_k, inter, embd, s.stream,
                 ), "tp pf_moe_gu");
                 cuda_check(fc_moe_down_combine_q8_1(
                     lw.ffn_down_exps.ptr(), lw.ffn_down_exps.dt(),
-                    std::ptr::null(), s.moe_h.as_f32(), s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                    std::ptr::null(), s.moe_h.as_f32(), ids, s.expert_wts.as_f32(),
                     s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
                     s.shexp_scalar.as_f32_mut(), s.block_out.as_f32_mut(),
                     m, top_k, embd, inter, embd, s.stream,
@@ -1001,11 +1037,11 @@ impl<'a> Tp2Engine<'a> {
             } else {
                 cuda_check(fc_gemv(lw.ffn_gate_inp.ptr(), lw.ffn_gate_inp.dt(), s.cur.as_f32(), s.router_logits.as_f32_mut(), m, n_exp, embd, s.stream), "tp router");
                 cuda_check(fc_quantize_q8_1(s.cur.as_f32(), s.qx_cur.ptr, m, embd, s.stream), "tp q_cur_moe");
-                cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), s.expert_ids.as_i32_mut(), s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "tp router_topk");
+                cuda_check(fc_moe_router_topk(s.router_logits.as_f32(), ids, s.expert_wts.as_f32_mut(), m, n_exp, top_k, s.stream), "tp router_topk");
                 cuda_check(fc_moe_gate_up_swiglu_q8_1(
                     lw.ffn_gate_exps.ptr(), lw.ffn_gate_exps.dt(),
                     lw.ffn_up_exps.ptr(), lw.ffn_up_exps.dt(),
-                    s.qx_cur.ptr, s.cur.as_f32(), s.expert_ids.as_i32(), s.moe_h.as_f32_mut(), s.qh_moe.ptr,
+                    s.qx_cur.ptr, s.cur.as_f32(), ids, s.moe_h.as_f32_mut(), s.qh_moe.ptr,
                     m, top_k, inter, embd, s.stream,
                 ), "tp moe_gu");
                 cuda_check(fc_dense_gate_up_swiglu_q8_1(
@@ -1017,7 +1053,7 @@ impl<'a> Tp2Engine<'a> {
                 cuda_check(fc_gemv(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "tp shexp_dn");
                 cuda_check(fc_moe_down_combine_q8_1(
                     lw.ffn_down_exps.ptr(), lw.ffn_down_exps.dt(),
-                    s.qh_moe.ptr, s.moe_h.as_f32(), s.expert_ids.as_i32(), s.expert_wts.as_f32(),
+                    s.qh_moe.ptr, s.moe_h.as_f32(), ids, s.expert_wts.as_f32(),
                     s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
                     s.shexp_scalar.as_f32_mut(), s.block_out.as_f32_mut(),
                     m, top_k, embd, inter, embd, s.stream,
@@ -1104,7 +1140,7 @@ impl<'a> Tp2Engine<'a> {
                         rank as c_int, (2 * il) as c_int, 1, embd, hc, self.hp.rms_eps, bf16_w, &self.comm, s.stream,
                     ), "tp far mix");
                 }
-                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], 1, true);
+                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], 1, true, il);
                 let next_w = if il + 1 < self.hp.n_layer && self.hp.ple_layer != Some(il + 1) {
                     self.weights.layers[rank][il + 1].hc_attn_norm.f32_ptr()
                 } else if il + 1 == self.hp.n_layer {
@@ -1276,7 +1312,7 @@ impl<'a> Tp2Engine<'a> {
             for rank in 0..2 {
                 cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp lmoe dev");
                 let s = &self.ranks[rank];
-                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, use_p2p_kernel);
+                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, use_p2p_kernel, il);
                 if use_p2p_kernel {
                     unsafe {
                         cuda_check(fc_tp_allreduce_hc_combine_norm_f16(
@@ -1572,7 +1608,7 @@ impl<'a> Tp2Engine<'a> {
                             rank as c_int, (2 * il) as c_int, m_i, embd, hc, self.hp.rms_eps, bf16_w, &self.comm, s.stream,
                         ), "tp vcap far mix");
                     }
-                    Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, true);
+                    Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, true, il);
                     let next_w = if il + 1 < self.hp.n_layer && self.hp.ple_layer != Some(il + 1) {
                         self.weights.layers[rank][il + 1].hc_attn_norm.f32_ptr()
                     } else if il + 1 == self.hp.n_layer {
@@ -1811,7 +1847,7 @@ impl<'a> Tp2Engine<'a> {
             for rank in 0..2 {
                 cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp df mdev");
                 let s = &self.ranks[rank];
-                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, use_p2p_kernel);
+                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, use_p2p_kernel, il);
                 if use_p2p_kernel {
                     unsafe {
                         cuda_check(fc_tp_allreduce_hc_combine_norm_f16(
@@ -2711,7 +2747,7 @@ impl<'a> Tp2Engine<'a> {
                 for rank in 0..2 {
                     cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "ms pf lmoe dev");
                     let s = &self.ranks[rank];
-                    Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, use_p2p_kernel);
+                    Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, use_p2p_kernel, il);
                     if use_p2p_kernel {
                         unsafe {
                             cuda_check(fc_tp_allreduce_hc_combine_norm_f16(
@@ -2878,7 +2914,7 @@ impl<'a> Tp2Engine<'a> {
                 } else {
                     std::ptr::null()
                 };
-                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, true);
+                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, true, il);
                 unsafe {
                     cuda_check(fc_tp_allreduce_hc_combine_norm_f16(
                         s.block_out.as_f32(), s.res_hc.as_f32_mut(), s.inject.as_f32(),
@@ -3061,7 +3097,7 @@ impl<'a> Tp2Engine<'a> {
             for rank in 0..2 {
                 cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "ms lmoe dev");
                 let s = &self.ranks[rank];
-                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, true);
+                Self::run_layer_moe(s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], m_i, true, il);
                 unsafe {
                     cuda_check(fc_tp_allreduce_hc_combine_norm_f16(
                         s.block_out.as_f32(), s.res_hc.as_f32_mut(), s.inject.as_f32(),
