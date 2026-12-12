@@ -157,6 +157,20 @@ All **30 ordered comparisons** and their three warm-ups matched on reply, length
 
 Run `python3 scripts/compare_strix.py --details --baseline ordered docs/strix-halo/results/{fixed-q4,fixed,fixed-q8}.jsonl` in Bash to check the three ordered comparisons together.
 
+### Short prompts against unmodified master
+
+The four raw prompts are 6, 9, 11 and 7 tokens long. They ask for continuations of Python, SQL, a gardening conversation and a story. All stay below the 16-row grouped prefill threshold. Each was repeated twice with M fixed at eight, copy drafting disabled and a 320-token cap. Each model ran master first. This control compares the original release directly with the optimized one.
+
+| Master comparison | Measured matches | Decode tok/s | Change | Median prompt ms | Wall s |
+|---|---:|---:|---:|---:|---:|
+| [Q4](short-q4.jsonl) | 8/8 | 58.09 → 59.51 | +2.4% | 34.6 → 35.2 | 26.05 → 25.44 |
+| [Q5](short-q5.jsonl) | 8/8 | 66.03 → 67.05 | +1.6% | 35.2 → 36.0 | 29.71 → 29.27 |
+| [Q8](short-q8.jsonl) | 8/8 | 64.44 → 65.36 | +1.4% | 41.4 → 42.3 | 30.49 → 30.08 |
+
+Every measured pair had identical text, output count, termination, width histogram and committed-token count. Each build produced 5,404 completion tokens in 2,362 verification rounds. There were no major faults. Decode improved in all 24 comparisons. Prompt processing cost an extra 0.6–0.9 ms at the median. The 1,121-token warm-up *does* use grouped prefill and differed on Q8. It agreed on Q4 and Q5.
+
+Use `python3 scripts/compare_strix.py --details --allow-drift docs/strix-halo/results/short-q*.jsonl` to see the exact counts for each task and the overall count with warm-ups included.
+
 ### Other Q5 settings
 
 Each row is a separate master → candidate comparison with one repetition. [Commands](../reproduce.md#additional-controls). Except for the sampling check, the suite consists of Python, conversation, a file edit and the same 17,129-token inventory. Use a static timing table with automatic width and a limit of 256 output tokens. Autoregressive decoding omits DFlash2 and uses a 160-token limit. Prefix caching adds three requests. Different output lengths, acceptance and text make these single comparisons sensitive to the prompt.
