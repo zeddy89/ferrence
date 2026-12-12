@@ -1219,7 +1219,7 @@ static __global__ void __launch_bounds__(256) k_moe_down_nvfp4_grouped_k256(
     __shared__ uint8_t s_toks[8];
     __shared__ uint8_t s_slots[8];
     __shared__ float s_wts[8];
-    __shared__ float s_hsc[8];
+    __shared__ float s_hsc[8][16];
     __shared__ __align__(16) __half2 s_h[8][128]; // 4 KiB pair-packed (lo, hi)
 
     const int wid = threadIdx.y;
@@ -1236,7 +1236,6 @@ static __global__ void __launch_bounds__(256) k_moe_down_nvfp4_grouped_k256(
         s_toks[tid]  = t;
         s_slots[tid] = sl;
         s_wts[tid]   = (tid < meta->count[u_idx]) ? expert_weights[(size_t)t * top_k + sl] : 0.0f;
-        s_hsc[tid]   = 1.0f;
     }
     __syncthreads();
 
@@ -1310,11 +1309,12 @@ static __global__ void __launch_bounds__(256) k_moe_down_nvfp4_grouped_k256(
         const float4 vhi = *reinterpret_cast<const float4*>(hp + lo_off + 8);
         float amax = fmaxf(fmaxf(fmaxf(fabsf(vlo.x), fabsf(vlo.y)), fmaxf(fabsf(vlo.z), fabsf(vlo.w))),
                            fmaxf(fmaxf(fabsf(vhi.x), fabsf(vhi.y)), fmaxf(fabsf(vhi.z), fabsf(vhi.w))));
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        // Match the singleton kernel's contiguous 16-element scaling.
+        // Sharing an expert with a later row must not change this token.
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         const float hsc = (amax > 2048.0f) ? (amax * (1.0f / 2048.0f)) : 1.0f;
         const float ihsc = (amax > 2048.0f) ? (2048.0f / amax) : 1.0f;
-        if (lane == 0) s_hsc[wid] = hsc;
+        if (j_base4 == 0) s_hsc[wid][sb] = hsc;
         const int dst = sb * 8 + j_base4;
         s_h[wid][dst + 0] = __floats2half2_rn(vlo.x * ihsc, vhi.x * ihsc);
         s_h[wid][dst + 1] = __floats2half2_rn(vlo.y * ihsc, vhi.y * ihsc);
@@ -1348,7 +1348,8 @@ static __global__ void __launch_bounds__(256) k_moe_down_nvfp4_grouped_k256(
             acc = __hfma2(wh[6], xh1[2], acc);
             acc = __hfma2(wh[7], xh1[3], acc);
             const float2 af = __half22float2(acc);
-            const float val = fc_halfwarp_sum((af.x + af.y) * dd) * s_down * s_wts[i] * s_hsc[i];
+            const float scale = dd * s_hsc[i][sub_lane];
+            const float val = fc_halfwarp_sum((af.x + af.y) * scale) * (s_down * s_wts[i]);
             if (sub_lane == 0) {
                 tmp_out[((size_t)s_toks[i] * top_k + s_slots[i]) * N + j] = val;
             }

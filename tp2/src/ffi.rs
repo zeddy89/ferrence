@@ -23,6 +23,31 @@ impl FerrenceDeviceInfo {
 }
 
 extern "C" {
+    pub fn fc_dflash2_tree_scores(
+        prev: *const c_void, next: *const c_void, gate: *const f32,
+        ids: *const i32, unary: *const f32, meta: *const i32, scores: *mut f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_ple(
+        res: *mut f32, gated: *const f32, normed: *const f32, weights: *const c_void,
+        state: *const f32, meta: *const i32, m: c_int, dim: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_conv(
+        x: *const f32, w: *const f32, state: *const f32, out: *mut f32,
+        meta: *const i32, m: c_int, dim: c_int, stride: c_int, nk: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_recurrence(
+        qkv: *const f32, gate: *const f32, beta: *const f32, state: *const f32,
+        out: *mut f32, meta: *const i32, m: c_int, nk: c_int, nv: c_int, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_attention(
+        q_full: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32,
+        q: *mut f32, gate: *mut f32, kc: *mut c_void, vc: *mut c_void, out: *mut c_void,
+        meta: *const i32, m: c_int, heads: c_int, kv_heads: c_int,
+        rope_dim: c_int, base: f32, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+    pub fn fc_tree_compact(
+        buffers: *const c_void, count: c_int, start: c_int, path: u32, stream: *mut c_void,
+    ) -> c_int;
     pub fn fc_device_count() -> c_int;
     pub fn fc_device_info(dev: c_int, out: *mut FerrenceDeviceInfo) -> c_int;
     pub fn fc_set_device(dev: c_int) -> c_int;

@@ -1,0 +1,145 @@
+//! Offline integration test. Run only on two idle CUDA GPUs with the TP2 model.
+//! Set FERRENCE_KV_VRAM_CTX=128 to exercise host spill during compaction.
+use crate::basalt_file::ModelSource;
+use crate::draft_tree::DraftTree;
+use crate::ffi::{fc_memcpy_d2h, fc_set_device, fc_stream_sync};
+use crate::tp_engine::Tp2Engine;
+use std::path::Path;
+
+const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
+
+fn prefill(eng: &mut Tp2Engine<'_>, prefix: &[i32]) {
+    eng.reset();
+    for chunk in prefix.chunks(512) {
+        eng.forward_dflash_step(chunk, false, false).unwrap();
+    }
+}
+
+fn exercise(
+    eng: &mut Tp2Engine<'_>,
+    prefix: &[i32],
+    tree: &DraftTree,
+    visit: &[usize],
+    linear: bool,
+) -> [Vec<f32>; 3] {
+    prefill(eng, prefix);
+    let selected: Vec<_> = visit.iter().map(|&r| tree.tokens[r]).collect();
+    let logits;
+    if linear {
+        let mut block = selected.clone();
+        // For paths with at least two rows this also checks the fast commit
+        // path against compaction and replay of a wider speculative block.
+        block.resize(selected.len().max(2), 666);
+        eng.forward_dflash_step(&block, true, true).unwrap();
+        logits = eng.read_verify_logits_row(selected.len() - 1);
+        eng.rollback_verify(block.len(), selected.len());
+    } else {
+        eng.forward_tree(tree).unwrap();
+        logits = eng.read_verify_logits_row(*visit.last().unwrap());
+        eng.commit_tree(tree, visit);
+    }
+    assert_eq!(eng.history_tokens(), [prefix, &selected].concat());
+    assert_eq!(eng.pos, eng.history_tokens().len());
+    let mut features = vec![0f32; selected.len() * TAPS.len() * eng.hp.n_embd];
+    unsafe {
+        assert_eq!(fc_set_device(eng.stage1_dev()), 0);
+        assert_eq!(fc_stream_sync(eng.stage1_stream()), 0);
+        assert_eq!(
+            fc_memcpy_d2h(
+                features.as_mut_ptr().cast(),
+                eng.target_features_ptr().cast(),
+                features.len() * 4
+            ),
+            0
+        );
+    }
+    eng.forward_dflash_step(&[29, 417, 99, 812], true, true)
+        .unwrap();
+    let follow = eng.read_verify_logits_row(3);
+    eng.rollback_verify(4, 4);
+    [logits, features, follow]
+}
+
+#[test]
+#[ignore = "needs two idle CUDA GPUs and FERRENCE_TEST_MODEL"]
+fn tree_gpu_sibling_isolation() {
+    let model_path = std::env::var("FERRENCE_TEST_MODEL").unwrap();
+    let model = ModelSource::open(Path::new(&model_path), None).unwrap();
+    let hp = model.hparams().unwrap();
+    let mut eng = Tp2Engine::new(&model, hp, 8192, 512, true, true, true, true, 1).unwrap();
+    eng.enable_dflash_verify(TAPS.to_vec());
+    eng.enable_tree_verify();
+    for prefix_len in [23, 53, 125, 188, 247, 323] {
+        let prefix: Vec<i32> = (0..prefix_len).map(|i| (i * 2237 + 41) % 43000).collect();
+        let mut reference = Vec::new();
+        for width in (2..=8).rev() {
+            prefill(&mut eng, &prefix);
+            let tokens = [121, 322, 8014, 33, 246, 191, 266, 3700];
+            eng.forward_dflash_step(&tokens[..width], true, true)
+                .unwrap();
+            let v = eng.read_verify_logits_row(0);
+            assert!(v.iter().all(|x| x.is_finite()));
+            if reference.is_empty() {
+                reference = v;
+            } else {
+                assert!(
+                    v == reference,
+                    "anchor changed at prefix={prefix_len} width={width}"
+                );
+            }
+            eng.rollback_verify(width, 1);
+        }
+    }
+    // Cover both sides of split boundaries, including a non-contiguous
+    // gather from spill to VRAM and overlapping attention tiles.
+    let mut checked = 0;
+    for (prefix_len, len, paths) in [
+        (23, 4, [1, 3, 5, 13, 19, 45, 65, 173]),
+        (31, 5, [1, 3, 5, 13, 19, 45, 65, 173]),
+        (123, 6, [1, 3, 5, 13, 19, 45, 65, 173]),
+        (129, 7, [1, 3, 5, 13, 19, 45, 65, 173]),
+        (326, 8, [1, 3, 5, 13, 19, 45, 65, 173]),
+        (126, 8, [1, 3, 5, 9, 17, 33, 65, 129]),
+        (125, 8, [1, 3, 5, 13, 29, 61, 125, 253]),
+        (2239, 8, [1, 3, 5, 13, 19, 45, 65, 173]),
+        (4509, 8, [1, 3, 5, 13, 29, 61, 125, 253]),
+    ] {
+        let prefix: Vec<i32> = (0..prefix_len).map(|i| (i * 2371 + 321) % 45000).collect();
+        let tree = DraftTree {
+            len,
+            tokens: [122, 382, 8888, 105, 202, 5678, 901, 5],
+            paths,
+        };
+        for node in 0..len {
+            if prefix_len > 512 && node != len - 1 {
+                continue;
+            }
+            let visit: Vec<_> = (0..len)
+                .filter(|r| tree.paths[node] & (1 << r) != 0)
+                .collect();
+            let mut changed = tree.clone();
+            for i in 0..len {
+                if !visit.contains(&i) {
+                    changed.tokens[i] += 16537;
+                }
+            }
+            let a = exercise(&mut eng, &prefix, &tree, &visit, false);
+            let b = exercise(&mut eng, &prefix, &changed, &visit, false);
+            let c = exercise(&mut eng, &prefix, &tree, &visit, true);
+            for (i, what) in ["logits", "draft features", "subsequent logits"]
+                .iter()
+                .enumerate()
+            {
+                let id = format!("prefix={prefix_len} len={len} node={node} {what}");
+                assert!(a[i].iter().all(|v| v.is_finite()), "non-finite {id}");
+                assert!(a[i] == b[i], "sibling leak at {id}");
+                assert!(a[i] == c[i], "linear path mismatch at {id}");
+            }
+            checked += 1;
+        }
+    }
+    println!(
+        "Checked {checked} paths with KV VRAM capacity {}",
+        eng.vram_ctx
+    );
+}

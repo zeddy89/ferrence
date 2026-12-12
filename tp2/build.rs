@@ -14,6 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/attn_flash.cuh");
     println!("cargo:rerun-if-changed=cuda/attn_wmma.cuh");
     println!("cargo:rerun-if-changed=cuda/dflash_attn_flash.cuh");
+    println!("cargo:rerun-if-changed=cuda/dflash_tree.cuh");
+    println!("cargo:rerun-if-changed=cuda/tree_verify.cuh");
     println!("cargo:rerun-if-changed=cuda/topk_sample.cuh");
 
     if use_hip {

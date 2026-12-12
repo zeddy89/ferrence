@@ -2,6 +2,7 @@ mod basalt_file;
 mod cache;
 mod copy_draft;
 mod dflash;
+mod draft_tree;
 mod draft_policy;
 mod engine;
 mod ffi;
@@ -182,6 +183,13 @@ fn main() -> Result<()> {
             let mut df = dflash::DFlash2Drafter::load_auto(df_path, &gguf, eng.stage1_dev(), args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
             eng.enable_dflash_verify(df.target_layers.clone());
             if !args.no_graphs {
+                if args.verify_m == "auto" && std::env::var("FERRENCE_DFLASH_TREE").as_deref() == Ok("1") {
+                    if let RunEngine::Tp2(tp) = &mut eng {
+                        if tp.can_verify_tree() && df.enable_tree_scores() {
+                            tp.enable_tree_verify();
+                        }
+                    }
+                }
                 let (lm_ptr, lm_dt) = eng.lm_head_info();
                 df.capture_draft_graph(lm_ptr, lm_dt, eng.stage1_stream());
             }
@@ -482,3 +490,9 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tree_gpu_test;
+
+#[cfg(test)]
+mod quality_gpu_test;

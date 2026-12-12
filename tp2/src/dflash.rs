@@ -338,6 +338,7 @@ pub struct DFlash2Drafter {
     blk_toks_host: PinnedHostBuf,
     draft_out: DevBuf,    // [7] i32
     draft_out_host: PinnedHostBuf,
+    tree_bufs: Option<(DevBuf, PinnedHostBuf)>,
     inp_l: DevBuf,        // [8, 2048]
     h_norm: DevBuf,       // [8, 2048]
     h_conv: DevBuf,       // [8, 2048]
@@ -477,6 +478,7 @@ impl DFlash2Drafter {
             blk_toks_host: PinnedHostBuf::alloc(block_size * 4),
             draft_out: f(n_draft * DF_DRAFT_OUT_WORDS),
             draft_out_host: PinnedHostBuf::alloc(n_draft * DF_DRAFT_OUT_WORDS * 4),
+            tree_bufs: None,
             inp_l: f(block_size * embd),
             h_norm: f(block_size * embd),
             h_conv: f(block_size * embd),
@@ -629,6 +631,7 @@ impl DFlash2Drafter {
             blk_toks_host: PinnedHostBuf::alloc(block_size * 4),
             draft_out: f(n_draft * DF_DRAFT_OUT_WORDS),
             draft_out_host: PinnedHostBuf::alloc(n_draft * DF_DRAFT_OUT_WORDS * 4),
+            tree_bufs: None,
             inp_l: f(block_size * embd),
             h_norm: f(block_size * embd),
             h_conv: f(block_size * embd),
@@ -758,6 +761,20 @@ impl DFlash2Drafter {
         self.ctx_len = pos_start + m;
     }
 
+    pub fn enable_tree_scores(&mut self) -> bool {
+        if self.sel_prev.dtype != GgmlType::Q8_0 || self.sel_next.dtype != GgmlType::Q8_0 {
+            return false;
+        }
+        let bytes = std::mem::size_of::<crate::draft_tree::Scores>();
+        self.tree_bufs = Some((DevBuf::alloc(self.dev, bytes), PinnedHostBuf::alloc(bytes)));
+        true
+    }
+
+    pub fn tree_scores(&self) -> Option<&crate::draft_tree::Scores> {
+        // draft_block_sampled synchronizes the graph's D2H copy before returning.
+        self.tree_bufs.as_ref().map(|(_, host)| unsafe { &*host.ptr.cast() })
+    }
+
     pub fn capture_draft_graph(
         &mut self,
         target_lm_head_ptr: *const c_void,
@@ -862,6 +879,14 @@ impl DFlash2Drafter {
                 self.draft_out.as_i32_mut(),
                 n_draft, dv, self.sel_top_k as c_int, self.sel_rank as c_int, stream,
             ), "df cap select");
+            if let Some((device, host)) = self.tree_bufs.as_ref() {
+                cuda_check(fc_dflash2_tree_scores(
+                    self.sel_prev.ptr(), self.sel_next.ptr(), self.sel_gate.as_f32(),
+                    self.cand_ids.as_i32(), self.cand_vals.as_f32(), self.d_meta.as_i32(),
+                    device.as_f32_mut(), stream,
+                ), "df tree scores");
+                cuda_check(fc_memcpy_d2h_async(host.ptr, device.ptr, device.bytes, stream), "df tree d2h");
+            }
             cuda_check(fc_memcpy_d2h_async(self.draft_out_host.ptr, self.draft_out.ptr, (n_draft as usize) * DF_DRAFT_OUT_WORDS * 4, stream), "df cap d2h");
             cuda_check(fc_stream_end_capture(stream, &mut g), "df cap end");
         }

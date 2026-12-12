@@ -1,6 +1,7 @@
 #include "ferrence_cuda.h"
 #include "quant_common.cuh"
 #include "dflash_attn_flash.cuh"
+#include "dflash_tree.cuh"
 #include <float.h>
 
 // 1. Target feature tap: mean over hc streams -> feat_out[t * (n_taps * embd) + tap_idx * embd + d]

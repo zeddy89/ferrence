@@ -2199,6 +2199,7 @@ pub fn serve(
                 let pos0 = eng.pos();
                 let rem = slot.req.max_tokens - slot.gen_count;
                 let t_round = Instant::now();
+                let mut tree = None;
                 let (drafts, m_use, draft_q, is_copy, draft_ms) = if let Some((sd, n_avail)) = suffix.lookup(sfx_min) {
                     let mu = (n_avail + 1).min(rem.max(1)).clamp(2, 8);
                     (sd, mu, None, true, 0.0)
@@ -2219,15 +2220,22 @@ pub fn serve(
                             s1_stream,
                         )
                     };
+                    if let Some(scores) = dflash.as_deref().unwrap().tree_scores() {
+                        // This decision is independent of the random draws in db.ids.
+                        tree = crate::draft_tree::plan(
+                            slot.pending_tok, &db.q_ids, scores, &slot.gen_counts,
+                            slot.req.penalties.presence * 0.6, rem,
+                        );
+                    }
                     let dr_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
-                    let mu = crate::dflash::choose_verify_m_sampled(
+                    let mu = tree.as_ref().map(|t| t.len).unwrap_or_else(|| crate::dflash::choose_verify_m_sampled(
                         verify_m,
                         adapt_gamma,
                         &db.confs,
                         rem,
                         eng.is_tp2_nvfp4(),
                         db.sampled,
-                    );
+                    ));
                     let q_opt = if db.sampled { Some((db.q_ids, db.q_probs)) } else { None };
                     (db.ids, mu, q_opt, false, dr_ms)
                 };
@@ -2236,11 +2244,16 @@ pub fn serve(
                 block[0] = slot.pending_tok;
                 block[1..8].copy_from_slice(&drafts);
                 let t_ver = Instant::now();
-                let target_next = match eng.forward_dflash_step(&block[..m_use], true, true) {
+                let result = match (&tree, &mut *eng) {
+                    (Some(t), RunEngine::Tp2(tp)) => tp.forward_tree(t),
+                    _ => eng.forward_dflash_step(&block[..m_use], true, true),
+                };
+                let target_next = match result {
                     Ok(v) => v,
                     Err(_) => break,
                 };
                 let verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+                let mut visited = [0; 8];
                 let mut emitted: Vec<i32> = if slot.need_logits {
                     let (vals, ids) = eng.extract_verify_topk(m_use);
                     let n_vocab = eng.hp().n_vocab;
@@ -2272,11 +2285,21 @@ pub fn serve(
                             )
                         })
                     };
-                    if let Some((ref q_ids, ref q_probs)) = draft_q {
+                    if let Some(t) = &tree {
+                        let (tokens, path) = t.verify(|row, prefix| {
+                            sample_from_probs(&get_row_probs(row, prefix), &mut slot.rng_state)
+                        });
+                        visited = path;
+                        tokens
+                    } else if let Some((ref q_ids, ref q_probs)) = draft_q {
                         spec_verify_sample_pq(m_use, &drafts, q_ids, q_probs, &mut slot.rng_state, get_row_probs)
                     } else {
                         spec_verify_sample_with_provider(m_use, &drafts, &mut slot.rng_state, get_row_probs)
                     }
+                } else if let Some(t) = &tree {
+                    let (tokens, path) = t.verify(|row, _| target_next[row]);
+                    visited = path;
+                    tokens
                 } else {
                     let mut n_match = 0usize;
                     for i in 0..(m_use - 1) {
@@ -2307,7 +2330,10 @@ pub fn serve(
                 slot.df_rounds += 1;
                 slot.df_commits += n_commit;
                 if is_copy { slot.copy_hits += 1; }
-                eng.rollback_verify(m_use, n_commit);
+                match (&tree, &mut *eng) {
+                    (Some(t), RunEngine::Tp2(tp)) => tp.commit_tree(t, &visited[..n_commit]),
+                    _ => eng.rollback_verify(m_use, n_commit),
+                }
                 {
                     let df = dflash.as_deref_mut().unwrap();
                     df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
