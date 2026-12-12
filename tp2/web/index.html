@@ -1,284 +1,355 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Ferrence — GPU Inference Telemetry</title>
-  <link rel="icon" type="image/png" href="/assets/emblem.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600;700&family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <meta name="color-scheme" content="dark">
+  <title>Ferrence · Inference monitor</title>
+  <link rel="icon" href="/assets/emblem.png?v=b2b9869c" type="image/png">
   <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand-left">
-      <div id="brand-emblem-wrap" class="brand-emblem-wrap">
-        <img src="/assets/emblem.png" alt="Ferrence" class="brand-emblem" width="30" height="30">
-      </div>
-      <span class="wordmark">Ferrence</span>
-      <span class="slash">/</span>
-      <div class="model-picker">
-        <select id="model-select" class="model-select" aria-label="Select model"></select>
-        <button id="btn-unload" type="button" class="unload-btn" hidden>Unload</button>
-      </div>
-      <span id="hdr-mode" class="mode-pill">HYBRID</span>
-      <span id="hdr-regime" class="regime-pill" hidden>ALL-HOT</span>
-      <span id="hdr-runtime" class="runtime-pill" hidden>libhrx</span>
-    </div>
-    <div class="brand-right">
-      <span class="state-wrap">
-        <i id="hdr-state-dot" class="state-dot idle"></i>
-        <span id="hdr-state" class="state-label idle">Idle</span>
-      </span>
-      <span id="hdr-host" class="host-label">—</span>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute">
+    <defs>
+      <symbol id="server" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5h1M6 17.5h1"/></symbol>
+      <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 6v6l4 2"/></symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3" d="M8 6v12M16 6v12"/></symbol>
+      <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.5v15L19 12z" fill="currentColor"/></symbol>
+      <symbol id="decode" viewBox="0 0 24 24"><path d="m3 6 6 6-6 6m8-12 6 6-6 6m10-13v14"/></symbol>
+      <symbol id="prefill" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+      <symbol id="bolt" viewBox="0 0 24 24"><path d="M14 2 3 14h8l-1 8 11-13h-9z"/></symbol>
+      <symbol id="requests" viewBox="0 0 24 24"><path d="M3 7h17l-4-4m5 14H4l4 4"/></symbol>
+      <symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3M9 9h6v6H9z"/></symbol>
+      <symbol id="matrix" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
+      <symbol id="logs" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
+      <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+      <symbol id="volume" viewBox="0 0 24 24"><path d="M4 21v-9m5 9V3m6 18V9m5 12V6"/></symbol>
+      <symbol id="cache" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0"/></symbol>
+    </defs>
+  </svg>
+  <header>
+    <div class="wrap topbar">
+      <div class="brand"><img src="/assets/emblem.png?v=b2b9869c" alt="" width="36" height="35">Ferrence</div>
+      <div class="host"><svg class="icon"><use href="#server"/></svg><span id="hdr-host">Connecting</span></div>
+      <div class="uptime" title="Engine uptime"><svg class="icon"><use href="#clock"/></svg><span id="hdr-uptime">—</span></div>
+      <span id="hdr-state" role="status">Connecting</span>
+      <button id="pause-feed" class="square" title="Pause dashboard updates" aria-label="Pause dashboard updates">
+        <svg class="icon"><use href="#pause"/></svg>
+      </button>
     </div>
   </header>
 
-  <!-- LIVE MODEL-SWITCH / ACTIVITY BANNER (shown during loading, errors, or unloaded state) -->
-  <div id="activity-banner" class="activity-banner" hidden>
-    <div class="activity-inner">
-      <div class="activity-left">
-        <span id="act-spinner" class="act-spinner"></span>
-        <span id="act-badge" class="act-badge">LOADING</span>
-        <span id="act-text" class="act-text">Switching model...</span>
+  <main class="wrap">
+    <section class="masthead" aria-label="Engine configuration">
+      <div class="eyebrow" id="model-label">Active model</div>
+      <div class="model-line">
+        <h1 id="model-name">Connecting to Ferrence…</h1>
+        <label class="model-picker" hidden>
+          Switch <svg class="icon"><use href="#down"/></svg>
+          <select id="model-select" aria-label="Select model"></select>
+        </label>
+        <button id="btn-unload" class="text-btn" hidden>Unload</button>
       </div>
-      <div class="activity-right">
-        <span id="act-timer" class="act-timer">0.0 s</span>
-      </div>
-    </div>
-    <div class="activity-bar"><div id="act-bar-fill" class="activity-bar-fill"></div></div>
-  </div>
-
-  <main class="canvas">
-    <!-- HERO BAND: Decode | Prefill | Experts (with Nano Banana micro-hex atmospheric backdrop) -->
-    <section class="hero-band" aria-label="Speed and expert residency">
-      <div class="hero-bg" aria-hidden="true"></div>
-      <div class="hero-grid">
-        <!-- DECODE -->
-        <div class="hero-col">
-          <div class="col-head">
-            <span class="kicker">DECODE</span>
-            <span id="dec-scope" class="kicker-sub">last request</span>
-          </div>
-          <div class="kpi-row">
-            <span id="dec-kpi" class="kpi-hero">-</span>
-            <span class="kpi-unit">tok/s</span>
-          </div>
-          <div id="dec-sub" class="kpi-sub">1 slot · idle</div>
-          <div class="spark-wrap">
-            <span id="dec-max" class="spark-max">250</span>
-            <svg id="dec-chart" class="spark-svg" viewBox="0 0 420 120" preserveAspectRatio="none"></svg>
-          </div>
-        </div>
-
-        <!-- PREFILL -->
-        <div class="hero-col">
-          <div class="col-head">
-            <span class="kicker">PREFILL</span>
-            <span id="pre-scope" class="kicker-sub">last prompt</span>
-          </div>
-          <div class="kpi-row kpi-row-md">
-            <span id="pre-kpi" class="kpi-md">-</span>
-            <span id="pre-unit" class="kpi-unit" style="display:none">tok/s</span>
-          </div>
-          <div id="pre-sub" class="kpi-sub">no prompts yet</div>
-          <div class="spark-wrap spark-wrap-md">
-            <span id="pre-max" class="spark-max">2k</span>
-            <svg id="pre-chart" class="spark-svg" viewBox="0 0 360 120" preserveAspectRatio="none"></svg>
-          </div>
-        </div>
-
-        <!-- EXPERTS HONEYCOMB -->
-        <div class="hero-col">
-          <div class="col-head">
-            <span class="kicker">EXPERTS</span>
-            <span id="exp-profile-tag" class="kicker-sub">profiled hotness</span>
-          </div>
-          <div class="exp-tiers">
-            <div class="exp-tier">
-              <span class="tier-label"><i class="dot dot-vram"></i><span id="lbl-tier0">Hot GPU</span></span>
-              <span id="pct-tier0" class="tier-val">-</span>
-            </div>
-            <div class="exp-tier">
-              <span class="tier-label"><i class="dot dot-cold"></i><span id="lbl-tier1">Cold GPU</span></span>
-              <span id="pct-tier1" class="tier-val">-</span>
-            </div>
-            <div class="exp-tier">
-              <span class="tier-label"><i class="dot dot-cpu"></i>CPU · PLE</span>
-              <span id="pct-tier2" class="tier-val">mmap</span>
-            </div>
-          </div>
-          <svg id="hex-grid" class="hex-svg" viewBox="0 0 448 228" aria-label="Expert honeycomb map"></svg>
-          <div class="hex-foot">
-            <span id="hex-count">640 of 10,240 shown</span>
-            <span id="hex-legend">Bright: recent · <span class="hl-blue">Blue: cold</span></span>
-          </div>
-        </div>
+      <div id="cfg" class="config">
+        <span id="hdr-mode"></span><span id="hdr-regime"></span><span id="context"></span><span id="kv"></span>
       </div>
     </section>
+    <div id="feed-alert" role="status" hidden></div>
+    <button id="activity-banner" class="banner" title="View model logs" hidden>
+      <b id="act-badge"></b><span id="act-text"></span><span id="act-timer"></span>
+    </button>
 
-    <!-- DETAILS TAB BAR -->
-    <nav class="tabbar" aria-label="Details">
-      <button class="tab active" data-tab="requests">Requests <span id="tab-req-cnt" class="tab-badge">0</span></button>
-      <button class="tab" data-tab="dflash">DFlash2 <span id="tab-df-badge" class="tab-badge">OFF</span></button>
-      <button class="tab" data-tab="hardware">Hardware <span id="tab-hw-cnt" class="tab-badge">2 GPUs</span></button>
-      <button class="tab" data-tab="logs">Logs <span id="tab-log-badge" class="tab-badge"></span></button>
+    <div class="instruments">
+      <section class="panel rate decode">
+        <div class="section-head">
+          <h2><svg class="icon"><use href="#decode"/></svg>Decode</h2>
+          <span class="scope" id="dec-scope"></span>
+        </div>
+        <div class="stat"><span class="big" id="dec-kpi">—</span> tok/s</div>
+        <div class="plot" id="dec-plot" tabindex="0" role="group" aria-label="Decode history. Use arrow keys to inspect samples.">
+          <svg id="dec-chart" class="spark" viewBox="0 0 480 80" preserveAspectRatio="none" aria-hidden="true">
+            <defs><linearGradient id="dec-grad" x1="0" y1="0" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".27"/><stop offset="1" stop-color="currentColor" stop-opacity=".01"/></linearGradient></defs>
+            <path class="grid" d="M0 1h480M0 40h480M0 79h480"/>
+            <path class="area" fill="url(#dec-grad)"/><path class="line"/>
+          </svg>
+          <i class="tip" hidden></i><span class="readout" hidden></span>
+        </div>
+        <div class="caption"><span>Last 60 s<span class="plot-peak" id="dec-peak"></span></span><span>Best <b id="best-decode">—</b></span></div>
+      </section>
+
+      <section class="panel rate prefill">
+        <div class="section-head">
+          <h2><svg class="icon"><use href="#prefill"/></svg>Prefill</h2>
+          <span class="scope" id="pre-scope"></span>
+        </div>
+        <div class="stat"><span class="big" id="pre-kpi">—</span> tok/s</div>
+        <div class="plot" id="pre-plot" tabindex="0" role="group" aria-label="Prefill history. Use arrow keys to inspect samples.">
+          <svg id="pre-chart" class="spark" viewBox="0 0 480 80" preserveAspectRatio="none" aria-hidden="true">
+            <defs><linearGradient id="pre-grad" x1="0" y1="0" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".27"/><stop offset="1" stop-color="currentColor" stop-opacity=".01"/></linearGradient></defs>
+            <path class="grid" d="M0 1h480M0 40h480M0 79h480"/>
+            <path class="area" fill="url(#pre-grad)"/><path class="line"/>
+          </svg>
+          <i class="tip" hidden></i><span class="readout" hidden></span>
+        </div>
+        <div class="caption"><span>Last 60 s<span class="plot-peak" id="pre-peak"></span></span><span>Best <b id="best-prefill">—</b></span></div>
+      </section>
+
+      <section class="panel flash">
+        <div class="section-head">
+          <h2><svg class="icon"><use href="#bolt"/></svg>DFlash2</h2>
+          <span class="scope" id="df-scope"></span>
+        </div>
+        <div class="flash-main">
+          <div class="stat"><span class="big" id="df-kpi">—</span><span class="denominator">/ 8</span></div>
+          <div class="unit" title="Includes the target token">Tokens per verify round</div>
+        </div>
+        <div id="yield-meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <div class="caption"><span>Draft <b id="df-draft-ms">—</b></span><span>Verify <b id="df-verify-ms">—</b></span></div>
+        <span id="mobile-session"></span>
+      </section>
+    </div>
+
+    <nav class="tabbar" role="tablist" aria-label="Engine details">
+      <button id="tab-requests" role="tab" aria-controls="pane-requests" aria-selected="true">
+        <svg class="icon"><use href="#requests"/></svg>Requests <span id="tab-req-cnt" class="badge"></span>
+      </button>
+      <button id="tab-dflash" role="tab" aria-controls="pane-dflash" aria-selected="false" tabindex="-1">
+        <svg class="icon"><use href="#bolt"/></svg>DFlash2 <span id="tab-df-badge" class="badge" title="Session average including the target token"></span>
+      </button>
+      <button id="tab-hardware" role="tab" aria-controls="pane-hardware" aria-selected="false" tabindex="-1">
+        <svg class="icon"><use href="#chip"/></svg>Hardware <span id="tab-hw-cnt" class="badge"></span>
+      </button>
+      <button id="tab-experts" role="tab" aria-controls="pane-experts" aria-selected="false" tabindex="-1">
+        <svg class="icon"><use href="#matrix"/></svg>Experts
+      </button>
+      <button id="tab-logs" role="tab" aria-controls="pane-logs" aria-selected="false" tabindex="-1">
+        <svg class="icon"><use href="#logs"/></svg>Logs <span id="tab-log-badge" class="badge"></span>
+      </button>
     </nav>
 
-    <!-- TAB 1: REQUESTS -->
-    <section id="pane-requests" class="tab-pane active">
-      <div class="req-grid">
-        <!-- Col 1: Queue + Recent Requests -->
-        <div class="detail-col">
-          <div class="sub-head">LIVE ACTIVITY &amp; QUEUE</div>
-          <div id="queue-line" class="muted-line">Queue empty · no request is waiting</div>
-          <div id="active-slot-box" class="active-box" style="display:none"></div>
-
-          <div class="sub-head" style="margin-top:22px">RECENT REQUESTS</div>
-          <table class="req-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>ID</th>
-                <th>Model</th>
-                <th class="num">Output</th>
-                <th class="num">Rate</th>
-                <th class="num">Duration</th>
-              </tr>
-            </thead>
-            <tbody id="req-tbody">
-              <tr><td colspan="6" class="empty-cell">No completed requests yet</td></tr>
-            </tbody>
-          </table>
+    <section id="pane-requests" role="tabpanel" aria-labelledby="tab-requests">
+      <div class="requests-grid">
+        <div class="stack">
+          <section class="panel session">
+            <div class="section-head">
+              <h2><svg class="icon"><use href="#pulse"/></svg>Live activity</h2>
+              <span id="queue-line"></span>
+            </div>
+            <div id="idle-note">Waiting for the first snapshot…</div>
+            <div id="active-slot-box" hidden>
+              <div class="activity-row">
+                <span id="act-id"></span>
+                <span id="act-meta"></span>
+                <span id="act-rate"></span>
+                <span id="act-time"></span>
+              </div>
+              <div class="track"><div id="act-fill"></div></div>
+              <div class="activity-row detail">
+                <span><b id="act-out">0</b> / <span id="act-max">—</span> output</span>
+                <span id="act-prompt"></span>
+                <span id="act-ctx"></span>
+              </div>
+            </div>
+          </section>
+          <section class="panel history">
+            <div class="section-head">
+              <h2>Recent requests</h2><button id="toggle-recent" class="text-btn" hidden>Show all</button>
+            </div>
+            <div class="scroll-table" tabindex="0" role="region" aria-label="Completed requests">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th><th>ID</th><th>Model</th><th>Finish</th><th class="num">Output</th>
+                    <th class="num" title="Committed tokens per verify round, including the target token">DFlash2</th>
+                    <th class="num">tok/s</th><th class="num">Duration</th>
+                  </tr>
+                </thead>
+                <tbody id="req-tbody"></tbody>
+              </table>
+            </div>
+            <div id="empty-table">No completed requests yet</div>
+          </section>
         </div>
-
-        <!-- Col 2: Tokens per Request -->
-        <div class="detail-col">
-          <div class="sub-head-row">
-            <span class="sub-head">TOKENS PER REQUEST</span>
-            <span id="bars-sub" class="kicker-sub">Last 0</span>
-          </div>
-          <div class="bar-legend">
-            <span><i class="sq sq-prompt"></i>Prompt read</span>
-            <span><i class="sq sq-gen"></i>Generated</span>
-          </div>
-          <div class="bar-wrap">
-            <svg id="bars-chart" class="bars-svg" viewBox="0 0 260 195"></svg>
-          </div>
-        </div>
-
-        <!-- Col 3: Last Request + Best + Prefix Cache -->
-        <div class="detail-col">
-          <div class="sub-head">LAST REQUEST</div>
-          <div class="kv-list">
-            <div class="kv-row"><span>Model</span><span id="last-model">-</span></div>
-            <div class="kv-row"><span>Prompt</span><span id="last-prompt">-</span></div>
-            <div class="kv-row"><span>Cache hit</span><span id="last-cache">-</span></div>
-            <div class="kv-row"><span>Decode</span><span id="last-decode">-</span></div>
-          </div>
-
-          <div class="sub-head" style="margin-top:20px">BEST SINCE START</div>
-          <div class="kv-list">
-            <div class="kv-row"><span>Decode</span><span id="best-decode">-</span></div>
-            <div class="kv-row"><span>Prefill</span><span id="best-prefill">-</span></div>
-          </div>
-
-          <div class="sub-head" style="margin-top:20px">PREFIX CACHE</div>
-          <div class="kv-list">
-            <div class="kv-row"><span>Cached</span><span id="pc-cached">0 chats · 0.00 GiB</span></div>
-            <div class="kv-row"><span>Hits (live / ckpt / miss)</span><span id="pc-hits">0 / 0 / 0</span></div>
-            <div class="kv-row"><span>Evicted</span><span id="pc-evict">0</span></div>
-          </div>
-        </div>
-
-        <!-- Col 4: Totals -->
-        <div class="detail-col">
-          <div class="sub-head">TOTALS</div>
-          <div class="kv-list">
-            <div class="kv-row"><span>Requests served</span><span id="tot-reqs">0</span></div>
-            <div class="kv-row"><span>Tokens written</span><span id="tot-out">0</span></div>
-            <div class="kv-row"><span>Prompt tokens</span><span id="tot-in">0</span></div>
-            <div class="kv-row"><span>Reused from cache</span><span id="tot-cached">0</span></div>
-            <div class="kv-row"><span>Time reading</span><span id="tot-read-t">0 s</span></div>
-            <div class="kv-row"><span>Time generating</span><span id="tot-gen-t">0 s</span></div>
-            <div class="kv-row"><span>Average decode</span><span id="tot-avg-dec">-</span></div>
-            <div class="kv-row"><span>Average read</span><span id="tot-avg-pre">-</span></div>
-            <div class="kv-row"><span>Uptime</span><span id="tot-uptime">0.0 s</span></div>
-          </div>
-        </div>
+        <aside class="stack" aria-label="Request summary">
+          <section class="panel map-summary">
+            <div class="section-head">
+              <h2><svg class="icon"><use href="#matrix"/></svg>Expert activity</h2>
+              <button id="open-map" class="text-btn">Inspect ↗</button>
+            </div>
+            <canvas id="expert-preview" width="640" height="240" role="img" aria-label="Expert activity summary"></canvas>
+            <div class="caption">
+              <span id="preview-caption"></span><span id="preview-scale" class="scale" aria-hidden="true"></span>
+            </div>
+          </section>
+          <section class="panel volume">
+            <div class="section-head"><h2><svg class="icon"><use href="#volume"/></svg>Tokens per request</h2><span id="bars-sub"></span></div>
+            <div class="legend"><span>Prompt</span><span>Generated</span></div>
+            <div id="bars-chart" aria-label="Token history"></div>
+            <div class="caption"><span>Oldest</span><span>Latest</span></div>
+          </section>
+        </aside>
+      </div>
+      <div class="summary-grid totals">
+        <section class="panel">
+          <h2>Last request</h2>
+          <dl>
+            <dt>Model</dt><dd id="last-model">—</dd>
+            <dt>Prompt</dt><dd id="last-prompt">—</dd>
+            <dt>Cache hit</dt><dd id="last-cache">—</dd>
+            <dt>Decode</dt><dd id="last-decode">—</dd>
+          </dl>
+        </section>
+        <section class="panel">
+          <h2><svg class="icon"><use href="#cache"/></svg>Prefix cache</h2>
+          <dl>
+            <dt>Chats · size</dt><dd id="pc-cached">—</dd>
+            <dt>Live / checkpoint / miss</dt><dd id="pc-hits">—</dd>
+            <dt>Evictions</dt><dd id="pc-evict">—</dd>
+          </dl>
+        </section>
+        <section class="panel">
+          <h2>Session totals</h2>
+          <dl>
+            <dt>Requests served</dt><dd id="tot-reqs">—</dd>
+            <dt>Tokens written</dt><dd id="tot-out">—</dd>
+            <dt>Prompt tokens</dt><dd id="tot-in">—</dd>
+            <dt>Reused from cache</dt><dd id="tot-cached">—</dd>
+          </dl>
+        </section>
+        <section class="panel">
+          <h2>Session timing</h2>
+          <dl>
+            <dt>Reading</dt><dd id="tot-read-t">—</dd>
+            <dt>Generating</dt><dd id="tot-gen-t">—</dd>
+            <dt>Average decode</dt><dd id="tot-avg-dec">—</dd>
+            <dt>Average prefill</dt><dd id="tot-avg-pre">—</dd>
+            <dt>Uptime</dt><dd id="tot-uptime">—</dd>
+          </dl>
+        </section>
       </div>
     </section>
 
-    <!-- TAB 2: DFLASH2 & HYBRID TIMING -->
-    <section id="pane-dflash" class="tab-pane">
-      <div class="df-grid">
-        <div class="detail-col">
-          <div class="sub-head">DFLASH2 SPECULATIVE DECODER</div>
-          <div class="kv-list">
-            <div class="kv-row"><span>Status</span><span id="df-status">-</span></div>
-            <div class="kv-row"><span>Verify mode</span><span id="df-mode">-</span></div>
-            <div class="kv-row" title="Includes the target token. Eight is the maximum block size."><span>Committed tokens / round</span><span id="df-acc">-</span></div>
-            <div class="kv-row"><span>Tokens / neural round</span><span id="df-neural-yield">-</span></div>
-            <div class="kv-row"><span>Tokens / copy round</span><span id="df-copy-yield">-</span></div>
-            <div class="kv-row"><span>Total verify rounds</span><span id="df-rounds">0</span></div>
-            <div class="kv-row"><span>Copy rounds</span><span id="df-copy">0</span></div>
-            <div class="kv-row"><span>Last draft latency</span><span id="df-draft-ms">-</span></div>
-            <div class="kv-row"><span>Last target verify latency</span><span id="df-verify-ms">-</span></div>
+    <section id="pane-dflash" role="tabpanel" aria-labelledby="tab-dflash" hidden>
+      <div class="summary-grid">
+        <section class="panel">
+          <h2>Speculative decoding</h2>
+          <dl>
+            <dt>Status</dt><dd id="df-status">—</dd>
+            <dt>Verify mode</dt><dd id="df-mode">—</dd>
+            <dt>Session yield</dt><dd id="df-acc">—</dd>
+            <dt>Neural yield</dt><dd id="df-neural-yield">—</dd>
+            <dt>Copy yield</dt><dd id="df-copy-yield">—</dd>
+            <dt>Total verify rounds</dt><dd id="df-rounds">—</dd>
+            <dt>Copy rounds</dt><dd id="df-copy">—</dd>
+          </dl>
+          <p>Yield counts committed tokens per verify round, including the target token. Eight is the maximum.</p>
+        </section>
+        <section class="panel">
+          <h2>Verify block size</h2>
+          <div id="m-hist-bars"></div>
+        </section>
+        <section class="panel">
+          <h2 id="hyb-head">Execution split</h2>
+          <dl>
+            <dt>Active regime</dt><dd id="hyb-regime">—</dd>
+            <dt id="lbl-hyb-hot">Hot experts / layer</dt><dd id="hyb-hot-l">—</dd>
+            <dt id="lbl-hyb-cold">Cold experts / layer</dt><dd id="hyb-cold-l">—</dd>
+          </dl>
+          <dl id="hybrid-timing" hidden>
+            <dt>Hot-expert hit rate</dt><dd id="hyb-hit">—</dd>
+            <dt>Zero-cold layers skipped</dt><dd id="hyb-zc">—</dd>
+            <dt>Hot spine + TX</dt><dd id="hyb-evtx">—</dd>
+            <dt>Cold worker</dt><dd id="hyb-hip">—</dd>
+            <dt>Hot enqueue</dt><dd id="hyb-enq">—</dd>
+          </dl>
+          <div class="request-plot">
+            <div class="section-head"><h3>Recent requests</h3><span id="scatter-count"></span></div>
+            <div id="scatter" hidden>
+              <div id="scatter-grid" tabindex="0" role="group" aria-label="Decode speed by yield. Use arrow keys to inspect requests."
+                aria-describedby="scatter-readout"></div>
+              <div class="y-axis" aria-hidden="true"><span id="scatter-max"></span><span>tok/s</span><span>0</span></div>
+              <div class="x-axis" aria-hidden="true"><span>0</span><span>Tokens per round →</span><span>8</span></div>
+            </div>
+            <div id="scatter-readout"></div>
           </div>
-        </div>
-        <div class="detail-col">
-          <div class="sub-head">ADAPTIVE VERIFY BLOCK SIZE (M2–M8)</div>
-          <div id="m-hist-bars" class="m-hist"></div>
-        </div>
-        <div class="detail-col">
-          <div id="hyb-head" class="sub-head">HYBRID EXECUTION SPLIT</div>
-          <div class="kv-list">
-            <div class="kv-row"><span>Active regime</span><span id="hyb-regime">-</span></div>
-            <div class="kv-row"><span id="lbl-hyb-hot">Hot experts / layer</span><span id="hyb-hot-l">-</span></div>
-            <div class="kv-row"><span id="lbl-hyb-cold">Cold experts / layer</span><span id="hyb-cold-l">-</span></div>
-            <div class="kv-row"><span>Live hot-expert hit rate</span><span id="hyb-hit">-</span></div>
-            <div class="kv-row"><span>Zero-cold layers skipped</span><span id="hyb-zc">-</span></div>
-            <div class="kv-row"><span id="lbl-hyb-evtx">Hot spine + TX (ev_tx)</span><span id="hyb-evtx">-</span></div>
-            <div class="kv-row"><span id="lbl-hyb-hip">Cold MoE worker (hip_cold)</span><span id="hyb-hip">-</span></div>
-            <div class="kv-row"><span id="lbl-hyb-enq">Hot enqueue (enq)</span><span id="hyb-enq">-</span></div>
-          </div>
-        </div>
+        </section>
       </div>
     </section>
 
-    <!-- TAB 3: HARDWARE -->
-    <section id="pane-hardware" class="tab-pane">
-      <div id="hw-grid" class="hw-grid"></div>
+    <section id="pane-hardware" role="tabpanel" aria-labelledby="tab-hardware" hidden>
+      <div id="hw-grid" class="summary-grid"></div>
     </section>
 
-    <!-- TAB 4: LOGS -->
-    <section id="pane-logs" class="tab-pane">
+    <section id="pane-experts" role="tabpanel" aria-labelledby="tab-experts" hidden>
+      <section class="panel map-full">
+        <div class="section-head">
+          <h2 id="map-title">Expert activity</h2>
+          <label id="range-control">Expert IDs <select id="expert-range" aria-label="Expert ID range"></select></label>
+        </div>
+        <div class="map-meta"><span id="map-dims"></span><span id="sample-count"></span></div>
+        <div class="map-layout">
+          <div id="layer-axis" aria-hidden="true"></div>
+          <div class="map-region">
+            <canvas id="expert-map" tabindex="0" role="group" aria-label="Expert activity by layer and expert ID"
+              aria-describedby="inspect-help map-readout"></canvas>
+            <div class="locator" hidden></div>
+          </div>
+          <div id="expert-axis" aria-hidden="true"></div>
+        </div>
+        <div class="map-info">
+          <span id="map-readout"></span>
+          <span id="heat-legend">Older <i class="scale"></i> Recent</span>
+          <span class="legend" id="tier-legend" hidden><span>Cold</span><span>Hot</span></span>
+        </div>
+        <p id="inspect-help">Point at a cell or focus the map and use the arrow keys to inspect it.</p>
+        <p id="map-note"></p>
+      </section>
+      <div class="summary-grid">
+        <section class="panel">
+          <h2 id="expert-title">Placement</h2>
+          <dl>
+            <dt id="lbl-tier0"></dt><dd id="pct-tier0">—</dd>
+            <dt id="lbl-tier1"></dt><dd id="pct-tier1">—</dd>
+            <dt>CPU · PLE</dt><dd id="pct-tier2">—</dd>
+          </dl>
+          <p id="shared-width" hidden>Both GPUs compute part of every selected expert.</p>
+        </section>
+        <section class="panel">
+          <h2>Expert configuration</h2>
+          <dl>
+            <dt>Experts per layer</dt><dd id="experts-layer">—</dd>
+            <dt>Total experts</dt><dd id="experts-total">—</dd>
+            <dt>Mode</dt><dd id="exp-profile-tag">—</dd>
+          </dl>
+        </section>
+        <section class="panel" id="routing-samples">
+          <h2>Routing samples</h2>
+          <dl>
+            <dt>Top K</dt><dd id="map-k">—</dd>
+            <dt>Decoded rows sampled</dt><dd id="map-rows">—</dd>
+            <dt>Sampling interval</dt><dd id="map-interval">—</dd>
+          </dl>
+        </section>
+      </div>
+    </section>
+
+    <section id="pane-logs" class="panel" role="tabpanel" aria-labelledby="tab-logs" hidden>
       <div class="log-controls">
-        <button id="log-all" class="log-btn active">All</button>
-        <button id="log-models" class="log-btn">Models</button>
-        <button id="log-warn" class="log-btn">Warnings</button>
-        <button id="log-live" class="log-btn active">Live</button>
-        <span id="log-count-hint" class="log-hint"></span>
+        <button id="log-all" aria-pressed="true">All</button>
+        <button id="log-models" aria-pressed="false">Models</button>
+        <button id="log-warn" aria-pressed="false">Warnings</button>
+        <button id="log-live" aria-pressed="true" title="Toggle live log updates">Live</button>
+        <span id="log-count-hint"></span>
       </div>
-      <div id="log-list" class="log-list"></div>
+      <div id="log-list" tabindex="0" role="region" aria-label="Server logs"></div>
     </section>
   </main>
-
-  <!-- LIVE TOAST NOTIFICATIONS (model switch, load complete, unload, errors) -->
-  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-
-  <footer class="footer">
-    <button id="ticker-btn" class="ticker-btn" title="Jump to Logs">
-      <span id="ticker-text">initializing telemetry...</span>
-    </button>
-    <div class="footer-right">
-      <span id="foot-summary">0 requests · 0 prompt · 0 output</span>
-      <span class="foot-sep">·</span>
-      <span id="foot-cfg">256K Q8_0</span>
-    </div>
+  <div id="toast-stack" aria-live="polite"></div>
+  <footer class="wrap">
+    <button id="ticker-btn" title="View logs"><svg class="icon"><use href="#logs"/></svg><span id="ticker-text">Connecting…</span></button>
+    <span id="foot-cfg"></span>
   </footer>
-
-  <script src="/app.js"></script>
 </body>
 </html>

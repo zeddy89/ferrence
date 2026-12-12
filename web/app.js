@@ -1,1175 +1,987 @@
 (() => {
-  const $ = (id) => document.getElementById(id);
+  'use strict';
 
-  function escHtml(s) {
-    return String(s ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+  const $ = id => document.getElementById(id);
+  const integer = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format;
+  const one = value => value.toFixed(1);
+  const two = value => value.toFixed(2);
+  const ms = value => two(value) + ' ms';
+  const percent = value => one(value) + '%';
+  const yieldText = value => two(value) + ' / 8';
+  const compact = value => value >= 1e6 ? one(value / 1e6) + 'M'
+    : value >= 1e3 ? (value / 1e3).toFixed(value >= 1e4 ? 0 : 1) + 'k' : integer(value);
+  const duration = value => value < 60 ? one(value) + ' s'
+    : value < 3600 ? one(value / 60) + ' min' : one(value / 3600) + ' h';
+  const ratio = (num, den) => den > 0 ? Math.min(1, num / den) : 0;
+
+  function write(element, value) {
+    const node = typeof element === 'string' ? $(element) : element;
+    if (node.textContent !== value) node.textContent = value;
   }
 
-  function fmtInt(n) {
-    return Math.round(n || 0).toLocaleString('en-US');
+  function make(tag, value, className) {
+    const node = document.createElement(tag);
+    if (value != null) node.textContent = value;
+    if (className) node.className = className;
+    return node;
   }
 
-  function fmtCompact(n) {
-    const v = Number(n) || 0;
-    if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
-    if (v >= 1e3) return (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + 'k';
-    return String(Math.round(v));
+  let snapshot = null;
+  let tab = 'requests';
+  let paused = false;
+  let offline = false;
+  let modelAction = '';
+  let snapshotAt = 0;
+
+  // One repaint callback for every changing value. Duplicate polls never restart a tween.
+  // A new request, model or measurement scope starts at its actual value.
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const values = new Map();
+  const moving = new Set();
+  let frame = 0;
+  let snapNext = true;
+  const tweenMs = 260;
+
+  function paint(item, value) {
+    item.current = value;
+    write(item.node, item.format(value));
+    if (item.onFrame) item.onFrame(value);
   }
 
-  function fmtDur(s) {
-    const v = Number(s) || 0;
-    if (v < 1) return v.toFixed(2) + ' s';
-    if (v < 60) return v.toFixed(1) + ' s';
-    if (v < 3600) return (v / 60).toFixed(1) + ' min';
-    return (v / 3600).toFixed(1) + ' h';
-  }
-
-  function niceCeil(val, floor) {
-    const v = Math.max(val || 0, floor);
-    const mag = Math.pow(10, Math.floor(Math.log10(v)));
-    for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) {
-      if (m * mag >= v * 1.1) return m * mag;
-    }
-    return 10 * mag;
-  }
-
-  function shortModelTag(id) {
-    const s = String(id || '').trim();
-    if (!s) return { label: '-', cls: '' };
-    const low = s.toLowerCase();
-    if (low.includes('177b')) {
-      return { label: '177B Q4', cls: 'q4' };
-    }
-    if (low.includes('uncensored') && low.includes('q8')) {
-      return { label: 'Q8 Unc', cls: 'q8' };
-    }
-    if (low.includes('uncensored') && low.includes('q4')) {
-      return { label: 'Q4 Unc', cls: 'q4' };
-    }
-    if (low.includes('q8')) {
-      return { label: 'Q8_0', cls: 'q8' };
-    }
-    if (low.includes('q5') || low.includes('ud-q5')) {
-      return { label: 'UD-Q5', cls: 'q4' };
-    }
-    if (low.includes('q4') || low.includes('ud-q4')) {
-      return { label: 'UD-Q4', cls: 'q4' };
-    }
-    if (low.includes('bf16')) {
-      return { label: 'BF16', cls: '' };
-    }
-    if (low.includes('35b')) {
-      return { label: '35B-A3B', cls: 'q4' };
-    }
-    return { label: s.length > 12 ? s.slice(0, 12) + '…' : s, cls: '' };
-  }
-
-  // Smooth 60fps exponential interpolator for numeric telemetry
-  class SmoothNum {
-    constructor(speed = 10, eps = 0.03) {
-      this.cur = 0;
-      this.target = 0;
-      this.speed = speed;
-      this.eps = eps;
-      this.hasValue = false;
-      this.dirty = false;
-    }
-    set(val, snap = false) {
-      if (val === null || val === undefined || Number.isNaN(val)) {
-        this.hasValue = false;
-        this.cur = 0;
-        this.target = 0;
-        this.dirty = false;
-        return;
-      }
-      if (!this.hasValue || snap) {
-        this.cur = snap ? val : val * 0.78;
-        this.hasValue = true;
-        this.dirty = true;
-      }
-      if (this.target !== val) {
-        this.target = val;
-        this.dirty = true;
-      }
-    }
-    clear() {
-      this.hasValue = false;
-      this.cur = 0;
-      this.target = 0;
-      this.dirty = false;
-    }
-    step(dt) {
-      if (!this.hasValue) return false;
-      const diff = this.target - this.cur;
-      if (Math.abs(diff) <= this.eps) {
-        if (this.cur !== this.target || this.dirty) {
-          this.cur = this.target;
-          this.dirty = false;
-          return true;
-        }
-        return false;
-      }
-      const alpha = 1 - Math.exp(-dt * this.speed);
-      this.cur += diff * alpha;
-      this.dirty = false;
-      return true;
-    }
-  }
-
-  // Animated KPIs & chart scales
-  const animDec = new SmoothNum(11, 0.04);
-  const animPre = new SmoothNum(11, 0.4);
-  const animTier0 = new SmoothNum(9, 0.04);
-  const animTier1 = new SmoothNum(9, 0.04);
-  const animActRate = new SmoothNum(12, 0.05);
-  const animActOut = new SmoothNum(14, 0.4);
-  const animDecMax = new SmoothNum(7, 0.5);
-  const animPreMax = new SmoothNum(7, 1.0);
-
-  // Live state for rAF loop
-  let lastSnapshot = null;
-  let lastFrameTs = performance.now();
-  let loadingClockBaseS = 0;
-  let loadingClockSyncMs = 0;
-  let isCurrentlyLoading = false;
-  let actClockBaseS = 0;
-  let actClockSyncMs = 0;
-  let hasActiveRequest = false;
-  let sparkDecState = { series: [], live: false };
-  let sparkPreState = { series: [], live: false };
-  let sparkDecDirty = false;
-  let sparkPreDirty = false;
-
-  // Tabs & log controls
-  let activeTab = 'requests';
-  let logFilter = 'all'; // 'all' | 'models' | 'warn'
-  let logLive = true;
-  let lastLogsSig = '';
-  let lastReqSig = '';
-  let lastHwSig = '';
-  let lastBarsSig = '';
-
-  function switchTab(tabName) {
-    activeTab = tabName;
-    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
-    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'pane-' + tabName));
-  }
-
-  document.querySelectorAll('.tab').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-  });
-
-  $('ticker-btn').addEventListener('click', () => switchTab('logs'));
-
-  function setLogFilter(mode) {
-    logFilter = mode;
-    $('log-all').classList.toggle('active', mode === 'all');
-    $('log-models').classList.toggle('active', mode === 'models');
-    $('log-warn').classList.toggle('active', mode === 'warn');
-    lastLogsSig = '';
-    if (lastSnapshot) renderLogs(lastSnapshot, true);
-  }
-
-  $('log-all').addEventListener('click', () => setLogFilter('all'));
-  $('log-models').addEventListener('click', () => setLogFilter('models'));
-  $('log-warn').addEventListener('click', () => setLogFilter('warn'));
-  $('log-live').addEventListener('click', () => {
-    logLive = !logLive;
-    $('log-live').classList.toggle('active', logLive);
-    if (logLive && lastSnapshot) {
-      lastLogsSig = '';
-      renderLogs(lastSnapshot, true);
-    }
-  });
-
-  // Clicking the activity banner jumps straight to Logs -> Models filter
-  const actBanner = $('activity-banner');
-  if (actBanner) {
-    actBanner.style.cursor = 'pointer';
-    actBanner.title = 'Click to view model switch logs';
-    actBanner.addEventListener('click', () => {
-      switchTab('logs');
-      setLogFilter('models');
-    });
-  }
-
-  // Build static 640-hexagon honeycomb SVG (32 cols x 20 rows, pointy-top)
-  const HEX_COLS = 32;
-  const HEX_ROWS = 20;
-  const hexNodes = [];
-  function initHexGrid() {
-    const svg = $('hex-grid');
-    const r = 6.7;
-    const dx = Math.sqrt(3) * r + 1.8;
-    const dy = 1.5 * r + 1.2;
-    const ox = 10;
-    const oy = 10;
-    const ns = 'http://www.w3.org/2000/svg';
-    const frag = document.createDocumentFragment();
-    for (let row = 0; row < HEX_ROWS; row++) {
-      for (let col = 0; col < HEX_COLS; col++) {
-        const cx = ox + col * dx + (row % 2 === 1 ? dx * 0.5 : 0);
-        const cy = oy + row * dy;
-        const pts = [];
-        for (let k = 0; k < 6; k++) {
-          const ang = (Math.PI / 180) * (60 * k - 30);
-          pts.push(`${(cx + r * Math.cos(ang)).toFixed(1)},${(cy + r * Math.sin(ang)).toFixed(1)}`);
-        }
-        const poly = document.createElementNS(ns, 'polygon');
-        poly.setAttribute('points', pts.join(' '));
-        poly.setAttribute('fill', '#1D242B');
-        poly.setAttribute('stroke', '#0E1114');
-        poly.setAttribute('stroke-width', '0.8');
-        frag.appendChild(poly);
-        hexNodes.push(poly);
-      }
-    }
-    svg.appendChild(frag);
-  }
-  initHexGrid();
-
-  // Smooth Catmull-Rom -> Cubic Bezier path clamped inside [minY, maxY]
-  function buildSmoothPath(pts, minY, maxY) {
-    if (pts.length < 2) return '';
-    const clamp = (v) => Math.max(minY, Math.min(maxY, v));
-    let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = pts[Math.max(0, i - 1)];
-      const p1 = pts[i];
-      const p2 = pts[i + 1];
-      const p3 = pts[Math.min(pts.length - 1, i + 2)];
-
-      // Keep flat zero segments cleanly grounded without dipping
-      if (p1[1] >= maxY - 0.1 && p2[1] >= maxY - 0.1) {
-        d += ` L${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
-        continue;
-      }
-      const c1x = p1[0] + (p2[0] - p0[0]) / 6;
-      const c1y = clamp(p1[1] + (p2[1] - p0[1]) / 6);
-      const c2x = p2[0] - (p3[0] - p1[0]) / 6;
-      const c2y = clamp(p2[1] - (p3[1] - p1[1]) / 6);
-      d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
-    }
-    return d;
-  }
-
-  function drawSparkline(svgId, maxId, gradId, series, yMaxDisplay, stroke, live) {
-    const svg = $(svgId);
-    const W = svg.viewBox.baseVal.width || 420;
-    const H = svg.viewBox.baseVal.height || 120;
-    const padB = 6;
-    const padT = 10;
-    const yMax = Math.max(yMaxDisplay, 1);
-    $(maxId).textContent = fmtCompact(yMax);
-
-    const n = series.length;
-    if (n < 2) return;
-    const baseY = H - padB;
-    const plotH = baseY - padT;
-    const midY = padT + plotH * 0.5;
-    const pts = [];
-    for (let i = 0; i < n; i++) {
-      const x = (i / (n - 1)) * W;
-      const v = Math.max(0, Number(series[i]) || 0);
-      const y = baseY - (Math.min(v, yMax) / yMax) * plotH;
-      pts.push([x, y]);
-    }
-    const lineD = buildSmoothPath(pts, padT, baseY);
-    const areaD = `${lineD} L${W.toFixed(1)},${baseY} L0,${baseY} Z`;
-    const lastPt = pts[pts.length - 1];
-    const dotHtml = live
-      ? `<circle cx="${lastPt[0].toFixed(1)}" cy="${lastPt[1].toFixed(1)}" r="7" fill="${stroke}" opacity="0.24"/>` +
-        `<circle cx="${lastPt[0].toFixed(1)}" cy="${lastPt[1].toFixed(1)}" r="3.2" fill="${stroke}"/>`
-      : '';
-
-    svg.innerHTML =
-      `<defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">` +
-      `<stop offset="0%" stop-color="${stroke}" stop-opacity="0.28"/>` +
-      `<stop offset="100%" stop-color="${stroke}" stop-opacity="0.0"/>` +
-      `</linearGradient></defs>` +
-      `<line x1="0" y1="${midY.toFixed(1)}" x2="${W}" y2="${midY.toFixed(1)}" stroke="#262E36" stroke-dasharray="2,4" stroke-width="0.8" opacity="0.55"/>` +
-      `<line x1="0" y1="${baseY}" x2="${W}" y2="${baseY}" stroke="#262E36" stroke-width="1"/>` +
-      `<path d="${areaD}" fill="url(#${gradId})"/>` +
-      `<path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>` +
-      dotHtml;
-  }
-
-  function renderStackedBars(recent) {
-    const items = recent.slice(0, 14).reverse();
-    const sig = items.map((r) => `${r.id}:${r.prompt_tokens}:${r.output_tokens}`).join('|');
-    if (sig === lastBarsSig) return;
-    lastBarsSig = sig;
-
-    const svg = $('bars-chart');
-    $('bars-sub').textContent = `Last ${items.length}`;
-    const W = 260, H = 195;
-    const padL = 4, padR = 30, padT = 12, padB = 22;
-    const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
-    const maxTot = Math.max(...items.map((r) => r.prompt_tokens + r.output_tokens), 100);
-    const yMax = niceCeil(maxTot, 100);
-    const midY = padT + plotH / 2;
-    const baseY = padT + plotH;
-
-    let html =
-      `<line x1="${padL}" y1="${midY}" x2="${padL + plotW}" y2="${midY}" stroke="#262E36" stroke-dasharray="2,3" stroke-width="1"/>` +
-      `<line x1="${padL}" y1="${baseY}" x2="${padL + plotW}" y2="${baseY}" stroke="#262E36" stroke-width="1"/>` +
-      `<text x="${W - 2}" y="${padT + 4}" text-anchor="end" fill="#7E8993" font-family="Geist Mono,monospace" font-size="10">${fmtCompact(yMax)}</text>` +
-      `<text x="${W - 2}" y="${midY + 3}" text-anchor="end" fill="#7E8993" font-family="Geist Mono,monospace" font-size="10">${fmtCompact(yMax / 2)}</text>` +
-      `<text x="${W - 2}" y="${baseY + 3}" text-anchor="end" fill="#7E8993" font-family="Geist Mono,monospace" font-size="10">0</text>` +
-      `<text x="${padL}" y="${H - 4}" text-anchor="start" fill="#7E8993" font-family="Geist Mono,monospace" font-size="10">Oldest</text>` +
-      `<text x="${padL + plotW}" y="${H - 4}" text-anchor="end" fill="#7E8993" font-family="Geist Mono,monospace" font-size="10">Latest</text>`;
-
-    if (items.length > 0) {
-      const gap = items.length > 8 ? 4 : 8;
-      const barW = Math.min(72, Math.max(8, (plotW - gap * (items.length + 1)) / items.length));
-      const totalUsed = barW * items.length + gap * (items.length - 1);
-      const startX = padL + (plotW - totalUsed) / 2;
-      items.forEach((r, i) => {
-        const x = startX + i * (barW + gap);
-        const pH = (r.prompt_tokens / yMax) * plotH;
-        const gH = (r.output_tokens / yMax) * plotH;
-        if (pH > 0.5) {
-          html += `<rect x="${x.toFixed(1)}" y="${(baseY - pH).toFixed(1)}" width="${barW.toFixed(1)}" height="${pH.toFixed(1)}" rx="1" fill="#5E6A75"/>`;
-        }
-        if (gH > 0.5) {
-          html += `<rect x="${x.toFixed(1)}" y="${(baseY - pH - gH).toFixed(1)}" width="${barW.toFixed(1)}" height="${gH.toFixed(1)}" rx="1" fill="#FF7A3D"/>`;
-        }
-      });
-    }
-    svg.innerHTML = html;
-  }
-
-  function renderHexGrid(tiers, heat) {
-    for (let i = 0; i < hexNodes.length && i < tiers.length; i++) {
-      const t = tiers[i];
-      const h = (heat[i] || 0) / 255;
-      const node = hexNodes[i];
-      const baseAlpha = 0.24 + ((i * 37) % 19) * 0.014;
-      const alpha = Math.min(1.0, baseAlpha + h * 0.76);
-      if (t === 0) {
-        node.setAttribute('fill', h > 0.55 ? '#E9ECEE' : '#C2CAD0');
-        node.setAttribute('fill-opacity', alpha.toFixed(2));
-        node.setAttribute('stroke', h > 0.72 ? '#FF7A3D' : '#0E1114');
-        node.setAttribute('stroke-width', h > 0.72 ? '1.1' : '0.8');
-      } else if (t === 1) {
-        node.setAttribute('fill', h > 0.55 ? '#8EC0F0' : '#6E9CC9');
-        node.setAttribute('fill-opacity', alpha.toFixed(2));
-        node.setAttribute('stroke', h > 0.72 ? '#FF7A3D' : '#0E1114');
-        node.setAttribute('stroke-width', h > 0.72 ? '1.1' : '0.8');
+  function tick(now) {
+    for (const item of moving) {
+      const t = Math.max(0, (now - item.started) / tweenMs);
+      if (t >= 1) {
+        paint(item, item.target);
+        moving.delete(item);
       } else {
-        node.setAttribute('fill', '#5E6A75');
-        node.setAttribute('fill-opacity', '0.32');
-        node.setAttribute('stroke', '#0E1114');
-        node.setAttribute('stroke-width', '0.8');
+        paint(item, item.start + (item.target - item.start) * t * (2 - t));
       }
     }
+    frame = moving.size ? requestAnimationFrame(tick) : 0;
   }
 
-  function resolveGpus(d) {
-    const gpus = (d.hardware && d.hardware.gpus) || [];
-    const hotGpu = gpus.find((g) => g.is_hot) || gpus[0] || null;
-    const coldGpu = gpus.find((g) => !g.is_hot && g !== hotGpu) || null;
-    const hotName = hotGpu ? (hotGpu.short_name || hotGpu.name) : 'Hot GPU';
-    const coldName = coldGpu ? (coldGpu.short_name || coldGpu.name) : 'Cold GPU';
-    return { gpus, hotGpu, coldGpu, hotName, coldName };
+  function settle() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    for (const item of moving) paint(item, item.target);
+    moving.clear();
   }
 
-  function renderHardware(d) {
-    const hw = d.hardware || { gpus: [], cpu_model: 'Host System', cpu_pct: 0, ram_used_gib: 0, ram_total_gib: 0 };
-    const gpus = hw.gpus || [];
-    $('tab-hw-cnt').textContent = `${gpus.length} GPU${gpus.length === 1 ? '' : 's'}`;
-
-    let html = '';
-    gpus.forEach((g) => {
-      const pct = g.vram_total_gib > 0 ? Math.min(100, (g.vram_used_gib / g.vram_total_gib) * 100) : 0;
-      const roleCls = g.is_hot ? 'hot' : 'cold';
-      const cardCls = g.is_hot ? 'hot-card' : 'cold-card';
-      const pwrStr = g.power_limit_w > 0
-        ? `${g.power_w.toFixed(1)} / ${g.power_limit_w.toFixed(0)} W · ${g.util_pct.toFixed(0)}%`
-        : `${g.power_w.toFixed(1)} W · ${g.util_pct.toFixed(0)}%`;
-      const memLabel = g.name.includes('8060S') ? 'Unified VRAM + GTT' : 'VRAM';
-      html += `
-        <div class="hw-block ${cardCls}">
-          <div class="hw-title-row">
-            <span class="hw-name">GPU ${g.index} · ${escHtml(g.name)}</span>
-            <span class="hw-tag">${g.temp_c.toFixed(0)} °C · ${escHtml(g.link)}</span>
-          </div>
-          <div class="hw-role ${roleCls}">${escHtml(g.role)}</div>
-          <div class="hw-bar"><div class="hw-bar-fill ${roleCls}" style="width:${pct.toFixed(1)}%"></div></div>
-          <div class="kv-list">
-            <div class="kv-row"><span>${memLabel}</span><span>${g.vram_used_gib.toFixed(1)} / ${g.vram_total_gib.toFixed(1)} GiB (${pct.toFixed(0)}%)</span></div>
-            <div class="kv-row"><span>Power · Util</span><span>${pwrStr}</span></div>
-            <div class="kv-row"><span>Experts held</span><span>${fmtInt(g.experts_held)}</span></div>
-            <div class="kv-row"><span>Stack</span><span>${escHtml(g.driver)}</span></div>
-          </div>
-        </div>`;
-    });
-
-    const ramPct = hw.ram_total_gib > 0 ? Math.min(100, (hw.ram_used_gib / hw.ram_total_gib) * 100) : 0;
-    const resident = (d.hybrid.hot_experts_total || 0) + (d.hybrid.cold_experts_total || 0);
-    html += `
-      <div class="hw-block">
-        <div class="hw-title-row">
-          <span class="hw-name">${escHtml(hw.cpu_model || 'Host System')}</span>
-          <span class="hw-tag">CPU ${hw.cpu_pct.toFixed(0)}%</span>
-        </div>
-        <div class="hw-role">PLE Engram mmap · Prefix Cache · Host Bridge</div>
-        <div class="hw-bar"><div class="hw-bar-fill" style="width:${ramPct.toFixed(1)}%"></div></div>
-        <div class="kv-list">
-          <div class="kv-row"><span>System RAM</span><span>${hw.ram_used_gib.toFixed(1)} / ${hw.ram_total_gib.toFixed(1)} GiB</span></div>
-          <div class="kv-row"><span>Experts resident</span><span>${fmtInt(resident)} of ${fmtInt(d.hybrid.total_experts)}</span></div>
-          <div class="kv-row"><span>Regime · Runtime</span><span>${escHtml(d.regime || '-')} · ${escHtml(d.runtime || d.mode)}</span></div>
-          <div class="kv-row"><span>Context · KV</span><span>${fmtCompact(d.max_ctx)} · ${escHtml(d.kv_quant)} · ${escHtml(d.version)}</span></div>
-        </div>
-      </div>`;
-
-    if (html !== lastHwSig) {
-      lastHwSig = html;
-      $('hw-grid').innerHTML = html;
-    }
-  }
-
-  function renderDFlash(d, hotName, coldName) {
-    const df = d.dflash;
-    const h = d.hybrid;
-    $('tab-df-badge').textContent = df.enabled
-      ? (df.total_rounds > 0 ? `${df.avg_accept.toFixed(2)}/8` : 'ON')
-      : 'OFF';
-    $('tab-df-badge').classList.toggle('hot', df.enabled && d.active !== null);
-    $('df-status').textContent = df.enabled ? 'ON (Lossless Rejection Sampling)' : 'OFF';
-    $('df-mode').textContent = df.verify_mode || '-';
-    $('df-acc').textContent = df.total_rounds > 0 ? `${df.avg_accept.toFixed(2)} / 8` : '-';
-    $('df-rounds').textContent = fmtInt(df.total_rounds);
-    $('df-copy').textContent = `${fmtInt(df.copy_draft_hits || 0)} hits`;
-    $('df-draft-ms').textContent = df.last_draft_ms > 0 ? `${df.last_draft_ms.toFixed(2)} ms` : '-';
-    $('df-verify-ms').textContent = df.last_verify_ms > 0 ? `${df.last_verify_ms.toFixed(2)} ms` : '-';
-
-    const mh = df.m_hist || [];
-    const maxM = Math.max(...mh.slice(2, 9), 1);
-    const mBox = $('m-hist-bars');
-    if (mBox.children.length !== 7) {
-      let mHtml = '';
-      for (let m = 2; m <= 8; m++) {
-        mHtml += `
-          <div class="m-row">
-            <span class="m-label">M${m}</span>
-            <div class="m-track"><div class="m-fill" id="m-fill-${m}" style="width:0%"></div></div>
-            <span class="m-cnt" id="m-cnt-${m}">0</span>
-          </div>`;
-      }
-      mBox.innerHTML = mHtml;
-    }
-    for (let m = 2; m <= 8; m++) {
-      const c = mh[m] || 0;
-      const pct = (c / maxM) * 100;
-      const fillEl = $(`m-fill-${m}`);
-      const cntEl = $(`m-cnt-${m}`);
-      if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
-      if (cntEl) cntEl.textContent = fmtInt(c);
-    }
-
-    const epl = h.experts_per_layer || (h.hot_per_layer + h.cold_per_layer) || 0;
-    const isHybridBuild = h.is_hybrid || (d.mode || '').includes('HYBRID');
-    const isAllHot = isHybridBuild && h.cold_per_layer === 0 && h.hot_per_layer > 0;
-
-    $('hyb-head').textContent = isHybridBuild
-      ? `${hotName.toUpperCase()} + ${coldName.toUpperCase()} SPLIT`
-      : `${hotName.toUpperCase()} EXECUTION`;
-    $('hyb-regime').textContent = d.regime || (h.is_hybrid ? (isAllHot ? 'All-Hot Single-GPU' : 'Hybrid Overflow') : 'Single-GPU');
-    $('lbl-hyb-hot').textContent = `${hotName} hot experts / layer`;
-    $('lbl-hyb-cold').textContent = `${coldName} cold experts / layer`;
-    $('lbl-hyb-evtx').textContent = `${hotName} spine + TX (ev_tx)`;
-    $('lbl-hyb-hip').textContent = `${coldName} cold worker (hip_cold)`;
-    $('lbl-hyb-enq').textContent = `${hotName} enqueue (enq)`;
-
-    $('hyb-hot-l').textContent = epl > 0
-      ? `${h.hot_per_layer} / ${epl} (${(100 * h.hot_per_layer / epl).toFixed(1)}%)`
-      : '-';
-    $('hyb-cold-l').textContent = epl > 0
-      ? (isAllHot ? `0 / ${epl} (All-Hot)` : `${h.cold_per_layer} / ${epl} (${(100 * h.cold_per_layer / epl).toFixed(1)}%)`)
-      : '-';
-    $('hyb-hit').textContent = epl > 0 ? `${h.hot_hit_pct.toFixed(1)}%` : '-';
-    $('hyb-zc').textContent = isAllHot ? '100.0% (0 cold)' : (h.is_hybrid && epl > 0 ? `${h.zero_cold_pct.toFixed(1)}%` : '-');
-    $('hyb-evtx').textContent = h.is_hybrid && h.ev_tx_ms > 0 ? `${h.ev_tx_ms.toFixed(2)} ms` : '-';
-    $('hyb-hip').textContent = isAllHot ? '0.00 ms (bypassed)' : (h.is_hybrid && h.hip_cold_ms > 0 ? `${h.hip_cold_ms.toFixed(2)} ms` : '-');
-    $('hyb-enq').textContent = h.is_hybrid && h.cuda_enq_ms > 0 ? `${h.cuda_enq_ms.toFixed(2)} ms` : '-';
-  }
-
-  // Toast notifications
-  let lastEventSeq = null;
-  function showToast(kind, title, detail, ts) {
-    const stack = $('toast-stack');
-    if (!stack) return;
-    while (stack.children.length >= 3) {
-      stack.firstElementChild.remove();
-    }
-    const el = document.createElement('div');
-    el.className = `toast ${kind || 'loading'}`;
-    el.innerHTML =
-      `<div class="toast-head">` +
-      `<span class="toast-title">${escHtml(title)}</span>` +
-      `<span class="toast-ts">${escHtml(ts || new Date().toTimeString().slice(0, 8))}</span>` +
-      `</div>` +
-      `<div class="toast-body">${escHtml(detail)}</div>`;
-    el.addEventListener('click', () => el.remove());
-    stack.appendChild(el);
-    const ttl = kind === 'error' ? 10000 : 6500;
-    setTimeout(() => {
-      el.classList.add('fade-out');
-      setTimeout(() => el.remove(), 260);
-    }, ttl);
-  }
-
-  function processLifecycleEvent(d) {
-    const ev = d.last_event;
-    if (!ev) return;
-    if (lastEventSeq === null) {
-      lastEventSeq = ev.seq;
+  function metric(id, target, format, scope = '', onFrame = null, empty = '—') {
+    let item = values.get(id);
+    if (!Number.isFinite(target)) {
+      moving.delete(item);
+      values.delete(id);
+      write(id, empty);
+      if (onFrame) onFrame(0);
       return;
     }
-    if (ev.seq > lastEventSeq) {
-      lastEventSeq = ev.seq;
-      if (ev.kind !== 'rebalance') {
-        showToast(ev.kind, ev.title, ev.detail, ev.ts);
-      }
+    if (!item || item.scope !== scope || snapNext || paused || offline || reduceMotion.matches || document.hidden) {
+      moving.delete(item);
+      item = { node: $(id), target, format, scope, onFrame };
+      values.set(id, item);
+      paint(item, target);
+    } else if (target !== item.target) {
+      Object.assign(item, { start: item.current, target, started: performance.now(), format, onFrame });
+      moving.add(item);
+      if (!frame) frame = requestAnimationFrame(tick);
     }
   }
 
-  // Model selector + optimistic immediate feedback
-  let lastModelsSig = '';
-  let modelBusy = false;
-  let optimisticBanner = null; // { badge, text, startedMs }
+  reduceMotion.addEventListener('change', settle);
 
-  const modelSel = $('model-select');
-  const unloadBtn = $('btn-unload');
-
-  if (modelSel) {
-    modelSel.addEventListener('change', async () => {
-      const target = modelSel.value;
-      if (!target) return;
-      const optLabel = modelSel.options[modelSel.selectedIndex]?.textContent?.replace(/ ●$/, '') || target;
-      modelBusy = true;
-      modelSel.disabled = true;
-      if (unloadBtn) unloadBtn.disabled = true;
-      optimisticBanner = {
-        badge: 'SWITCHING',
-        text: `Requesting model switch -> ${optLabel}...`,
-        startedMs: performance.now(),
-      };
-      isCurrentlyLoading = true;
-      loadingClockBaseS = 0;
-      loadingClockSyncMs = performance.now();
-      renderActivityBanner(lastSnapshot);
-      try {
-        await fetch('/api/models/load', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: target }),
-        });
-      } catch (err) {
-        showToast('error', 'Model switch request failed', String(err));
-      }
-      modelBusy = false;
-      schedulePoll(60);
+  const segments = Array.from($('yield-meter').children);
+  function drawMeter(value) {
+    segments.forEach((node, i) => {
+      const fill = String(Math.max(0, Math.min(1, value - i)));
+      if (fill !== node.style.getPropertyValue('--fill')) node.style.setProperty('--fill', fill);
     });
   }
 
-  if (unloadBtn) {
-    unloadBtn.addEventListener('click', async () => {
-      modelBusy = true;
-      unloadBtn.disabled = true;
-      if (modelSel) modelSel.disabled = true;
-      optimisticBanner = {
-        badge: 'UNLOADING',
-        text: 'Unloading current model and releasing GPU VRAM...',
-        startedMs: performance.now(),
-      };
-      renderActivityBanner(lastSnapshot);
-      try {
-        await fetch('/api/models/unload', { method: 'POST' });
-      } catch (err) {
-        showToast('error', 'Unload request failed', String(err));
-      }
-      modelBusy = false;
-      schedulePoll(60);
+  // Series come from one-second server samples. Only draw new data and keep
+  // the SVG paths mounted. Interpolating the counters never rebuilds a chart.
+  function plot(prefix, format) {
+    const box = $(prefix + '-plot');
+    const line = box.querySelector('.line');
+    const area = box.querySelector('.area');
+    const tip = box.querySelector('.tip');
+    const readout = box.querySelector('.readout');
+    let series = [];
+    let points = [];
+    let selected = null;
+    let live = false;
+
+    function inspect(index) {
+      if (!points.length) return;
+      const end = points.length - 1;
+      selected = index == null ? null : Math.min(end, Math.max(0, index));
+      const i = selected ?? end;
+      const [x, y] = points[i];
+      tip.hidden = selected == null && (!live || series[end] === 0);
+      tip.style.left = (x / 4.8) + '%';
+      tip.style.top = (y / .8) + '%';
+      readout.hidden = selected == null;
+      if (selected != null) write(readout, `${end - i}s ago · ${format(series[i])} tok/s`);
+    }
+
+    box.addEventListener('pointermove', event => {
+      const rect = box.getBoundingClientRect();
+      inspect(Math.round((event.clientX - rect.left) / rect.width * (points.length - 1)));
     });
-  }
-
-  function renderModelPicker(d) {
-    if (!modelSel) return;
-    const models = d.models || [];
-    const activeId = d.active_model_id || '';
-    const loadingId = d.loading_model_id || '';
-    const isBusy = modelBusy || !!loadingId || d.active !== null;
-
-    const sig = JSON.stringify({
-      models: models.map((m) => [m.id, m.name, m.status]),
-      activeId,
-      loadingId,
-      fallback: d.model_name,
+    box.addEventListener('pointerleave', () => inspect(null));
+    box.addEventListener('focus', () => inspect(points.length - 1));
+    box.addEventListener('blur', () => inspect(null));
+    box.addEventListener('keydown', event => {
+      const i = selected ?? (points.length - 1);
+      const keys = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: points.length - 1, Escape: null };
+      if (Object.hasOwn(keys, event.key)) {
+        event.preventDefault();
+        inspect(keys[event.key]);
+      }
     });
-    if (sig !== lastModelsSig) {
-      lastModelsSig = sig;
-      modelSel.innerHTML = '';
-      if (!activeId && !loadingId) {
-        const ph = document.createElement('option');
-        ph.value = '';
-        ph.textContent = 'No model loaded — select...';
-        ph.selected = true;
-        modelSel.appendChild(ph);
+
+    return (samples, running) => {
+      if (running === live && samples.length === series.length && samples.every((v, i) => v === series[i])) return;
+      live = running;
+      series = samples;
+      const peak = Math.max(...series, 1);
+      write(prefix + '-peak', ' · Peak ' + format(Math.max(...series, 0)));
+      points = series.map((v, i) => [
+        +(480 * i / Math.max(series.length - 1, 1)).toFixed(2),
+        +(78 - 74 * v / peak).toFixed(2),
+      ]);
+      let path = points.length ? 'M' + points[0] : '';
+      for (let i = 1; i < points.length; ++i) {
+        const [x0, y0] = points[i - 1];
+        const [x1, y1] = points[i];
+        const dx = (x1 - x0) / 3;
+        // Clamp tangent handles to the neighboring sample range. No invented peaks.
+        const clamp = y => Math.max(Math.min(y0, y1), Math.min(Math.max(y0, y1), y)).toFixed(2);
+        const a = clamp(y0 + (y1 - (points[i - 2]?.[1] ?? y0)) / 6);
+        const b = clamp(y1 - ((points[i + 1]?.[1] ?? y1) - y0) / 6);
+        path += ` C${(x0 + dx).toFixed(2)},${a} ${(x1 - dx).toFixed(2)},${b} ${x1},${y1}`;
       }
-      if (models.length === 0) {
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = d.model_name || 'No model';
-        modelSel.appendChild(opt);
-      } else {
-        for (const m of models) {
-          const opt = document.createElement('option');
-          opt.value = m.id;
-          const tag = m.status === 'loading' ? ' (loading...)' : m.status === 'loaded' ? ' ●' : '';
-          opt.textContent = `${m.name || m.id}${tag}`;
-          if ((loadingId && m.id === loadingId) || (!loadingId && m.id === activeId)) {
-            opt.selected = true;
-          }
-          modelSel.appendChild(opt);
-        }
-      }
-    }
-    modelSel.disabled = isBusy || models.length === 0;
-    if (unloadBtn) {
-      unloadBtn.hidden = !activeId && !loadingId;
-      unloadBtn.disabled = isBusy || !activeId;
-    }
+      line.setAttribute('d', path);
+      area.setAttribute('d', path ? path + ' L480,80 L0,80 Z' : '');
+      if (!points.length) tip.hidden = readout.hidden = true;
+      inspect(selected);
+    };
   }
 
-  function renderActivityBanner(d) {
-    const banner = $('activity-banner');
-    if (!banner) return;
+  const decodePlot = plot('dec', one);
+  const prefillPlot = plot('pre', integer);
 
-    if (d && d.state === 'Loading') {
-      optimisticBanner = null;
-      banner.hidden = false;
-      banner.className = 'activity-banner';
-      const detail = d.status_detail || d.model_name || 'Loading model...';
-      $('act-badge').textContent = /switching/i.test(detail) ? 'SWITCHING' : 'LOADING';
-      $('act-text').textContent = detail;
-      return;
-    }
-
-    if (optimisticBanner) {
-      banner.hidden = false;
-      banner.className = 'activity-banner';
-      $('act-badge').textContent = optimisticBanner.badge;
-      $('act-text').textContent = optimisticBanner.text;
-      return;
-    }
-
-    if (d && d.last_error) {
-      banner.hidden = false;
-      banner.className = 'activity-banner err';
-      $('act-badge').textContent = 'ERROR';
-      $('act-text').textContent = d.last_error;
-      $('act-timer').textContent = '';
-      return;
-    }
-
-    if (d && d.state === 'Unloaded') {
-      banner.hidden = false;
-      banner.className = 'activity-banner unloaded';
-      $('act-badge').textContent = 'UNLOADED';
-      $('act-text').textContent = d.status_detail || 'No model loaded · pick a model above or send a request to auto-load';
-      $('act-timer').textContent = '';
-      return;
-    }
-
-    banner.hidden = true;
+  function scope(id, text, live) {
+    write(id, text);
+    $(id).classList.toggle('live', live);
   }
 
-  function renderActiveBox(d) {
-    const ab = $('active-slot-box');
-    if (!d.active) {
-      hasActiveRequest = false;
-      ab.style.display = 'none';
-      return;
-    }
+  function renderInstruments(d) {
     const a = d.active;
-    const ctxPct = d.max_ctx > 0 ? Math.min(100, (100 * a.ctx_pos) / d.max_ctx) : 0;
-    const outPct = a.max_tokens > 0 ? Math.min(100, (100 * a.output_tokens) / a.max_tokens) : 0;
-    const tag = shortModelTag(a.model || d.active_model_id);
+    const r = d.last_request;
+    const df = d.dflash;
+    const isDecode = !!a && (d.state.startsWith('Generating') || d.state === 'Thinking');
+    const livePre = d.state === 'Prefilling' && d.live_prefill_tps > 0;
+    const dec = isDecode ? d.live_decode_tps : r?.decode_tps;
+    const activePre = !!a && a.prefill_tps > 0;
+    const pre = livePre ? d.live_prefill_tps : activePre ? a.prefill_tps : r?.prefill_tps;
+    const batch = d.state.match(/C8:\s*(\d+)/)?.[1] || (d.state.includes('C2') ? '2' : '');
+    scope('dec-scope', isDecode ? (batch ? batch + ' slots' : 'Live') : (r ? 'Last request' : 'Waiting'), isDecode);
+    scope('pre-scope', livePre ? 'Live' : activePre && !batch ? 'This prompt' : (r || activePre ? 'Last prompt' : 'Waiting'), livePre);
+    metric('dec-kpi', dec > 0 ? dec : null, one);
+    metric('pre-kpi', pre > 0 ? pre : null, integer);
+    metric('best-decode', d.best_decode_tps || null, one);
+    metric('best-prefill', d.best_prefill_tps || null, integer);
+    decodePlot(d.decode_series, isDecode);
+    prefillPlot(d.prefill_series, livePre);
 
-    if (!hasActiveRequest || ab.dataset.reqId !== a.id) {
-      hasActiveRequest = true;
-      ab.dataset.reqId = a.id;
-      ab.style.display = 'flex';
-      ab.innerHTML = `
-        <div class="active-top">
-          <span id="act-meta"></span>
-          <span id="act-rate" class="active-accent"></span>
-        </div>
-        <div class="active-top" style="color:#7E8993;font-size:11.5px">
-          <span id="act-tokens"></span>
-          <span id="act-ctx"></span>
-        </div>
-        <div class="progress-track"><div id="act-fill" class="progress-fill" style="width:0%"></div></div>`;
-      animActRate.set(a.decode_tps, true);
-      animActOut.set(a.output_tokens, true);
-    } else {
-      animActRate.set(a.decode_tps);
-      animActOut.set(a.output_tokens);
-    }
-
-    actClockBaseS = a.elapsed_s || 0;
-    actClockSyncMs = performance.now();
-
-    const metaEl = $('act-meta');
-    if (metaEl) {
-      metaEl.innerHTML = `${escHtml(a.id)} · <span class="model-chip ${tag.cls}">${escHtml(tag.label)}</span> · ${escHtml(a.endpoint)} · T=${a.temp.toFixed(2)}`;
-    }
-    const fillEl = $('act-fill');
-    if (fillEl) fillEl.style.width = `${outPct.toFixed(1)}%`;
-
-    ab.dataset.maxTok = String(a.max_tokens);
-    ab.dataset.promptTok = String(a.prompt_tokens);
-    ab.dataset.cachedTok = String(a.cached_tokens);
-    ab.dataset.ctxPos = String(a.ctx_pos);
-    ab.dataset.maxCtx = String(d.max_ctx);
-    ab.dataset.ctxPct = ctxPct.toFixed(0);
-    ab.dataset.state = d.state;
+    const hasDraft = df.enabled && a?.dflash_accept > 0;
+    const session = df.enabled && df.total_rounds ? df.avg_accept : null;
+    scope('df-scope', !df.enabled ? 'Disabled' : hasDraft ? 'This request' : 'Session', hasDraft);
+    metric('df-kpi', hasDraft ? a.dflash_accept : session, two, hasDraft ? a.id : 'session', drawMeter);
+    metric('df-draft-ms', df.enabled && df.total_rounds ? df.last_draft_ms : null, ms);
+    metric('df-verify-ms', df.enabled && df.total_rounds ? df.last_verify_ms : null, ms);
+    metric('tab-df-badge', session, x => two(x) + '/8', '', null, df.enabled ? 'On' : 'Off');
+    metric('mobile-session', hasDraft ? session : null, x => 'Session ' + two(x) + '/8', '', null, '');
+    write('tab-req-cnt', integer(d.requests_served));
+    const n = d.hardware.gpus.length;
+    write('tab-hw-cnt', n ? n + (n === 1 ? ' GPU' : ' GPUs') : '');
+    write('tab-log-badge', d.warn_count ? integer(d.warn_count) + ' warn' : '');
   }
 
-  function renderLogs(d, force = false) {
-    const allLogs = d.logs || [];
-    const modelCnt = allLogs.filter((l) => l.source === 'model').length;
-    const hint = $('log-count-hint');
-    if (hint) {
-      const pauseTxt = logLive ? '' : 'paused · ';
-      hint.textContent = `${pauseTxt}${allLogs.length} entries · ${modelCnt} model event${modelCnt === 1 ? '' : 's'}`;
+  function uptime(seconds) {
+    const pad = n => String(Math.floor(n)).padStart(2, '0');
+    return pad(seconds / 3600) + ':' + pad(seconds / 60 % 60) + ':' + pad(seconds % 60);
+  }
+
+  // Timers share a low-rate clock, independent of the render loop. Stop them
+  // at the last snapshot when disconnected or deliberately paused.
+  let clock = 0;
+  let activeBase = 0;
+  function syncClocks() {
+    clearTimeout(clock);
+    if (!snapshot || document.hidden || paused || offline) return;
+    const elapsed = (performance.now() - snapshotAt) / 1000;
+    const loading = snapshot.state === 'Loading';
+    const a = tab === 'requests' && snapshot.active;
+    if (loading) write('act-timer', one(snapshot.loading_elapsed_s + elapsed) + ' s');
+    if (a) write('act-time', one(activeBase + elapsed) + ' s');
+    if (a || loading) clock = setTimeout(syncClocks, 100);
+  }
+
+  const modelSelect = $('model-select');
+  const switchable = document.body.hasAttribute('data-model-controls');
+  let modelSignature = '';
+  function renderModel(d) {
+    const activeId = d.active_model_id;
+    const chosen = d.loading_model_id || activeId || '';
+    const name = d.models.find(m => m.id === chosen)?.name || d.model_name || 'No model loaded';
+    const parts = name.match(/^(.*) · TP=2 C(\d+)$/);
+    write('model-name', parts ? parts[1] : name);
+    write('model-label', d.state === 'Unloaded' ? 'Model' : d.state === 'Loading' ? 'Loading model' : 'Active model');
+    write('hdr-mode', d.mode);
+    write('hdr-regime', parts ? parts[2] + (parts[2] === '1' ? ' slot' : ' slots') : d.regime);
+    write('context', compact(d.max_ctx) + ' context');
+    $('context').title = integer(d.max_ctx) + ' tokens';
+    write('kv', d.kv_quant.toUpperCase() + ' KV');
+    if (!switchable) return;
+
+    const sig = JSON.stringify(d.models);
+    if (sig !== modelSignature) {
+      modelSignature = sig;
+      modelSelect.replaceChildren(new Option('Select model…', ''), ...d.models.map(m => new Option(m.name || m.id, m.id)));
+      modelSelect.options[0].disabled = true;
     }
-    if (!logLive && !force) return;
+    if (!modelAction) modelSelect.value = chosen;
+    const busy = !!(modelAction || d.active || d.loading_model_id || paused || offline);
+    modelSelect.parentElement.hidden = !d.models.length;
+    modelSelect.disabled = busy;
+    $('btn-unload').hidden = !activeId;
+    $('btn-unload').disabled = busy;
+  }
 
-    const filtered = allLogs.filter((l) => {
-      if (logFilter === 'all') return true;
-      if (logFilter === 'warn') return l.level === 'warn';
-      if (logFilter === 'models') {
-        return l.source === 'model' || /Switching|Loaded |Unloaded|Loading /i.test(l.msg);
+  function renderState() {
+    const state = snapshot?.state || 'Connecting';
+    const label = paused ? 'Paused' : offline ? 'Reconnecting' : state;
+    write('hdr-state', label);
+    $('hdr-state').className = paused ? 'paused' : offline ? 'error'
+      : state === 'Prefilling' ? 'prefill' : state === 'Loading' ? 'loading'
+      : state === 'Idle' ? 'idle' : snapshot?.active ? 'active' : '';
+    const alert = $('feed-alert');
+    alert.hidden = !offline || paused;
+    if (offline) write(alert, snapshot
+      ? 'Connection interrupted. Showing the last snapshot while reconnecting.'
+      : 'Cannot reach the metrics endpoint. Retrying…');
+    if (paused || offline) {
+      for (const id of ['dec-scope', 'pre-scope', 'df-scope']) {
+        if ($(id).classList.contains('live')) scope(id, paused ? 'Paused' : 'Last update', false);
       }
-      return true;
-    }).slice().reverse();
+    }
+    if (snapshot) renderModel(snapshot);
+    syncClocks();
+  }
 
-    const sig = `${logFilter}:${filtered.length}:${filtered[0]?.ts || ''}:${filtered[0]?.msg || ''}`;
-    if (sig === lastLogsSig && !force) return;
-    lastLogsSig = sig;
+  function renderBanner(d) {
+    const banner = $('activity-banner');
+    const action = modelAction || (d.state === 'Loading' ? 'Loading' : d.last_error ? 'Error'
+      : d.state === 'Unloaded' ? 'Unloaded' : '');
+    banner.hidden = !action;
+    banner.classList.toggle('error', action === 'Error');
+    write('act-badge', action);
+    write('act-text', modelAction ? 'Waiting for the engine…' : action === 'Error' ? d.last_error : d.status_detail || '');
+    if (d.state !== 'Loading') write('act-timer', '');
+  }
 
-    const container = $('log-list');
-    if (filtered.length === 0) {
-      container.innerHTML = `<div class="muted-line" style="padding:8px 4px">No ${logFilter === 'models' ? 'model switch' : logFilter === 'warn' ? 'warning' : ''} log entries yet.</div>`;
+  function toast(kind, title, detail, ts = '') {
+    const stack = $('toast-stack');
+    if (stack.children.length >= 3) stack.firstElementChild.remove();
+    const node = make('button', null, 'toast ' + (kind === 'error' ? 'error' : ''));
+    node.append(make('b', title), make('small', ts), make('span', detail));
+    node.title = 'Dismiss';
+    node.onclick = () => node.remove();
+    stack.append(node);
+    setTimeout(() => node.remove(), kind === 'error' ? 10000 : 6500);
+  }
+
+  async function changeModel(id) {
+    modelAction = id ? 'Switching' : 'Unloading';
+    renderModel(snapshot);
+    renderBanner(snapshot);
+    try {
+      const response = await fetch('/api/models/' + (id ? 'load' : 'unload'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: id ? JSON.stringify({ model: id }) : undefined,
+      });
+      if (!response.ok) throw new Error((await response.json()).error?.message || response.statusText);
+    } catch (error) {
+      toast('error', 'Model change failed', error.message);
+    } finally {
+      modelAction = '';
+      renderModel(snapshot);
+      renderBanner(snapshot);
+      schedule(50);
+    }
+  }
+  if (switchable) {
+    modelSelect.onchange = () => { if (modelSelect.value) changeModel(modelSelect.value); };
+    $('btn-unload').onclick = () => changeModel(null);
+  }
+
+  function renderActive(d) {
+    const a = d.active;
+    const waiting = d.queue_depth;
+    const queue = $('queue-line');
+    write(queue, waiting ? integer(waiting) + ' queued' : 'Queue empty');
+    queue.classList.toggle('warn', waiting > 0);
+    $('idle-note').hidden = !!a;
+    $('active-slot-box').hidden = !a;
+    if (!a) {
+      write('idle-note', d.state === 'Loading' ? 'Loading model…'
+        : d.state === 'Unloaded' ? 'No model loaded' : waiting ? 'Preparing next request…' : 'Waiting for requests');
+      return;
+    }
+    write('act-id', a.id);
+    write('act-meta', `${a.model} · ${a.endpoint} · T ${two(a.temp)}`);
+    metric('act-rate', a.decode_tps || null, x => one(x) + ' tok/s', a.id, null, d.state);
+    metric('act-out', a.output_tokens, integer, a.id, n => {
+      $('act-fill').style.transform = 'scaleX(' + ratio(n, a.max_tokens) + ')';
+    });
+    write('act-max', integer(a.max_tokens));
+    write('act-prompt', integer(a.prompt_tokens) + ' prompt · ' + integer(a.cached_tokens) + ' cached');
+    write('act-ctx', 'Context ' + compact(a.ctx_pos) + ' / ' + compact(d.max_ctx)
+      + ' (' + percent(ratio(a.ctx_pos, d.max_ctx) * 100) + ')');
+  }
+
+  let expanded = false;
+  const narrow = matchMedia('(max-width: 690px)');
+  narrow.addEventListener('change', () => { if (snapshot) renderHistory(snapshot.recent_requests); });
+  let recentSignature = '';
+  const toggleRecent = $('toggle-recent');
+  toggleRecent.onclick = () => {
+    expanded = !expanded;
+    renderHistory(snapshot.recent_requests);
+  };
+
+  function modelTag(model) {
+    const s = model || '—';
+    return s.length <= 14 ? s : s.match(/\d+B(?:-A\d+B)?(?:-\w+)?/i)?.[0]?.slice(0, 14) || s.slice(0, 13) + '…';
+  }
+
+  function renderHistory(recent) {
+    const limit = narrow.matches ? 4 : 8;
+    const sig = JSON.stringify([expanded, limit, recent]);
+    if (sig === recentSignature) return;
+    recentSignature = sig;
+    const records = expanded ? recent : recent.slice(0, limit);
+    toggleRecent.hidden = recent.length <= limit;
+    toggleRecent.setAttribute('aria-expanded', String(expanded));
+    write(toggleRecent, expanded ? 'Show fewer' : 'Show all ' + integer(recent.length));
+    $('empty-table').hidden = !!recent.length;
+    $('req-tbody').replaceChildren(...records.map(r => {
+      const tr = make('tr');
+      const id = make('td', r.id);
+      if (r.copy_hits) {
+        const copies = make('span', '+' + integer(r.copy_hits), 'copies');
+        copies.title = 'Copy rounds';
+        id.append(copies);
+      }
+      const name = make('td', modelTag(r.model));
+      name.title = r.model || r.endpoint;
+      const finish = make('td');
+      const kind = r.finish_reason === 'tool_calls' ? 'tools' : r.finish_reason === 'length' ? 'length' : 'stop';
+      finish.append(make('span', r.finish_reason, 'finish ' + kind));
+      const output = make('td', integer(r.output_tokens), 'num');
+      output.title = integer(r.prompt_tokens) + ' prompt · ' + integer(r.cached_tokens) + ' cached';
+      tr.append(make('td', r.time_hms), id, name, finish, output,
+        make('td', r.dflash_accept > 0 ? two(r.dflash_accept) : '—', 'num yield'),
+        make('td', one(r.decode_tps), 'num tps'), make('td', one(r.duration_s) + ' s', 'num'));
+      return tr;
+    }));
+
+    const items = recent.slice(0, 14).reverse();
+    const peak = Math.max(1, ...items.map(r => r.prompt_tokens + r.output_tokens));
+    write('bars-sub', items.length ? 'Last ' + items.length : 'Waiting');
+    $('bars-chart').replaceChildren(...items.map(r => {
+      const bar = make('div', null, 'bar');
+      bar.title = r.id + ' · ' + integer(r.prompt_tokens) + ' prompt · ' + integer(r.output_tokens) + ' generated';
+      bar.setAttribute('role', 'img');
+      bar.setAttribute('aria-label', bar.title);
+      for (const count of [r.prompt_tokens, r.output_tokens]) {
+        const part = make('i');
+        part.style.height = (100 * count / peak) + '%';
+        bar.append(part);
+      }
+      return bar;
+    }));
+  }
+
+  function renderRequests(d) {
+    renderActive(d);
+    write('tot-uptime', uptime(d.uptime_s));
+    renderHistory(d.recent_requests);
+    renderMap(d, true);
+    const r = d.last_request;
+    write('last-model', r?.model || '—');
+    write('last-prompt', r ? integer(r.prompt_tokens) + ' in ' + two(r.prefill_s) + ' s' : '—');
+    write('last-cache', r ? percent(100 * ratio(r.cached_tokens, r.prompt_tokens)) : '—');
+    write('last-decode', r ? one(r.decode_tps) + ' tok/s' : '—');
+    const pc = d.prefix_cache;
+    write('pc-cached', pc.enabled ? integer(pc.entries) + ' · ' + two(pc.used_mb / 1024) + ' GiB' : 'Disabled');
+    write('pc-hits', [pc.hits_live, pc.hits_ckpt_fast + pc.hits_ckpt_full, pc.misses].map(integer).join(' / '));
+    write('pc-evict', integer(pc.evictions));
+    for (const [id, n] of Object.entries({
+      reqs: d.requests_served, out: d.tokens_written, in: d.prompt_tokens_total, cached: d.reused_from_cache_total,
+    })) metric('tot-' + id, n, integer);
+    metric('tot-read-t', d.time_reading_s, duration);
+    metric('tot-gen-t', d.time_generating_s, duration);
+    metric('tot-avg-dec', d.avg_decode_tps || null, x => one(x) + ' tok/s');
+    metric('tot-avg-pre', d.avg_prefill_tps || null, x => integer(x) + ' tok/s');
+  }
+
+  function devices(d) {
+    const gpus = d.hardware.gpus;
+    const tp = d.mode.includes('TP=2');
+    const hybrid = d.hybrid.is_hybrid;
+    const main = tp ? gpus[0] : gpus.find(g => g.is_hot) || gpus[0];
+    const peer = tp ? gpus[1] : gpus.find(g => g !== main);
+    const name = (g, i) => g?.short_name || g?.name || 'GPU ' + i;
+    return { tp, hybrid, main: name(main, 0), peer: name(peer, 1) };
+  }
+
+  const histogram = [];
+  for (let m = 2; m <= 8; ++m) {
+    const row = make('div', null, 'hist-row');
+    const track = make('div', null, 'track');
+    const fill = make('div');
+    const count = make('span');
+    count.id = 'm-cnt-' + m;
+    track.append(fill);
+    row.append(make('span', 'M' + m), track, count);
+    $('m-hist-bars').append(row);
+    histogram.push({ m, fill, count });
+  }
+
+  // Both servers return the latest 20 completed requests, newest first.
+  // dflash_accept is zero on requests with no verify rounds.
+  const scatter = $('scatter-grid');
+  let observations = [];
+  let highlighted = 0;
+  let scatterSignature = '';
+  function inspectRequest(i) {
+    if (!observations.length) return;
+    highlighted = Math.min(observations.length - 1, Math.max(0, i));
+    observations.forEach(({ dot }, idx) => dot.classList.toggle('selected', idx === highlighted));
+    const { request: r } = observations[highlighted];
+    write('scatter-readout', `${r.id} · ${two(r.dflash_accept)}/8 · ${one(r.decode_tps)} tok/s`);
+  }
+  function selectNearest(event) {
+    const rect = scatter.getBoundingClientRect();
+    let distance = Infinity;
+    let nearest = 0;
+    observations.forEach(({ x, y }, i) => {
+      const dx = rect.left + x * rect.width - event.clientX;
+      const dy = rect.top + y * rect.height - event.clientY;
+      const d = dx * dx + dy * dy;
+      if (d < distance) { nearest = i; distance = d; }
+    });
+    if (nearest !== highlighted) inspectRequest(nearest);
+  }
+  scatter.addEventListener('pointermove', selectNearest);
+  scatter.addEventListener('pointerdown', selectNearest);
+  scatter.addEventListener('keydown', event => {
+    const keys = { ArrowRight: highlighted + 1, ArrowLeft: highlighted - 1, Home: 0, End: observations.length - 1 };
+    if (!Object.hasOwn(keys, event.key)) return;
+    event.preventDefault();
+    inspectRequest(keys[event.key]);
+    scatter.setAttribute('aria-label', 'Recent request. ' + $('scatter-readout').textContent);
+  });
+
+  function renderScatter(recent) {
+    const requests = recent.filter(r => r.dflash_accept > 0 && r.dflash_accept <= 8 && r.decode_tps > 0);
+    const sig = JSON.stringify(requests);
+    if (sig === scatterSignature) return;
+    scatterSignature = sig;
+    const peak = Math.max(...requests.map(r => r.decode_tps), 1);
+    const step = 10 ** Math.floor(Math.log10(peak));
+    const max = Math.ceil(peak * 1.05 / step) * step;
+    write('scatter-max', integer(max));
+    write('scatter-count', requests.length ? requests.length + ' with DFlash2' : '');
+    $('scatter').hidden = !requests.length;
+    observations = requests.map(request => {
+      const dot = make('i');
+      const x = request.dflash_accept / 8;
+      const y = 1 - request.decode_tps / max;
+      dot.style.left = (100 * x) + '%';
+      dot.style.top = (100 * y) + '%';
+      return { request, dot, x, y };
+    });
+    scatter.replaceChildren(...observations.map(o => o.dot));
+    if (observations.length) inspectRequest(0);
+    else write('scatter-readout', 'No completed requests with DFlash2 yet.');
+  }
+
+  function renderDFlash(d) {
+    const df = d.dflash;
+    const copies = df.copy_draft_hits;
+    const neural = df.total_rounds - copies;
+    renderScatter(d.recent_requests);
+    write('df-status', df.enabled ? 'Enabled' : 'Disabled');
+    write('df-mode', df.verify_mode || '—');
+    metric('df-acc', df.total_rounds ? df.avg_accept : null, yieldText);
+    metric('df-rounds', df.total_rounds, integer);
+    metric('df-copy', copies, integer);
+    metric('df-copy-yield', copies && df.copy_commits != null ? df.copy_commits / copies : null, two);
+    metric('df-neural-yield', neural && df.copy_commits != null ? (df.total_commits - df.copy_commits) / neural : null, two);
+    const peak = Math.max(...df.m_hist.slice(2), 1);
+    for (const { m, fill, count } of histogram) {
+      const n = df.m_hist[m] || 0;
+      fill.style.transform = 'scaleX(' + n / peak + ')';
+      metric(count.id, n, integer);
+    }
+
+    const h = d.hybrid;
+    const { tp, hybrid, main, peer } = devices(d);
+    write('hyb-head', tp ? 'Tensor parallelism' : hybrid ? 'Hybrid execution' : 'GPU execution');
+    write('hyb-regime', d.regime || d.mode);
+    write('lbl-hyb-hot', main + (tp ? ' · Rank 0' : ' hot experts / layer'));
+    write('lbl-hyb-cold', peer + (tp ? ' · Rank 1' : ' cold experts / layer'));
+    write('hyb-hot-l', !h.total_experts ? '—' : tp ? '50% width' : h.hot_per_layer + ' / ' + h.experts_per_layer);
+    write('hyb-cold-l', !h.total_experts ? '—' : tp ? '50% width' : h.cold_per_layer + ' / ' + h.experts_per_layer);
+    $('hybrid-timing').hidden = !hybrid;
+    if (hybrid) {
+      metric('hyb-hit', h.hot_hit_pct, percent);
+      metric('hyb-zc', h.zero_cold_pct, percent);
+      metric('hyb-evtx', h.ev_tx_ms || null, ms);
+      metric('hyb-hip', h.hip_cold_ms || null, ms);
+      metric('hyb-enq', h.cuda_enq_ms || null, ms);
+    }
+  }
+
+  function hardwarePanel(id, role, name, note, fields, cls) {
+    const panel = make('section', null, 'panel ' + cls);
+    const track = make('div', null, 'track');
+    const fill = make('div');
+    fill.id = id + '-memory';
+    track.append(fill);
+    const list = make('dl');
+    for (const [key, label] of Object.entries(fields)) {
+      const value = make('dd');
+      value.id = id + '-' + key;
+      list.append(make('dt', label), value);
+    }
+    panel.append(make('div', role, 'eyebrow'), make('h2', name), make('div', note, 'hw-role'), track, list);
+    return panel;
+  }
+
+  let hardwareSignature = '';
+  function renderHardware(d) {
+    const hw = d.hardware;
+    const tp = d.mode.includes('TP=2');
+    const sig = JSON.stringify([hw.cpu_model, d.mode, hw.gpus.map(g => [g.index, g.name, g.role])]);
+    if (sig !== hardwareSignature) {
+      hardwareSignature = sig;
+      settle();
+      values.clear();
+      $('hw-grid').replaceChildren(...hw.gpus.map((g, i) => hardwarePanel(
+        'gpu' + i, 'GPU ' + g.index, g.name, g.role, {
+          vram: g.name.includes('8060S') ? 'Unified VRAM + GTT' : 'VRAM',
+          power: 'Power', util: 'Utilization', temp: 'Temperature', link: 'Link',
+          experts: tp ? 'Expert width' : 'Experts held', driver: 'Driver',
+        }, i === 1 ? 'peer' : ''
+      )), hardwarePanel('cpu', 'CPU', hw.cpu_model || 'Host system', d.host, {
+        ram: 'System RAM', util: 'Utilization', experts: 'Experts resident',
+        regime: 'Regime', runtime: 'Runtime', ctx: 'Context · KV', batch: 'Max batch',
+      }, 'host-panel'));
+    }
+    hw.gpus.forEach((g, i) => {
+      const id = 'gpu' + i + '-';
+      const frac = ratio(g.vram_used_gib, g.vram_total_gib);
+      $(id + 'memory').style.transform = 'scaleX(' + frac + ')';
+      metric(id + 'vram', g.vram_used_gib, v => one(v) + ' / ' + one(g.vram_total_gib) + ' GiB');
+      metric(id + 'power', g.power_w, v => one(v) + (g.power_limit_w ? ' / ' + integer(g.power_limit_w) : '') + ' W');
+      metric(id + 'util', g.util_pct, percent);
+      metric(id + 'temp', g.temp_c, x => one(x) + ' °C');
+      write(id + 'link', g.link || '—');
+      write(id + 'driver', g.driver || '—');
+      write(id + 'experts', tp ? '50%' : integer(g.experts_held));
+    });
+    $('cpu-memory').style.transform = 'scaleX(' + ratio(hw.ram_used_gib, hw.ram_total_gib) + ')';
+    metric('cpu-ram', hw.ram_used_gib, x => one(x) + ' / ' + one(hw.ram_total_gib) + ' GiB');
+    metric('cpu-util', hw.cpu_pct, percent);
+    const h = d.hybrid;
+    write('cpu-experts', integer(h.hot_experts_total + h.cold_experts_total) + ' / ' + integer(h.total_experts));
+    write('cpu-regime', d.regime || '—');
+    write('cpu-runtime', d.runtime || d.mode);
+    write('cpu-ctx', integer(d.max_ctx) + ' · ' + d.kv_quant.toUpperCase());
+    write('cpu-batch', integer(d.max_batch));
+  }
+
+  // One bitmap per visible map. The numeric animation loop never iterates
+  // over expert cells. Cache the last 8-bit value and repaint changed cells.
+  const palette = Array.from({ length: 768 }, (_, value) => {
+    const heat = value % 256;
+    // Hybrid histograms encode a representative hot/cold tier and intensity.
+    if (value >= 256) {
+      const color = value >= 512 ? '114,194,255' : '102,232,187';
+      return 'rgba(' + color + ',' + (.25 + .75 * heat / 255) + ')';
+    }
+    const stops = [[27, 42, 53], [19, 101, 147], [39, 194, 180], [113, 237, 185], [255, 234, 176]];
+    const x = heat * 4 / 255;
+    const i = Math.min(3, Math.floor(x));
+    const color = stops[i].map((channel, c) => Math.round(channel + (stops[i + 1][c] - channel) * (x - i)));
+    return 'rgb(' + color.join(',') + ')';
+  });
+
+  function matrix(id) {
+    const canvas = $(id);
+    const ctx = canvas.getContext('2d');
+    let previous = null;
+    return (map, first, end, group) => {
+      const cols = Math.ceil((end - first) / group);
+      const rows = map.layers;
+      const width = 10 * cols;
+      const height = 12 * rows;
+      if (!previous || canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+        previous = new Int16Array(cols * rows).fill(-1);
+      }
+      for (let layer = 0; layer < rows; ++layer) {
+        const base = layer * map.experts_per_layer;
+        for (let col = 0; col < cols; ++col) {
+          const start = first + col * group;
+          const last = Math.min(end, start + group);
+          let heat = map.heat[base + start];
+          for (let e = start + 1; e < last; ++e) heat = Math.max(heat, map.heat[base + e]);
+          const index = layer * cols + col;
+          if (map.tiers) heat += map.tiers[base + start] === 1 ? 512 : 256;
+          if (previous[index] === heat) continue;
+          previous[index] = heat;
+          if (map.tiers) ctx.clearRect(col * 10, layer * 12, 8, 10);
+          ctx.fillStyle = palette[heat];
+          ctx.fillRect(col * 10, layer * 12, 8, 10);
+        }
+      }
+    };
+  }
+
+  const paintPreview = matrix('expert-preview');
+  const paintFull = matrix('expert-map');
+  const mapCanvas = $('expert-map');
+  const range = $('expert-range');
+  const locator = document.querySelector('.locator');
+  let currentMap = null;
+  let cursor = null;
+
+  function inspectCell(row, column) {
+    if (!currentMap) return;
+    const { map, first, end, real } = currentMap;
+    if (row == null) {
+      cursor = null;
+      locator.hidden = true;
+      write('map-readout', real ? 'Layers ↓  ·  Expert IDs →'
+        : map.tiers ? 'Layers ↓  ·  Expert groups →' : 'No individual routing samples');
+      return;
+    }
+    const layer = Math.max(0, Math.min(map.layers - 1, row));
+    const expert = Math.max(first, Math.min(end - 1, column));
+    cursor = { layer, expert };
+    locator.hidden = false;
+    locator.style.top = (100 * (layer + .5) / map.layers) + '%';
+    locator.style.left = (100 * (expert - first + .5) / (end - first)) + '%';
+    const heat = map.heat[layer * map.experts_per_layer + expert];
+    const name = real ? 'Expert ' : 'Group ';
+    const tier = map.tiers ? (map.tiers[layer * map.experts_per_layer + expert] ? ' · Cold' : ' · Hot') : '';
+    write('map-readout', 'Layer ' + layer + ' · ' + name + expert + tier + ' · Heat ' + heat + ' / 255');
+  }
+
+  function pointerCell(event) {
+    if (!currentMap) return;
+    const rect = mapCanvas.getBoundingClientRect();
+    const { map, first, end } = currentMap;
+    inspectCell(Math.floor((event.clientY - rect.top) / rect.height * map.layers),
+      first + Math.floor((event.clientX - rect.left) / rect.width * (end - first)));
+  }
+  mapCanvas.addEventListener('pointermove', pointerCell);
+  mapCanvas.addEventListener('pointerdown', pointerCell);
+  mapCanvas.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') inspectCell(null); });
+  mapCanvas.addEventListener('focus', () => { if (!cursor) inspectCell(0, 0); });
+  mapCanvas.addEventListener('blur', () => inspectCell(null));
+  mapCanvas.addEventListener('keydown', event => {
+    if (!currentMap) return;
+    const { layer, expert } = cursor || { layer: 0, expert: currentMap.first };
+    const keys = {
+      ArrowUp: [layer - 1, expert], ArrowDown: [layer + 1, expert],
+      ArrowLeft: [layer, expert - 1], ArrowRight: [layer, expert + 1],
+      Home: [layer, currentMap.first], End: [layer, currentMap.end - 1], Escape: [null],
+    };
+    if (Object.hasOwn(keys, event.key)) {
+      event.preventDefault();
+      inspectCell(...keys[event.key]);
+      mapCanvas.setAttribute('aria-label', 'Expert activity. ' + $('map-readout').textContent);
+    }
+  });
+  range.onchange = () => { cursor = null; renderMap(snapshot, false); };
+
+  function ticks(id, first, end, step, prefix) {
+    const labels = [];
+    for (let i = first; i < end - 1; i += step) labels.push(make('span', prefix + i));
+    labels.push(make('span', prefix + (end - 1)));
+    $(id).replaceChildren(...labels);
+  }
+
+  function renderMap(d, preview) {
+    const source = d.expert_map;
+    const real = !!(source?.layers && source.experts_per_layer && source.heat?.length === source.layers * source.experts_per_layer);
+    // Hybrid builds publish relative activity in 16 groups per layer.
+    // Older TP2 servers only pulse an illustration. Never infer expert IDs from it.
+    const h = d.hybrid;
+    const grouped = !real && h.is_hybrid && h.total_experts > 0;
+    const map = real ? source : {
+      layers: grouped ? Math.min(40, Math.ceil(h.total_experts / h.experts_per_layer)) : 40,
+      experts_per_layer: 16, heat: d.hex_heat, tiers: grouped ? d.hex_tiers : null,
+    };
+    const cols = map.experts_per_layer;
+    const rows = map.layers;
+
+    if (preview) {
+      const group = Math.ceil(cols / 64);
+      const caption = real ? `${rows} layers · Peak of ${group} per cell`
+        : grouped ? 'Hot and cold groups' : 'Illustrative activity';
+      $('preview-scale').hidden = grouped;
+      write('preview-caption', caption);
+      const canvas = $('expert-preview');
+      canvas.title = real ? 'Most recent sampled hit in each group of ' + group + ' neighboring experts'
+        : grouped ? 'Mint and blue show the hot and cold tiers' : 'This engine does not report individual router samples';
+      canvas.setAttribute('aria-label', caption);
+      paintPreview(map, 0, cols, group);
       return;
     }
 
-    container.innerHTML = filtered.map((l) => {
-      const isModel = l.source === 'model';
-      const isWarn = l.level === 'warn';
-      const lineCls = isWarn ? 'log-line lvl-warn' : isModel ? 'log-line src-model' : 'log-line';
-      const srcCls = isWarn ? 'log-src warn' : isModel ? 'log-src model' : l.source === 'hybrid' ? 'log-src hybrid' : 'log-src';
-      return `<div class="${lineCls}"><span class="log-ts">${escHtml(l.ts)}</span><span class="${srcCls}">${escHtml(l.source)}</span><span class="log-msg">${escHtml(l.msg)}</span></div>`;
-    }).join('');
+    const { tp, hybrid, main, peer } = devices(d);
+    const configChanged = !currentMap || real !== currentMap.real
+      || cols !== currentMap.map.experts_per_layer || rows !== currentMap.map.layers;
+    if (configChanged) {
+      cursor = null;
+      range.replaceChildren(new Option('All ' + cols, 'all'));
+      for (let i = 0; i < cols; i += 64) {
+        range.add(new Option(i + '–' + (Math.min(i + 64, cols) - 1), String(i)));
+      }
+      if (narrow.matches && cols > 64) range.value = '0';
+    }
+    $('range-control').hidden = !real || cols <= 64;
+    const first = Number(range.value) || 0;
+    const end = range.value === 'all' ? cols : Math.min(cols, first + 64);
+    if (configChanged || first !== currentMap.first || end !== currentMap.end) {
+      ticks('layer-axis', 0, rows, Math.ceil(rows / 4), 'L');
+      ticks('expert-axis', first, end, Math.ceil((end - first) / 4), '');
+    }
+    currentMap = { map, first, end, real };
+    paintFull(map, first, end, 1);
+    inspectCell(cursor?.layer, cursor?.expert);
+    $('heat-legend').hidden = grouped;
+    $('tier-legend').hidden = !grouped;
+    $('routing-samples').hidden = !real;
+    write('map-title', real ? 'Expert activity' : grouped ? 'Grouped activity' : 'Expert activity · Illustration');
+    write('map-dims', real
+      ? `${rows} layers × ${cols} experts · ${integer((end - first) * rows)} cells shown`
+      : grouped ? `${rows} layers × 16 groups` : '640 activity cells · No router samples');
+    write('sample-count', real ? integer(map.samples) + ' decoded rows sampled' : '');
+    write('map-note', real
+      ? 'Heat records the most recent sampled selection. It starts at 255, halves after about 350 ms and fades to zero in about 2.8 s. Prefill and unverified guesses are excluded.'
+      : grouped ? 'Brightness shows relative activity in each group. The color identifies one representative expert’s tier.'
+      : 'Illustrative activity only. Individual expert selections are unavailable on this engine.');
+    write('map-k', real ? integer(map.top_k) : '—');
+    write('map-rows', real ? integer(map.samples) : '—');
+    write('map-interval', real ? '≥ 50 ms' : '—');
+    $('shared-width').hidden = !tp;
+    write('expert-title', tp ? 'Width per expert' : hybrid ? 'Expert hit rate' : 'Placement');
+    write('lbl-tier0', main + (tp ? ' · Rank 0' : hybrid ? ' · Hot' : ''));
+    write('lbl-tier1', peer + (tp ? ' · Rank 1' : hybrid ? ' · Cold' : ''));
+    const allHot = !h.cold_per_layer;
+    metric('pct-tier0', h.total_experts ? (tp ? 50 : allHot ? 100 : h.hot_hit_pct) : null, percent);
+    metric('pct-tier1', h.total_experts ? (tp ? 50 : allHot ? 0 : h.cold_hit_pct) : null, percent);
+    write('pct-tier2', h.total_experts ? 'mmap' : '—');
+    write('experts-total', h.total_experts ? integer(h.total_experts) : '—');
+    write('experts-layer', h.experts_per_layer ? integer(h.experts_per_layer) : '—');
+    write('exp-profile-tag', !h.total_experts ? '—' : tp ? d.mode : allHot ? 'All on one GPU'
+      : h.profiled ? 'Profiled' : 'Contiguous split');
   }
+
+  let logFilter = 'all';
+  let logsPaused = null;
+  let logSignature = '';
+  function renderLogs(d) {
+    const logs = logsPaused || d.logs;
+    const sig = JSON.stringify([logFilter, !!logsPaused, logs]);
+    if (sig === logSignature) return;
+    logSignature = sig;
+    const selected = logs.filter(l => logFilter === 'all' || (logFilter === 'warn'
+      ? l.level === 'warn' || l.level === 'error' : l.source === 'model' || /Switching|Loaded |Unloaded|Loading /i.test(l.msg)));
+    const modelCount = logs.filter(l => l.source === 'model').length;
+    write('log-count-hint', (logsPaused ? 'Paused · ' : '') + selected.length + ' entries · '
+      + modelCount + (modelCount === 1 ? ' model event' : ' model events'));
+    const list = $('log-list');
+    list.replaceChildren(...selected.reverse().map(l => {
+      const kind = ['warn', 'error'].includes(l.level) ? 'warn' : l.source === 'model' ? 'model' : '';
+      const line = make('div', null, 'log-line ' + kind);
+      line.append(make('time', l.ts), make('b', l.source), make('span', l.msg));
+      return line;
+    }));
+    if (!selected.length) list.append(make('p', 'No matching log entries'));
+  }
+  const filters = ['all', 'models', 'warn'];
+  function selectFilter(filter) {
+    logFilter = filter;
+    for (const id of filters) $('log-' + id).setAttribute('aria-pressed', String(id === filter));
+    if (snapshot) renderLogs(snapshot);
+  }
+  for (const filter of filters) $('log-' + filter).onclick = () => selectFilter(filter);
+  $('log-live').onclick = () => {
+    logsPaused = logsPaused ? null : snapshot?.logs || [];
+    $('log-live').setAttribute('aria-pressed', String(!logsPaused));
+    if (snapshot) renderLogs(snapshot);
+  };
+
+  const panes = {
+    requests: renderRequests, dflash: renderDFlash, hardware: renderHardware,
+    experts: d => renderMap(d, false), logs: renderLogs,
+  };
+  const tabs = Object.keys(panes);
+  function switchTab(name, jump = false, focus = true) {
+    settle();
+    tab = name;
+    for (const id of tabs) {
+      const active = id === name;
+      $('tab-' + id).setAttribute('aria-selected', String(active));
+      $('tab-' + id).tabIndex = active ? 0 : -1;
+      $('pane-' + id).hidden = !active;
+    }
+    if (snapshot) {
+      snapNext = true;
+      panes[tab](snapshot);
+      snapNext = false;
+    }
+    if (!focus) return;
+    if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+    const btn = $('tab-' + name);
+    btn.focus({ preventScroll: true });
+    btn.scrollIntoView({ block: jump ? 'start' : 'nearest', inline: 'nearest' });
+    syncClocks();
+  }
+  tabs.forEach((name, i) => {
+    const button = $('tab-' + name);
+    button.onclick = () => switchTab(name);
+    button.onkeydown = event => {
+      const indexes = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 };
+      if (!Object.hasOwn(indexes, event.key)) return;
+      event.preventDefault();
+      switchTab(tabs[(indexes[event.key] + tabs.length) % tabs.length]);
+    };
+  });
+  $('open-map').onclick = () => switchTab('experts', true);
+  $('ticker-btn').onclick = () => { selectFilter('all'); switchTab('logs', true); };
+  $('activity-banner').onclick = () => { selectFilter('models'); switchTab('logs', true); };
 
   function render(d) {
-    lastSnapshot = d;
-    const { hotName, coldName } = resolveGpus(d);
-    const h = d.hybrid;
-    const isHybridBuild = h.is_hybrid || (d.mode || '').includes('HYBRID');
-    const isAllHot = isHybridBuild && h.cold_per_layer === 0 && h.hot_per_layer > 0;
-
-    // Lifecycle toasts & banner
-    processLifecycleEvent(d);
-    if (d.state === 'Loading') {
-      isCurrentlyLoading = true;
-      loadingClockBaseS = d.loading_elapsed_s || 0;
-      loadingClockSyncMs = performance.now();
-    } else if (!modelBusy) {
-      isCurrentlyLoading = false;
-      optimisticBanner = null;
+    const previous = snapshot;
+    const restarted = previous && d.uptime_s < previous.uptime_s;
+    if (restarted || d.active_model_id !== previous?.active_model_id) {
+      settle();
+      values.clear();
+      snapNext = true;
     }
-    renderActivityBanner(d);
-
-    // Header
-    renderModelPicker(d);
-    $('hdr-mode').textContent = d.mode;
-    $('hdr-host').textContent = d.host;
-
-    const regEl = $('hdr-regime');
-    if (regEl) {
-      if (d.state === 'Loading' || d.state === 'Unloaded' || h.total_experts === 0) {
-        regEl.hidden = true;
-      } else if (isAllHot) {
-        regEl.hidden = false;
-        regEl.textContent = 'ALL-HOT · 0 COLD';
-        regEl.className = 'regime-pill all-hot';
-        regEl.title = d.regime || 'All-Hot Single-GPU';
-      } else if (h.is_hybrid && h.cold_per_layer > 0) {
-        regEl.hidden = false;
-        regEl.textContent = `OVERFLOW ${h.hot_per_layer}/${h.cold_per_layer}`;
-        regEl.className = 'regime-pill';
-        regEl.title = d.regime || 'Hybrid Overflow';
-      } else if (d.regime) {
-        regEl.hidden = false;
-        regEl.textContent = d.regime.toUpperCase();
-        regEl.className = 'regime-pill all-hot';
-      } else {
-        regEl.hidden = true;
-      }
+    snapshot = d;
+    const now = performance.now();
+    // A long prefill can report zero elapsed on multiple consecutive polls.
+    const prevElapsed = activeBase;
+    activeBase = d.active?.elapsed_s || 0;
+    if (d.active && previous?.active?.id === d.active.id && !restarted && d.state === 'Prefilling'
+        && previous.state === d.state && !activeBase) activeBase = prevElapsed + (now - snapshotAt) / 1000;
+    snapshotAt = now;
+    offline = false;
+    if (previous && !restarted && d.last_event && d.last_event.seq > (previous.last_event?.seq || 0)) {
+      const ev = d.last_event;
+      if (ev.kind !== 'rebalance') toast(ev.kind, ev.title, ev.detail, ev.ts);
     }
-
-    const rtEl = $('hdr-runtime');
-    if (rtEl) {
-      if (d.runtime) {
-        rtEl.hidden = false;
-        rtEl.textContent = d.runtime;
-      } else {
-        rtEl.hidden = true;
-      }
-    }
-
-    const stEl = $('hdr-state');
-    const stDot = $('hdr-state-dot');
-    const emblemWrap = $('brand-emblem-wrap');
-    stEl.textContent = d.state;
-    const stCls =
-      d.state === 'Idle' ? 'idle'
-      : d.state === 'Loading' ? 'loading'
-      : d.state === 'Unloaded' ? 'unloaded'
-      : d.state === 'Prefilling' ? 'prefill'
-      : 'active';
-    stEl.className = 'state-label ' + stCls;
-    if (stDot) stDot.className = 'state-dot ' + stCls;
-    if (emblemWrap) {
-      emblemWrap.classList.toggle('live', stCls === 'active' || stCls === 'prefill');
-      emblemWrap.classList.toggle('loading', stCls === 'loading');
-    }
-
-    // Hero DECODE
-    const stStr = d.state || '';
-    const isGen = d.active !== null && (stStr.startsWith('Generating') || stStr === 'Thinking');
-    const isC2 = stStr.includes('C2');
-    const decVal = isGen ? d.live_decode_tps : (d.last_request ? d.last_request.decode_tps : 0);
-    const decKpi = $('dec-kpi');
-    if (decVal > 0) {
-      animDec.set(decVal, document.hidden);
-      if (document.hidden) decKpi.textContent = decVal.toFixed(1);
-    } else {
-      animDec.clear();
-      decKpi.textContent = '-';
-    }
-    decKpi.classList.toggle('live', isGen);
-    const lastScope = (d.last_request && d.last_request.model)
-      ? `last · ${shortModelTag(d.last_request.model)}`
-      : 'last request';
-    $('dec-scope').textContent = isGen
-      ? (isC2 ? 'live · C2' : 'live')
-      : stStr === 'Loading' ? 'switching'
-      : lastScope;
-
-    if (stStr === 'Loading') {
-      $('dec-sub').textContent = d.status_detail || 'loading model weights...';
-    } else if (d.active) {
-      const dfTxt = d.dflash.enabled ? ` · DFlash2 ${d.active.dflash_accept.toFixed(2)}/8` : '';
-      const busyTxt = isC2 ? '2 busy (C2)' : '1 busy';
-      $('dec-sub').textContent = `${busyTxt} · ${fmtInt(d.active.output_tokens)}/${fmtCompact(d.active.max_tokens)} tok${dfTxt}`;
-    } else if (stStr === 'Unloaded') {
-      $('dec-sub').textContent = 'unloaded · VRAM free';
-    } else if (d.dflash.enabled) {
-      $('dec-sub').textContent = `1 slot · idle · DFlash2 ${d.dflash.verify_mode}`;
-    } else {
-      $('dec-sub').textContent = '1 slot · idle';
-    }
-
-    const decSeries = d.decode_series || [];
-    const decCeil = niceCeil(Math.max(...decSeries, 0), 200);
-    animDecMax.set(decCeil, !animDecMax.hasValue);
-    sparkDecState = { series: decSeries, live: isGen };
-    sparkDecDirty = true;
-
-    // Hero PREFILL (live while prefilling, muted last_request prefill rate when idle!)
-    const isPre = d.state === 'Prefilling';
-    const preKpi = $('pre-kpi');
-    const lastPre = d.last_request ? d.last_request.prefill_tps : 0;
-    if (isPre && d.live_prefill_tps > 0) {
-      animPre.set(d.live_prefill_tps);
-      preKpi.classList.add('live');
-      preKpi.classList.remove('muted');
-      $('pre-unit').style.display = 'inline';
-      $('pre-scope').textContent = 'live';
-    } else if (lastPre > 0) {
-      animPre.set(lastPre);
-      preKpi.classList.remove('live');
-      preKpi.classList.add('muted');
-      $('pre-unit').style.display = 'inline';
-      $('pre-scope').textContent = 'last prefill';
-    } else {
-      animPre.clear();
-      preKpi.textContent = '-';
-      preKpi.classList.remove('live', 'muted');
-      $('pre-unit').style.display = 'none';
-      $('pre-scope').textContent = 'last prompt';
-    }
-
-    if (d.last_request) {
-      const r = d.last_request;
-      const cp = r.prompt_tokens > 0 ? Math.round((100 * r.cached_tokens) / r.prompt_tokens) : 0;
-      $('pre-sub').textContent = `last prompt ${fmtInt(r.prompt_tokens)} tok in ${r.prefill_s.toFixed(2)} s · ${cp}% cached`;
-    } else {
-      $('pre-sub').textContent = 'no prompts yet';
-    }
-
-    const preSeries = d.prefill_series || [];
-    const preCeil = niceCeil(Math.max(...preSeries, 0), 1000);
-    animPreMax.set(preCeil, !animPreMax.hasValue);
-    sparkPreState = { series: preSeries, live: isPre };
-    sparkPreDirty = true;
-
-    // Hero EXPERTS (dynamic GPU names + All-Hot awareness)
-    const eplHero = h.experts_per_layer || (h.hot_per_layer + h.cold_per_layer) || 0;
-    if (isHybridBuild) {
-      $('lbl-tier0').textContent = `${hotName} Hot`;
-      $('lbl-tier1').textContent = `${coldName} Cold`;
-      if (eplHero > 0) {
-        animTier0.set(isAllHot ? 100.0 : h.hot_hit_pct);
-        animTier1.set(isAllHot ? 0.0 : h.cold_hit_pct);
-        $('pct-tier2').textContent = 'mmap';
-      } else {
-        animTier0.clear();
-        animTier1.clear();
-        $('pct-tier0').textContent = '-';
-        $('pct-tier1').textContent = '-';
-        $('pct-tier2').textContent = '-';
-      }
-      if (d.state === 'Loading') {
-        $('exp-profile-tag').textContent = 'loading weights...';
-      } else if (d.state === 'Unloaded' || eplHero === 0) {
-        $('exp-profile-tag').textContent = 'unloaded';
-      } else if (isAllHot) {
-        $('exp-profile-tag').textContent = 'all-hot · GPU graphs';
-      } else {
-        $('exp-profile-tag').textContent = h.profiled ? 'profiled hotness' : 'contiguous split';
-      }
-      $('hex-count').textContent = eplHero > 0
-        ? `640 of ${fmtInt(h.total_experts)} shown · ${h.hot_per_layer}/${eplHero} hot`
-        : d.state === 'Loading'
-          ? `Uploading experts to ${hotName}...`
-          : 'No model loaded';
-      $('hex-legend').innerHTML = isAllHot
-        ? `<span class="hl-accent">All-Hot on ${escHtml(hotName)}</span> · 0 cold · GPU Graphs`
-        : `Bright: recent · <span class="hl-blue">Blue: ${escHtml(coldName)} cold</span>`;
-    } else {
-      $('lbl-tier0').textContent = `${hotName} VRAM`;
-      $('lbl-tier1').textContent = 'Peer GPU';
-      animTier0.set(eplHero > 0 ? 100.0 : 0);
-      animTier1.set(0);
-      $('pct-tier2').textContent = eplHero > 0 ? 'mmap' : '-';
-      $('exp-profile-tag').textContent = 'single-gpu mode';
-      $('hex-count').textContent = eplHero > 0 ? `640 of ${fmtInt(h.total_experts)} shown` : 'No model loaded';
-      $('hex-legend').textContent = `Bright: recent · ${hotName} VRAM`;
-    }
-    renderHexGrid(d.hex_tiers || [], d.hex_heat || []);
-
-    // Tab badges
-    $('tab-req-cnt').textContent = fmtInt(d.requests_served);
-    const lb = $('tab-log-badge');
-    if (d.warn_count > 0) {
-      lb.textContent = `${d.warn_count} warn`;
-      lb.className = 'tab-badge warn';
-    } else if (d.state === 'Loading') {
-      lb.textContent = 'loading';
-      lb.className = 'tab-badge warn';
-    } else {
-      lb.textContent = '';
-      lb.className = 'tab-badge';
-    }
-
-    // Queue + Active request
-    const qLine = $('queue-line');
-    if (d.state === 'Loading') {
-      qLine.textContent = d.status_detail || `Switching model -> ${d.loading_model_id || ''}...`;
-      qLine.style.color = '#E9C341';
-    } else if (d.queue_depth > 0) {
-      qLine.textContent = `${d.queue_depth} request${d.queue_depth > 1 ? 's' : ''} waiting in queue`;
-      qLine.style.color = '#FF7A3D';
-    } else if (d.state === 'Unloaded') {
-      qLine.textContent = 'Model unloaded · ready to load on demand';
-      qLine.style.color = '';
-    } else {
-      qLine.textContent = 'Queue empty · no request is waiting';
-      qLine.style.color = '';
-    }
-    renderActiveBox(d);
-
-    // Recent Requests Table (with Model chip + Copy-drafter tag)
-    const recent = d.recent_requests || [];
-    const reqSig = recent.slice(0, 8).map((r) => `${r.id}:${r.output_tokens}:${r.decode_tps.toFixed(1)}:${r.model}:${r.copy_hits}`).join('|');
-    if (reqSig !== lastReqSig) {
-      lastReqSig = reqSig;
-      const tbody = $('req-tbody');
-      if (recent.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No completed requests yet</td></tr>';
-      } else {
-        tbody.innerHTML = recent.slice(0, 8).map((r) => {
-          const fCls = r.finish_reason === 'length' ? 'fin-length' : r.finish_reason === 'tool_calls' ? 'fin-tool' : 'fin-stop';
-          const tag = shortModelTag(r.model);
-          const copyBadge = r.copy_hits > 0 ? `<span class="copy-tag" title="Suffix copy-drafter hits">cp ${r.copy_hits}</span>` : '';
-          return `<tr>
-            <td style="color:#7E8993">${escHtml(r.time_hms)}</td>
-            <td>${escHtml(r.id)} <span class="${fCls}">· ${escHtml(r.finish_reason)}</span>${copyBadge}</td>
-            <td><span class="model-chip ${tag.cls}" title="${escHtml(r.model || r.endpoint)}">${escHtml(tag.label)}</span></td>
-            <td class="num">${fmtInt(r.output_tokens)}</td>
-            <td class="num">${r.decode_tps.toFixed(1)}</td>
-            <td class="num" style="color:#A7B0B8">${r.duration_s.toFixed(1)} s</td>
-          </tr>`;
-        }).join('');
-      }
-    }
-    renderStackedBars(recent);
-
-    // Last Request / Best / Prefix Cache / Totals
-    if (d.last_request) {
-      const r = d.last_request;
-      const cp = r.prompt_tokens > 0 ? Math.round((100 * r.cached_tokens) / r.prompt_tokens) : 0;
-      const tag = shortModelTag(r.model);
-      const lm = $('last-model');
-      if (lm) {
-        lm.innerHTML = `<span class="model-chip ${tag.cls}" title="${escHtml(r.model)}">${escHtml(tag.label)}</span>`;
-      }
-      $('last-prompt').textContent = `${fmtInt(r.prompt_tokens)} tok in ${r.prefill_s.toFixed(2)} s`;
-      $('last-cache').textContent = `${cp}%`;
-      $('last-decode').textContent = `${r.decode_tps.toFixed(1)} tok/s`;
-    }
-    $('best-decode').textContent = d.best_decode_tps > 0 ? `${d.best_decode_tps.toFixed(1)} tok/s` : '-';
-    $('best-prefill').textContent = d.best_prefill_tps > 0 ? `${fmtInt(d.best_prefill_tps)} tok/s` : '-';
-
-    const pc = d.prefix_cache;
-    $('pc-cached').textContent = `${pc.entries} chat${pc.entries === 1 ? '' : 's'} · ${(pc.used_mb / 1024).toFixed(2)} GiB`;
-    $('pc-hits').textContent = `${pc.hits_live} / ${pc.hits_ckpt_fast + pc.hits_ckpt_full} / ${pc.misses}`;
-    $('pc-evict').textContent = fmtInt(pc.evictions);
-
-    $('tot-reqs').textContent = fmtInt(d.requests_served);
-    $('tot-out').textContent = fmtInt(d.tokens_written);
-    $('tot-in').textContent = fmtInt(d.prompt_tokens_total);
-    $('tot-cached').textContent = fmtInt(d.reused_from_cache_total);
-    $('tot-read-t').textContent = fmtDur(d.time_reading_s);
-    $('tot-gen-t').textContent = fmtDur(d.time_generating_s);
-    $('tot-avg-dec').textContent = d.avg_decode_tps > 0 ? `${d.avg_decode_tps.toFixed(1)} tok/s` : '-';
-    $('tot-avg-pre').textContent = d.avg_prefill_tps > 0 ? `${fmtInt(d.avg_prefill_tps)} tok/s` : '-';
-    $('tot-uptime').textContent = fmtDur(d.uptime_s);
-
-    renderDFlash(d, hotName, coldName);
-    renderHardware(d);
-    renderLogs(d, false);
-
-    // Footer
-    $('ticker-text').textContent = d.ticker_line || 'ready';
-    $('foot-summary').textContent = `${fmtInt(d.requests_served)} requests · ${fmtCompact(d.prompt_tokens_total)} prompt · ${fmtCompact(d.tokens_written)} output`;
-    const rtFoot = d.runtime ? ` · ${d.runtime}` : '';
-    $('foot-cfg').textContent = `${fmtCompact(d.max_ctx)} ${d.kv_quant.toUpperCase()} · ${d.dflash.enabled ? 'DFlash2' : 'Standard'}${rtFoot}`;
+    write('hdr-host', d.host);
+    write('hdr-uptime', uptime(d.uptime_s));
+    renderState();
+    renderBanner(d);
+    renderInstruments(d);
+    panes[tab](d);
+    write('ticker-text', d.ticker_line || 'Ready');
+    write('foot-cfg', [d.runtime, d.version].filter(Boolean).join(' · '));
+    snapNext = false;
   }
 
-  // 60fps animation frame loop for silky-smooth numbers, timers, and Y-scale easing
-  function tick(now) {
-    const dt = Math.min(0.1, Math.max(0.001, (now - lastFrameTs) / 1000));
-    lastFrameTs = now;
-
-    if (animDec.step(dt) && animDec.hasValue) {
-      $('dec-kpi').textContent = animDec.cur.toFixed(1);
-    }
-    if (animPre.step(dt) && animPre.hasValue) {
-      $('pre-kpi').textContent = fmtInt(animPre.cur);
-    }
-    if (animTier0.step(dt) && animTier0.hasValue) {
-      $('pct-tier0').textContent = `${animTier0.cur.toFixed(1)}%`;
-    }
-    if (animTier1.step(dt) && animTier1.hasValue) {
-      $('pct-tier1').textContent = `${animTier1.cur.toFixed(1)}%`;
-    }
-
-    if (isCurrentlyLoading) {
-      const elapsed = loadingClockBaseS + (now - loadingClockSyncMs) / 1000;
-      const timerEl = $('act-timer');
-      if (timerEl) timerEl.textContent = `${elapsed.toFixed(1)} s`;
-    }
-
-    if (hasActiveRequest) {
-      const ab = $('active-slot-box');
-      animActRate.step(dt);
-      animActOut.step(dt);
-      const elapsed = actClockBaseS + (now - actClockSyncMs) / 1000;
-      const rateEl = $('act-rate');
-      if (rateEl) {
-        rateEl.textContent = animActRate.target > 0
-          ? `${animActRate.cur.toFixed(1)} tok/s`
-          : (ab.dataset.state || 'Running');
-      }
-      const tokEl = $('act-tokens');
-      if (tokEl) {
-        tokEl.textContent = `Output ${fmtInt(animActOut.cur)} / ${fmtCompact(Number(ab.dataset.maxTok))} · Prompt ${fmtInt(Number(ab.dataset.promptTok))} (${fmtInt(Number(ab.dataset.cachedTok))} cached)`;
-      }
-      const ctxEl = $('act-ctx');
-      if (ctxEl) {
-        ctxEl.textContent = `Ctx ${fmtCompact(Number(ab.dataset.ctxPos))} / ${fmtCompact(Number(ab.dataset.maxCtx))} (${ab.dataset.ctxPct}%) · ${elapsed.toFixed(1)} s`;
-      }
-    }
-
-    const decScaleMoved = animDecMax.step(dt);
-    if ((sparkDecDirty || decScaleMoved) && sparkDecState.series.length >= 2) {
-      sparkDecDirty = false;
-      drawSparkline('dec-chart', 'dec-max', 'grad-dec', sparkDecState.series, animDecMax.cur, '#FF7A3D', sparkDecState.live);
-    }
-
-    const preScaleMoved = animPreMax.step(dt);
-    if ((sparkPreDirty || preScaleMoved) && sparkPreState.series.length >= 2) {
-      sparkPreDirty = false;
-      drawSparkline('pre-chart', 'pre-max', 'grad-pre', sparkPreState.series, animPreMax.cur, '#6E9CC9', sparkPreState.live);
-    }
-
-    requestAnimationFrame(tick);
-  }
-  requestAnimationFrame(tick);
-
-  // Adaptive non-overlapping polling (250ms active / 600ms idle)
-  let pollTimer = null;
-  let pollInFlight = false;
-
-  function schedulePoll(delayMs) {
-    if (pollTimer) clearTimeout(pollTimer);
-    pollTimer = setTimeout(poll, delayMs);
+  // No overlapping polls. A slow or failed fetch must not leave a stale
+  // "Generating" state, advancing timers or an enabled model selector.
+  let timer = 0;
+  let request = null;
+  function schedule(delay) {
+    clearTimeout(timer);
+    if (!paused && !document.hidden) timer = setTimeout(poll, delay);
   }
 
   async function poll() {
-    if (pollInFlight) return;
-    pollInFlight = true;
-    let nextMs = 600;
+    if (request || paused || document.hidden) return;
+    const controller = new AbortController();
+    request = controller;
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    let delay = 1000;
     try {
-      const res = await fetch('/api/metrics', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        render(data);
-        const stPoll = data.state || '';
-        const fast = modelBusy || stPoll.startsWith('Generating') || stPoll === 'Thinking' ||
-          stPoll === 'Prefilling' || stPoll === 'Loading' || data.queue_depth > 0;
-        nextMs = fast ? 250 : 600;
-      }
-    } catch (_) {
-      nextMs = 1000;
+      const response = await fetch('/api/metrics', { cache: 'no-store', signal: controller.signal });
+      if (!response.ok) throw new Error(response.statusText);
+      const d = await response.json();
+      if (request !== controller) return;
+      if (!d.dflash || !d.hybrid || !d.hardware || !d.state) throw new Error('Invalid metrics snapshot');
+      render(d);
+      delay = d.active || d.state === 'Loading' || d.queue_depth || modelAction ? 250 : 600;
+    } catch (error) {
+      if (request !== controller) return;
+      if (!offline) console.warn('Metrics unavailable', error);
+      offline = true;
+      snapNext = true;
+      settle();
+      renderState();
     } finally {
-      pollInFlight = false;
-      schedulePoll(nextMs);
+      clearTimeout(timeout);
+      if (request === controller) {
+        request = null;
+        schedule(delay);
+      }
     }
   }
 
-  poll();
+  function updateFeed() {
+    if (request) request.abort();
+    request = null;
+    clearTimeout(timer);
+    clearTimeout(clock);
+    settle();
+    snapNext = true;
+    if (!paused && !document.hidden) poll();
+  }
+
+  $('pause-feed').onclick = () => {
+    paused = !paused;
+    const button = $('pause-feed');
+    button.title = paused ? 'Resume dashboard updates' : 'Pause dashboard updates';
+    button.setAttribute('aria-label', button.title);
+    button.querySelector('use').setAttribute('href', paused ? '#play' : '#pause');
+    renderState();
+    updateFeed();
+  };
+  function followHash() {
+    const name = location.hash.slice(1);
+    const target = tabs.includes(name) ? name : 'requests';
+    if (target !== tab) switchTab(target, false, false);
+  }
+  window.addEventListener('hashchange', followHash);
+  followHash();
+  document.addEventListener('visibilitychange', updateFeed);
+  updateFeed();
 })();
