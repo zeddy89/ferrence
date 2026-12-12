@@ -56,7 +56,8 @@ def validate_run(path, run):
                     or (wide and rec.get("flags", {}).get("FERRENCE_COPY_M16") != "1")
                     or not n - 1 <= rec["commits"] <= n - 1 + eos
                     or not rec["rounds"] <= rec["commits"] <= capacity
-                    or not 0 <= rec["copies"] <= rec["rounds"]):
+                    or not 0 <= rec["copies"] <= rec["rounds"]
+                    or not math.isclose(rec["accept"] * rec["rounds"], rec["commits"])):
                 raise ValueError(f"{path} row {i} inconsistent DFlash counters")
 
 
@@ -107,10 +108,13 @@ def main():
     parser.add_argument("--allow-drift", action="store_true")
     args = parser.parse_args()
     cases = collections.defaultdict(list)
-    builds, settings = set(), set()
+    builds, settings, workloads = set(), set(), set()
     drift = total = 0
     for path in args.paths:
-        for a, b in pairs(path, args.baseline):
+        matched = list(pairs(path, args.baseline))
+        workloads.add(tuple((a["case"], a["rep"], a["request"], a["limit"])
+                            for a, _ in matched))
+        for a, b in matched:
             total += 1
             drift += not matches(a, b)
             builds.add((a["build"], b["build"]))
@@ -119,6 +123,8 @@ def main():
                 cases[(a["model"], a["case"])].append((a, b))
     if len(builds) != 1:
         raise ValueError("Compare a single pair of builds per invocation")
+    if len(workloads) != 1:
+        raise ValueError("Do not pool different prompts or output budgets across files")
     if len(settings) != 1:
         raise ValueError("Compare a single benchmark configuration per invocation")
     print("model case n exact | decode tok/s delta | committed/round | accepted % | prefill tok/s | prompt ms | wall s")

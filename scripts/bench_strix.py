@@ -27,10 +27,10 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def call(base, path, payload=None):
+def call(base, path, payload=None, timeout=900):
     data = json.dumps(payload).encode() if payload is not None else None
     req = Request(base + path, data=data, headers={"Content-Type": "application/json"})
-    with OPENER.open(req, timeout=900) as response:
+    with OPENER.open(req, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -64,6 +64,15 @@ def faults(pid):
     return int(fields[7]), int(fields[9])
 
 
+def manifest():
+    # A mostly verbatim configuration edit with a single non-repeating change.
+    lines = ["[build]", 'name = "atlas"', "jobs = 4", ""]
+    for task in ("fetch", "parse", "validate", "aggregate", "publish", "archive"):
+        lines.extend([f"[tasks.{task}]", f'command = "make {task}"',
+                      "timeout_sec = 120", "enabled = true", ""])
+    return "\n".join(lines)
+
+
 def quality(name, reply):
     text = reply if isinstance(reply, str) else reply.get("content") or ""
     words = text.split()
@@ -80,6 +89,10 @@ def quality(name, reply):
             checks["invoice_ok"] = False
     if name == "fix":
         checks["repair_ok"] = text.strip() == "for i in range(len(values) - 1, -1, -1):"
+    if name == "patch":
+        before = '[tasks.aggregate]\ncommand = "make aggregate"\ntimeout_sec = 120'
+        expected = manifest().replace(before, before.replace("120", "360"))
+        checks["patch_ok"] = text.strip() == expected.strip()
     if name == "edit":
         lines = [f"def transform_{i:02}(x): return x * {97 if i == 11 else 2*i+1} + {i}"
                  for i in range(1, 24)]
@@ -137,6 +150,9 @@ def requests_for(args, rep):
     # chat case retains the server's default reasoning behavior.
     direct = {"chat_template_kwargs": {"enable_thinking": False}}
     cases["brief"] = dict(cases["chat"], **direct)
+    cases["patch"] = dict(chat(
+        "In this TOML file, change only the timeout_sec for the aggregate task to 360. "
+        "Return the entire file exactly, with no markdown or commentary.\n\n" + manifest()), **direct)
     cases["invoice"] = dict(chat(
         "Paid invoices are B2 for $7.50 and C3 for $3.75. A1 for $14.00 is unpaid. "
         'Return only a JSON object with keys "paid" (a sorted array of paid IDs) and '
@@ -168,7 +184,8 @@ def measure(base, config, old, name, body, n, temp, rep, pid):
     path = "/v1/chat/completions" if "messages" in body else "/v1/completions"
     minor, major = faults(pid)
     start = time.perf_counter()
-    resp = call(base, path, payload)
+    # A million-token prompt can take more than 15 minutes to ingest.
+    resp = call(base, path, payload, timeout=max(900, config["ctx"] // 160))
     wall = time.perf_counter() - start
     minor_now, major_now = faults(pid)
     now = call(base, "/api/metrics")

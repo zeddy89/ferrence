@@ -5,9 +5,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from bench_strix import prime_ple, quality, requests_for
-from compare_strix import matches, pairs, rates
+from bench_strix import manifest, prime_ple, quality, requests_for
+from compare_strix import main as compare, matches, pairs, rates
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -55,6 +56,17 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cold_reflink"):
             self.read()
 
+    def test_pooled_runs_need_the_same_requests(self):
+        self.read()
+        other = self.path.with_name("second.jsonl")
+        for row in self.rows:
+            if row["case"] != "warmup":
+                row["request"] = "different workload"
+        other.write_text("".join(json.dumps(row) + "\n" for row in self.rows))
+        with patch("sys.argv", ["compare_strix.py", str(self.path), str(other)]):
+            with self.assertRaisesRegex(ValueError, "pool different prompts"):
+                compare()
+
     def test_stale_build(self):
         for row in self.rows:
             row["build"] = "same"
@@ -69,7 +81,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_mismatch(self):
         for key, value in (("request", "wrong"), ("runtime", ["other"]), ("batch", 128),
                            ("kv", "f16"), ("cached", 8), ("temp", 0.8), ("flags", {"tuned": "1"}),
-                           ("decode", 0), ("rounds", 5), ("wall_s", float("nan"))):
+                           ("decode", 0), ("rounds", 5), ("accept", 2), ("wall_s", float("nan"))):
             with self.subTest(key=key):
                 old = self.rows[1][key]
                 self.rows[1][key] = value
@@ -108,6 +120,14 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(quality("invoice", "invalid")["invoice_ok"])
         self.assertTrue(quality("fix", "for i in range(len(values) - 1, -1, -1):")["repair_ok"])
         self.assertFalse(quality("fix", "for i in range(len(values) - 1, 0, -1):")["repair_ok"])
+
+    def test_manifest_patch(self):
+        before = manifest()
+        target = before.replace('command = "make aggregate"\ntimeout_sec = 120',
+                                'command = "make aggregate"\ntimeout_sec = 360')
+        self.assertFalse(quality("patch", before)["patch_ok"])
+        self.assertFalse(quality("patch", target.replace("120", "360"))["patch_ok"])
+        self.assertTrue(quality("patch", target)["patch_ok"])
 
     def test_task_checks(self):
         changed = "\n".join(f"struct Tile{i} {{ int size; string colour; float weight; }};"
