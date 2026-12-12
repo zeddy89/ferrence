@@ -9,6 +9,33 @@ use crate::weights::{GpuTensor, LayerWeights, MixerWeights, Tp2Weights};
 use anyhow::{bail, Result};
 use std::os::raw::{c_int, c_void};
 
+impl RunEngine<'_> {
+    /// Called by the worker only after a successful, synchronized decode.
+    /// The two ranks use the same expert IDs. One compact rank-0 copy at
+    /// most every 50 ms covers all layers and all active batch slots.
+    pub fn sample_router(&mut self, width: usize) -> Option<Vec<i32>> {
+        let Self::Tp2(tp) = self else { return None };
+        let now = std::time::Instant::now();
+        if !(1..=8).contains(&width)
+            || tp.last_router_sample.is_some_and(|t| now.duration_since(t).as_millis() < 50)
+        {
+            return None;
+        }
+        tp.last_router_sample = Some(now);
+        let s = &tp.ranks[0];
+        let count = tp.hp.n_layer * width * tp.hp.n_expert_used;
+        let mut ids = vec![0i32; count];
+        unsafe {
+            if fc_set_device(s.dev) != 0
+                || fc_memcpy_d2h(ids.as_mut_ptr().cast(), s.expert_ids.ptr, count * 4) != 0
+            {
+                return None;
+            }
+        }
+        Some(ids)
+    }
+}
+
 struct RankScratch {
     dev: c_int,
     stream: *mut c_void,
@@ -2912,30 +2939,6 @@ impl<'a> RunEngine<'a> {
     }
     pub fn is_tp2(&self) -> bool {
         matches!(self, Self::Tp2(_))
-    }
-    /// Called by the worker only after a successful, synchronized decode.
-    /// The two ranks use the same expert IDs. One compact rank-0 copy at
-    /// most every 50 ms covers all layers and all active batch slots.
-    pub fn sample_router(&mut self, width: usize) -> Option<Vec<i32>> {
-        let Self::Tp2(tp) = self else { return None };
-        let now = std::time::Instant::now();
-        if !(1..=8).contains(&width)
-            || tp.last_router_sample.is_some_and(|t| now.duration_since(t).as_millis() < 50)
-        {
-            return None;
-        }
-        tp.last_router_sample = Some(now);
-        let s = &tp.ranks[0];
-        let count = tp.hp.n_layer * width * tp.hp.n_expert_used;
-        let mut ids = vec![0i32; count];
-        unsafe {
-            if fc_set_device(s.dev) != 0
-                || fc_memcpy_d2h(ids.as_mut_ptr().cast(), s.expert_ids.ptr, count * 4) != 0
-            {
-                return None;
-            }
-        }
-        Some(ids)
     }
     pub fn is_tp2_nvfp4(&self) -> bool {
         match self { Self::Pipeline(_) => false, Self::Tp2(e) => e.model.is_basalt() }
