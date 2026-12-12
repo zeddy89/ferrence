@@ -147,11 +147,20 @@ static void test_routes() {
     check(hipMemcpy(x, activations.data(), activations.size() * 4, hipMemcpyHostToDevice));
     check(hipMemcpy(experts, ids.data(), routes * 4, hipMemcpyHostToDevice));
     check(hipMemcpy(scores, prob.data(), routes * 4, hipMemcpyHostToDevice));
-    auto& ws = ensure_pf_moe(0, m + 2, top, k, n);
+    // Exercise the first route table after growth on the same kind of
+    // nonblocking stream the engine uses. Its contents must survive
+    // both the compute stream and any outstanding default-stream work.
+    hipStream_t stream;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    check(fc_release_prefill_scratch(0));
     ensure_pf_ws(0, 0, 0, routes * n);
+    auto& ws = ensure_pf_moe(0, m + 2, top, k, n, stream);
     auto* indices = reinterpret_cast<int32_t*>(ws.xsum16_sorted);
-    k_pf_moe_build_csr<<<1, 256>>>(experts, scores, ws.exp_cnt, ws.exp_off, ws.sorted_tok,
-                                  ws.sorted_wt, m, top, indices);
+    k_pf_moe_build_csr<<<1, 256, 0, stream>>>(
+        experts, scores, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, m, top, indices);
+    check(hipStreamSynchronize(stream));
+    check(hipStreamSynchronize(nullptr));
+    check(hipStreamDestroy(stream));
     std::vector<int> positions(routes), tokens(routes);
     check(hipMemcpy(positions.data(), indices, routes * 4, hipMemcpyDeviceToHost));
     check(hipMemcpy(tokens.data(), ws.sorted_tok, routes * 4, hipMemcpyDeviceToHost));
@@ -235,7 +244,7 @@ static void test_experts() {
     std::fill_n(input.begin(), k, 0.f);
     auto* w = allocate<uint8_t>(weights.size());
     auto* x = allocate<float>(input.size());
-    auto& ws = ensure_pf_moe(0, m + 2, 8, inter, k);
+    auto& ws = ensure_pf_moe(0, m + 2, 8, inter, k, nullptr);
     check(hipMemcpy(x, input.data(), input.size() * 4, hipMemcpyHostToDevice));
     check(hipMemcpy(ws.exp_cnt, count.data(), count.size() * 4, hipMemcpyHostToDevice));
     check(hipMemcpy(ws.exp_off, off.data(), off.size() * 4, hipMemcpyHostToDevice));

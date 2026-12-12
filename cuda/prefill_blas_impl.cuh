@@ -123,7 +123,7 @@ static inline FcBlockQ8_1* ensure_pf_qx(int dev, size_t need_blks) {
     return ws.qx_dense;
 }
 
-static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k = 8, int inter = 512, int K = 2048) {
+static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k, int inter, int K, cudaStream_t stream) {
     FcPrefillWs& ws = g_pf_ws[dev];
     if (M > ws.moe_max_m || top_k > ws.moe_max_tk || inter > ws.moe_max_inter || K > ws.moe_max_k) {
 #if defined(FC_STRIX_HALO)
@@ -149,8 +149,16 @@ static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k = 8, int inte
         cudaMalloc(&ws.h_sorted,      (size_t)cap * tk * it * sizeof(float));
         cudaMalloc(&ws.qh_sorted,     (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1));
         cudaMalloc(&ws.xsum16_sorted, (size_t)cap * tk * (it >> 4) * sizeof(int16_t));
+#if defined(FC_STRIX_HALO)
+        // HIP can enqueue hipMemset on the default stream. Our nonblocking
+        // compute stream must finish these clears before CSR writes route
+        // positions into xsum16_sorted on the first batch after growth.
+        cudaMemsetAsync(ws.qh_sorted, 0, (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1), stream);
+        cudaMemsetAsync(ws.xsum16_sorted, 0, (size_t)cap * tk * (it >> 4) * sizeof(int16_t), stream);
+#else
         cudaMemset(ws.qh_sorted, 0, (size_t)cap * tk * (it >> 5) * sizeof(FcBlockQ8_1));
         cudaMemset(ws.xsum16_sorted, 0, (size_t)cap * tk * (it >> 4) * sizeof(int16_t));
+#endif
         ws.moe_max_m = cap;
         ws.moe_max_tk = tk;
         ws.moe_max_inter = it;
@@ -1532,7 +1540,7 @@ int fc_moe_prefill_fused(
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
     // Allocate +16 extra safety rows in qh_sorted/xsum16_sorted so padded TM=16 reads at the end of CSR never OOB!
-    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K);
+    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K, s);
 
     const int nb_k = K >> 5;
     if (!(gate_type == FC_TYPE_BF16 && up_type == FC_TYPE_BF16)) {
@@ -1789,7 +1797,7 @@ int fc_moe_prefill_hot_only(
 ) {
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
-    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K);
+    FcPrefillWs& ws = ensure_pf_moe(dev, M + 2, top_k, inter, K, s);
 
     const FcBlockQ8_1* qx_use = (const FcBlockQ8_1*)qx_in;
     if (qx_use == nullptr) {
