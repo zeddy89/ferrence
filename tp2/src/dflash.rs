@@ -1,4 +1,6 @@
 use crate::ffi::*;
+use crate::weights::GpuTensor;
+use std::rc::Rc;
 use crate::basalt_file::{BasaltModel, ModelSource};
 use half::bf16;
 
@@ -316,8 +318,7 @@ pub struct DFlash2Drafter {
     pub n_vocab: usize,
     pub draft_vocab: usize,
     // Weights (all on Stage 1 = RTX 5080!)
-    tok_embd_copy: DevBuf,
-    tok_embd_dtype: GgmlType,
+    token_embedding: Rc<GpuTensor>,
     shortlist_head: Option<DevBuf>,
     shortlist_dt: c_int,
     vocab_remap: Option<DevBuf>,
@@ -351,7 +352,7 @@ pub struct DFlash2Drafter {
     ffn_h: DevBuf,        // [8, 6144]
     ffn_out: DevBuf,      // [8, 2048]
     embd_out: DevBuf,     // [8, 2048]
-    qx_tmp: DevBuf,       // [8, 6144/32] Q8_1
+    qx_tmp: DevBuf,       // Q8_1 for draft + injection of <16 rows. Larger calls use GEMM.
     logits_7: DevBuf,     // [7, n_vocab]
     sel_gate: DevBuf,     // [7, 256]
     part_ids: DevBuf,     // [7 * 512] i32
@@ -368,12 +369,13 @@ impl DFlash2Drafter {
     pub fn load(
         dflash_path: &Path,
         target_model: &ModelSource,
-        dev: c_int,
+        token_embedding: Rc<GpuTensor>,
         max_ctx: usize,
         max_batch: usize,
         n_vocab: usize,
         draft_vocab: usize,
     ) -> Result<Self> {
+        let dev = token_embedding.buf.dev;
         let t0 = Instant::now();
         let g = GgufModel::open(dflash_path, None)?;
 
@@ -413,10 +415,6 @@ impl DFlash2Drafter {
             .map(|x| x as usize)
             .collect();
 
-        // Duplicate target's token_embd.weight onto Stage 1 GPU (286 MB) for zero-hop embedding lookup
-        let (tok_embd_dtype, emb_bytes) = target_model.token_embd_bytes()?;
-        let tok_embd_copy = DevBuf::upload(dev, emb_bytes);
-
         let fc_w = DfTensor::load_mat(&g, "fc.weight", dev)?;
         let enc_norm = DfTensor::load(&g, "enc.output_norm.weight", dev)?;
         let output_norm = DfTensor::load(&g, "output_norm.weight", dev)?;
@@ -427,6 +425,7 @@ impl DFlash2Drafter {
         let mut layers = Vec::with_capacity(n_layer);
         let kv_cap = max_ctx.min(swa_window.max(2048) + 64);
         let kv_bytes = kv_cap * n_kv * head_dim * 2;
+        let max_batch = max_batch.min(kv_cap);
         for il in 0..n_layer {
             let p = format!("blk.{il}");
             layers.push(DfLayer {
@@ -468,7 +467,7 @@ impl DFlash2Drafter {
             n_layer, embd, n_ff, n_head, n_kv, head_dim, rope_base, rms_eps,
             conv_kern, conv_group, sel_rank, sel_top_k, swa_window, causal, max_ctx, kv_cap, n_vocab,
             draft_vocab: eff_dv,
-            tok_embd_copy, tok_embd_dtype, shortlist_head, shortlist_dt, vocab_remap, shortlist_ctx,
+            token_embedding, shortlist_head, shortlist_dt, vocab_remap, shortlist_ctx,
             fc_w, enc_norm, output_norm, sel_hidden, sel_prev, sel_next, layers,
             inp_g: f(max_batch * embd),
             inp_g_norm: f(max_batch * embd),
@@ -491,7 +490,7 @@ impl DFlash2Drafter {
             ffn_h: f(block_size * n_ff),
             ffn_out: f(block_size * embd),
             embd_out: f(block_size * embd),
-            qx_tmp: DevBuf::alloc(dev, max_batch.max(block_size) * (n_ff.max(5 * embd) / 32) * 36),
+            qx_tmp: DevBuf::alloc(dev, 15.max(block_size) * (n_ff.max(5 * embd) / 32) * 36),
             logits_7: f(n_draft * n_vocab),
             sel_gate: f(n_draft * sel_rank),
             part_ids: f(n_draft * 512),
@@ -509,7 +508,7 @@ impl DFlash2Drafter {
     pub fn load_auto(
         dflash_path: &Path,
         target_model: &ModelSource,
-        dev: c_int,
+        token_embedding: Rc<GpuTensor>,
         max_ctx: usize,
         max_batch: usize,
         n_vocab: usize,
@@ -520,26 +519,26 @@ impl DFlash2Drafter {
         if want_embedded {
             if let ModelSource::Basalt(b) = target_model {
                 if b.has_dflash2() {
-                    return Self::load_from_basalt(b, target_model, dev, max_ctx, max_batch, n_vocab, draft_vocab);
+                    return Self::load_from_basalt(b, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab);
                 }
             }
             if s.ends_with(".basalt") {
                 let b = BasaltModel::open(dflash_path)?;
-                return Self::load_from_basalt(&b, target_model, dev, max_ctx, max_batch, n_vocab, draft_vocab);
+                return Self::load_from_basalt(&b, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab);
             }
         }
-        Self::load(dflash_path, target_model, dev, max_ctx, max_batch, n_vocab, draft_vocab)
+        Self::load(dflash_path, target_model, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab)
     }
 
     pub fn load_from_basalt(
         b: &BasaltModel,
-        target_model: &ModelSource,
-        dev: c_int,
+        token_embedding: Rc<GpuTensor>,
         max_ctx: usize,
         max_batch: usize,
         n_vocab: usize,
         draft_vocab: usize,
     ) -> Result<Self> {
+        let dev = token_embedding.buf.dev;
         let t0 = Instant::now();
         let dfm = b.meta.get("dflash2").ok_or_else(|| anyhow!("missing meta.dflash2 in .basalt"))?;
         let tmap = dfm["tensors"].as_object().ok_or_else(|| anyhow!("meta.dflash2.tensors not object"))?;
@@ -570,8 +569,6 @@ impl DFlash2Drafter {
             .map(|v| v.as_u64().unwrap() as usize + 1)
             .collect();
 
-        let (tok_embd_dtype, emb_bytes) = target_model.token_embd_bytes()?;
-        let tok_embd_copy = DevBuf::upload(dev, emb_bytes);
 
         let fc_w = DfTensor::load_basalt(sec, tmap, "fc.weight", dev, false, true)?;
         let enc_norm = DfTensor::load_basalt(sec, tmap, "hidden_norm.weight", dev, true, false)?;
@@ -583,6 +580,7 @@ impl DFlash2Drafter {
         let mut layers = Vec::with_capacity(n_layer);
         let kv_cap = max_ctx.min(swa_window.max(2048) + 64);
         let kv_bytes = kv_cap * n_kv * head_dim * 2;
+        let max_batch = max_batch.min(kv_cap);
         for il in 0..n_layer {
             let p = format!("layers.{il}");
             layers.push(DfLayer {
@@ -621,7 +619,7 @@ impl DFlash2Drafter {
             n_layer, embd, n_ff, n_head, n_kv, head_dim, rope_base, rms_eps,
             conv_kern, conv_group, sel_rank, sel_top_k, swa_window, causal, max_ctx, kv_cap, n_vocab,
             draft_vocab: eff_dv,
-            tok_embd_copy, tok_embd_dtype, shortlist_head, shortlist_dt, vocab_remap, shortlist_ctx,
+            token_embedding, shortlist_head, shortlist_dt, vocab_remap, shortlist_ctx,
             fc_w, enc_norm, output_norm, sel_hidden, sel_prev, sel_next, layers,
             inp_g: f(max_batch * embd),
             inp_g_norm: f(max_batch * embd),
@@ -644,7 +642,7 @@ impl DFlash2Drafter {
             ffn_h: f(block_size * n_ff),
             ffn_out: f(block_size * embd),
             embd_out: f(block_size * embd),
-            qx_tmp: DevBuf::alloc(dev, max_batch.max(block_size) * (n_ff.max(5 * embd) / 32) * 36),
+            qx_tmp: DevBuf::alloc(dev, 15.max(block_size) * (n_ff.max(5 * embd) / 32) * 36),
             logits_7: f(n_draft * n_vocab),
             sel_gate: f(n_draft * sel_rank),
             part_ids: f(n_draft * 512),
@@ -726,6 +724,12 @@ impl DFlash2Drafter {
 
     pub fn inject_context(&mut self, features_dev: *const f32, m: usize, pos_start: usize, stream: *mut c_void) {
         if m == 0 { return; }
+        // Only the last ring's worth survives this call. Simultaneously
+        // writing two rows for the same physical slot would be a data race.
+        let skip = m.saturating_sub(self.kv_cap);
+        let pos_start = pos_start + skip;
+        let m = m - skip;
+        let features_dev = unsafe { features_dev.add(skip * self.target_layers.len() * self.embd) };
         let m_i = m as c_int;
         let embd = self.embd as c_int;
         let feat_dim = (self.target_layers.len() * self.embd) as c_int; // 10240
@@ -800,7 +804,7 @@ impl DFlash2Drafter {
             cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df cap h2d toks");
             cuda_check(fc_memcpy_h2d_async(self.d_meta.ptr, self.meta_host.ptr, 7 * 4, stream), "df cap h2d meta");
             cuda_check(fc_embed_lookup_plain(
-                self.tok_embd_copy.ptr, self.tok_embd_dtype as c_int,
+                self.token_embedding.ptr(), self.token_embedding.dt(),
                 self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
             ), "df cap embd");
 
@@ -1044,7 +1048,7 @@ impl DFlash2Drafter {
             cuda_check(fc_memcpy_h2d_async(self.blk_toks.ptr, self.blk_toks_host.ptr, self.block_size * 4, stream), "df h2d toks");
             cuda_check(fc_memcpy_h2d_async(self.d_meta.ptr, self.meta_host.ptr, 7 * 4, stream), "df h2d meta");
             cuda_check(fc_embed_lookup_plain(
-                self.tok_embd_copy.ptr, self.tok_embd_dtype as c_int,
+                self.token_embedding.ptr(), self.token_embedding.dt(),
                 self.blk_toks.as_i32(), self.inp_l.as_f32_mut(), b, embd, stream,
             ), "df embd");
 

@@ -3,6 +3,7 @@ use crate::ffi::{cuda_check, fc_device_count, fc_device_info, DevBuf, FerrenceDe
 use crate::gguf::{GgmlType, GgufModel, Qwen4HParams};
 use anyhow::Result;
 use std::os::raw::c_int;
+use std::rc::Rc;
 use std::time::Instant;
 
 pub const DEFAULT_KV_VRAM_CAP: usize = 262_144;
@@ -448,7 +449,7 @@ impl ModelWeights {
 
 pub struct Tp2Weights {
     pub devs: [c_int; 2],
-    pub tok_embd: [GpuTensor; 2],
+    pub tok_embd: [Rc<GpuTensor>; 2],
     pub layers: [Vec<LayerWeights>; 2],
     pub output_hc_norm: [GpuTensor; 2],
     pub output_hc_down: [GpuTensor; 2],
@@ -472,8 +473,8 @@ impl Tp2Weights {
 
         let (tok_dt, tok_raw) = b.gguf_tensor_bytes("token_embd.weight")?;
         let tok_embd = [
-            GpuTensor::from_bytes(dev0, tok_dt, tok_raw),
-            GpuTensor::from_bytes(dev1, tok_dt, tok_raw),
+            Rc::new(GpuTensor::from_bytes(dev0, tok_dt, tok_raw)),
+            Rc::new(GpuTensor::from_bytes(dev1, tok_dt, tok_raw)),
         ];
         bytes_per_dev[0] += tok_embd[0].buf.bytes;
         bytes_per_dev[1] += tok_embd[1].buf.bytes;

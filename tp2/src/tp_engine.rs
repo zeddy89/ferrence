@@ -3031,6 +3031,18 @@ pub enum RunEngine<'a> {
 }
 
 impl<'a> RunEngine<'a> {
+    /// The rank-0 embedding tensor already lives on the same GPU as DFlash.
+    /// The pipeline drafter runs on the other GPU and needs its own upload.
+    pub fn draft_embedding(&self, model: &ModelSource) -> Result<std::rc::Rc<GpuTensor>> {
+        match self {
+            Self::Tp2(e) => Ok(e.weights.tok_embd[0].clone()),
+            Self::Pipeline(_) => {
+                let (dtype, bytes) = model.token_embd_bytes()?;
+                Ok(std::rc::Rc::new(GpuTensor::from_bytes(self.stage1_dev(), dtype, bytes)))
+            }
+        }
+    }
+
     pub fn hp(&self) -> &Qwen4HParams {
         match self { Self::Pipeline(e) => &e.hp, Self::Tp2(e) => &e.hp }
     }

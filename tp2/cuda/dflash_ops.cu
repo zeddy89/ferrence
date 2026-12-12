@@ -403,7 +403,9 @@ __global__ void k_topk16_stage1(
 
     float best_v = -FLT_MAX;
     int32_t best_i = -1;
-    const int end4 = end & ~3;
+    // A non-multiple of four puts some rows on unaligned addresses.
+    // Walk those rows in scalar strides and leave empty CTAs empty.
+    const int end4 = (n_vocab & 3) ? start : end;
     for (int i = start + tid * 4; i < end4; i += 256 * 4) {
         const float4 v = *(const float4*)(lr + i);
         if (v.x > best_v) { best_v = v.x; best_i = i; }

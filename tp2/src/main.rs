@@ -180,7 +180,7 @@ fn main() -> Result<()> {
     if let Some(ref addr) = args.serve {
         let served = if args.served_model_names.is_empty() { vec!["qwen4-35b-a3b".to_string()] } else { args.served_model_names.clone() };
         if let Some(ref df_path) = args.dflash {
-            let mut df = dflash::DFlash2Drafter::load_auto(df_path, &gguf, eng.stage1_dev(), args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
+            let mut df = dflash::DFlash2Drafter::load_auto(df_path, &gguf, eng.draft_embedding(&gguf)?, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
             eng.enable_dflash_verify(df.target_layers.clone());
             if !args.no_graphs {
                 if args.verify_m == "auto" && std::env::var("FERRENCE_DFLASH_TREE").as_deref() == Ok("1") {
@@ -295,7 +295,7 @@ fn main() -> Result<()> {
 
     if let Some(ref df_path) = args.dflash {
         let mut df = dflash::DFlash2Drafter::load_auto(
-            df_path, &gguf, eng.stage1_dev(), args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab,
+            df_path, &gguf, eng.draft_embedding(&gguf)?, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab,
         )?;
         eng.enable_dflash_verify(df.target_layers.clone());
         let (lm_ptr, lm_dt) = eng.lm_head_info();

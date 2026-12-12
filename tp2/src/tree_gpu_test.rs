@@ -8,6 +8,61 @@ use std::path::Path;
 
 const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
 
+#[test]
+#[ignore = "needs two idle GPUs, FERRENCE_TEST_MODEL and FERRENCE_TEST_DRAFT"]
+fn large_batch_draft_ring() {
+    use crate::dflash::DFlash2Drafter;
+    use crate::tp_engine::RunEngine;
+    let path = std::env::var("FERRENCE_TEST_MODEL").unwrap();
+    let draft = std::env::var("FERRENCE_TEST_DRAFT").unwrap();
+    let model = ModelSource::open(Path::new(&path), None).unwrap();
+    let hp = model.hparams().unwrap();
+    let vocab = hp.n_vocab;
+    let embd = hp.n_embd;
+    let mut eng = RunEngine::Tp2(
+        Tp2Engine::new(&model, hp, 8192, 4096, true, true, true, true, 1).unwrap(),
+    );
+    let embedding = eng.draft_embedding(&model).unwrap();
+    assert_eq!(embedding.buf.dev, eng.stage1_dev());
+    let mut df = DFlash2Drafter::load_auto(
+        Path::new(&draft),
+        &model,
+        embedding.clone(),
+        8192,
+        4096,
+        vocab,
+        40282, // regression for a non-float4-aligned selector stride
+    )
+    .unwrap();
+    assert_eq!(std::rc::Rc::strong_count(&embedding), 3);
+    assert!(df.kv_cap < 4096);
+    let stride = df.target_layers.len() * embd;
+    eng.enable_dflash_verify(df.target_layers.clone());
+    let (head, dtype) = eng.lm_head_info();
+    let stream = eng.stage1_stream();
+    df.capture_draft_graph(head, dtype, stream);
+    let tokens: Vec<_> = (0..4096).map(|i| (i * 2371 + 321) % 45000).collect();
+    eng.forward_dflash_prefill_only(&tokens).unwrap();
+    let rows = eng.target_features_ptr();
+    df.inject_context(rows, 4096, 0, stream);
+    let large = df.snapshot_kv(stream);
+    assert_eq!(large.pos, 4096);
+    let expected = df.draft_block(760, 4096, head, dtype, stream);
+    assert!(expected.iter().all(|&v| (0..vocab as i32).contains(&v)));
+
+    // Overwrite the ring, then replay exactly its retained suffix with the
+    // original absolute positions. Compare every byte, including wraparound.
+    df.reset();
+    df.inject_context(rows, df.kv_cap, 0, stream);
+    let start = 4096 - df.kv_cap;
+    let tail = unsafe { rows.add(start * stride) };
+    df.inject_context(tail, df.kv_cap, start, stream);
+    let split = df.snapshot_kv(stream);
+    assert_eq!(split.pos, large.pos);
+    assert!(split.k_layers == large.k_layers && split.v_layers == large.v_layers);
+    assert_eq!(df.draft_block(760, 4096, head, dtype, stream), expected);
+}
+
 fn prefill(eng: &mut Tp2Engine<'_>, prefix: &[i32]) {
     eng.reset();
     for chunk in prefix.chunks(512) {
