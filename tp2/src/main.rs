@@ -4,6 +4,7 @@ mod dflash;
 mod engine;
 mod ffi;
 mod gguf;
+mod kv_snapshot;
 mod ple;
 mod server;
 mod telemetry;

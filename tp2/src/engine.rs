@@ -172,7 +172,7 @@ pub struct EnginePrefixState {
     pub gdn_pool_s1: Vec<u8>,
     pub gdn_convs: Vec<(usize, Vec<u8>)>,
     pub ple_conv: Option<Vec<u8>>,
-    pub attn_kv: Vec<(usize, Vec<u8>, Vec<u8>)>,
+    pub attn_kv: std::sync::Arc<crate::kv_snapshot::KvSnapshot>,
 }
 
 impl EnginePrefixState {
@@ -182,7 +182,7 @@ impl EnginePrefixState {
             + self.gdn_pool_s1.len()
             + self.gdn_convs.iter().map(|(_, v)| v.len()).sum::<usize>()
             + self.ple_conv.as_ref().map_or(0, |v| v.len())
-            + self.attn_kv.iter().map(|(_, k, v)| k.len() + v.len()).sum::<usize>()
+            + self.attn_kv.byte_size()
     }
 }
 
@@ -613,6 +613,7 @@ impl<'a> Qwen4Engine<'a> {
                 }
             }
         }
+        let attn_kv = crate::kv_snapshot::LiveKv::default().extend(kv_bytes, |_| attn_kv);
         EnginePrefixState { tokens, gdn_pool_s0, gdn_pool_s1, gdn_convs, ple_conv, attn_kv }
     }
 
@@ -644,7 +645,7 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
         if restore_kv {
-            for (il, kb, vb) in &st.attn_kv {
+            for (il, kb, vb) in st.attn_kv.parts.iter().flat_map(|part| &part.layers) {
                 if kb.is_empty() { continue; }
                 if let LayerState::FullAttn { k_cache, v_cache, .. } = &self.layer_states[*il] {
                     unsafe {

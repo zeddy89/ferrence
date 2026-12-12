@@ -167,6 +167,79 @@ __global__ void k_tp_pf_allreduce_bf16_sm(
     }
 }
 
+// Mapped host buffers on non-peer GPUs use PCIe in both directions.
+// While writing stripe S, consume the peer's completed stripe S-1.
+// The first and last launches only send and only receive, respectively.
+static __global__ void k_tp_pf_exchange_stripe(
+    float* __restrict__ buf, uint2* __restrict__ send,
+    const uint2* __restrict__ recv, int start, int chunk, int n4
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= chunk) return;
+    const int prev = start - chunk + i;
+    const int next = start + i;
+    uint2 p;
+    if (prev >= 0 && prev < n4) p = recv[prev];
+    if (next < n4) {
+        const float4 a = reinterpret_cast<const float4*>(buf)[next];
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(a.x, a.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(a.z, a.w);
+        send[next] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+    }
+    if (prev >= 0 && prev < n4) {
+        const float4 a = reinterpret_cast<const float4*>(buf)[prev];
+        const float2 fa0 = __bfloat1622float2(__floats2bfloat162_rn(a.x, a.y));
+        const float2 fa1 = __bfloat1622float2(__floats2bfloat162_rn(a.z, a.w));
+        const float2 fb0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.x));
+        const float2 fb1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.y));
+        reinterpret_cast<float4*>(buf)[prev] = make_float4(
+            fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+    }
+}
+
+static int tp_pf_exchange_host(
+    float* buf0, float* buf1, int n, const FcTpComm* c,
+    cudaStream_t s0, cudaStream_t s1, int slot
+) {
+    constexpr int stripes = 4;
+    const int n4 = n / 4;
+    const int chunk = (n4 + stripes - 1) / stripes;
+    const size_t offset = (size_t)slot * (c->max_pf_n / 4);
+    uint2* recv[2] = {
+        static_cast<uint2*>(c->pf_buf[0]) + offset,
+        static_cast<uint2*>(c->pf_buf[1]) + offset,
+    };
+    const cudaStream_t streams[2] = {s0, s1};
+    float* bufs[2] = {buf0, buf1};
+    for (int step = 0; step <= stripes; ++step) {
+        for (int r = 0; r < 2; ++r) {
+            cudaError_t e = cudaSetDevice(c->dev[r]);
+            if (e != cudaSuccess) return (int)e;
+            const cudaStream_t stream = streams[r];
+            if (step > 0) {
+                e = cudaStreamWaitEvent(stream, (cudaEvent_t)c->ev_pf[1-r], 0);
+                if (e != cudaSuccess) return (int)e;
+            }
+            k_tp_pf_exchange_stripe<<<(chunk + 255) / 256, 256, 0, stream>>>(
+                bufs[r], recv[1-r], recv[r], step * chunk, chunk, n4
+            );
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return (int)e;
+        }
+        // Both waits must bind to the previous recordings before either
+        // event is reused. Alternating buffers protect the final reads.
+        if (step < stripes) {
+            for (int r = 0; r < 2; ++r) {
+                cudaError_t e = cudaSetDevice(c->dev[r]);
+                if (e != cudaSuccess) return (int)e;
+                e = cudaEventRecord((cudaEvent_t)c->ev_pf[r], streams[r]);
+                if (e != cudaSuccess) return (int)e;
+            }
+        }
+    }
+    return 0;
+}
+
 static uint32_t g_pf_sm_ar_gen = 0;
 static int g_pf_sm_ar_blocks = 48;
 static uint32_t* g_pf_local_done[2] = { nullptr, nullptr };
@@ -678,6 +751,15 @@ int fc_tp_allreduce_prefill_f32(
     if (fc_pf_ar_use_bf16() && use_sm_p2p && (n & 3) == 0 && n <= c->max_pf_n) {
         const uint32_t gen = ++g_pf_sm_ar_gen;
         const int slot = (int)(gen & 1u);
+        // Keep small messages on the existing single-kernel path. Use the
+        // same generation counter across both paths, even on partial batches.
+        static const bool pipeline = [] {
+            const char* e = getenv("FERRENCE_NO_PF_PIPELINE");
+            return !(e && e[0] == '1');
+        }();
+        if (pipeline && g_tp_host_comm && n >= 256 * 2048 && (c->max_pf_n & 3) == 0) {
+            return tp_pf_exchange_host(buf0, buf1, n, c, s0, s1, slot);
+        }
         uint16_t* r0 = ((uint16_t*)c->pf_buf[0]) + (size_t)slot * c->max_pf_n;
         uint16_t* r1 = ((uint16_t*)c->pf_buf[1]) + (size_t)slot * c->max_pf_n;
         uint32_t* f0 = ((uint32_t*)c->flags[0]) + (size_t)c->n_sites * 8;

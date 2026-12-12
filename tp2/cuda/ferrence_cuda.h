@@ -506,6 +506,8 @@ int fc_tp_allreduce_hc_combine_norm_f16(
 );
 int fc_hc_norm_f16(const float* res_hc, const float* w_norm, float* xn_out, void* xn_f16_out, int M, int embd, int hc, float eps, void* stream);
 int fc_gemv_row_fp8_f16(const void* W, const void* x_f16, float* y, int M, int N, int K, void* stream);
+// M=1..8. Returns SiLU((x_bf16 @ W^T) / hc) for the TP2 low-rank HC projection.
+int fc_hc_down_silu_row_fp8_bf16(const void* W, const void* x_bf16, float* lo, int M, int lr, int hc_dim, int hc, void* stream);
 
 int fc_dflash2_select_draft_ext(const float* logits_draft, const void* sel_prev, const void* sel_next, int sel_dtype, const float* gate, int32_t anchor_tok, const int32_t* vocab_remap, int32_t* part_ids, float* part_vals, int32_t* cand_ids, float* cand_vals, int32_t* draft_out, int n_draft, int n_vocab, int top_k, int rank, void* stream);
 int fc_dflash2_select_draft_dmeta_ext(const float* logits_draft, const void* sel_prev, const void* sel_next, int sel_dtype, const float* gate, const int32_t* d_meta, const int32_t* vocab_remap, int32_t* part_ids, float* part_vals, int32_t* cand_ids, float* cand_vals, int32_t* draft_out, int n_draft, int n_vocab, int top_k, int rank, void* stream);

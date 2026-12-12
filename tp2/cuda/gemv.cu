@@ -1215,9 +1215,22 @@ __global__ void k_dense_gate_up_swiglu_dp4a_q8_0_tile(
 __global__ void k_moe_build_groups(
     const int32_t* __restrict__ expert_ids, // [M, top_k]
     MoeGroupMeta* __restrict__ meta,
-    int M, int top_k
+    int M, int top_k, const float* __restrict__ x, __half2* __restrict__ packed
 ) {
     const int tid = threadIdx.x; // 0..63
+    // CTA 0 groups the routes. Other CTAs pack 512 activations apiece,
+    // pairing lane j with j+8 in each group of 16 as required by NVFP4.
+    if (blockIdx.x != 0) {
+        const int vec = (blockIdx.x - 1) * 64 + tid;
+        const int lo = (vec >> 1) * 16 + (vec & 1) * 4;
+        const float4 a = *reinterpret_cast<const float4*>(x + lo);
+        const float4 b = *reinterpret_cast<const float4*>(x + lo + 8);
+        packed[vec * 4 + 0] = __floats2half2_rn(a.x, b.x);
+        packed[vec * 4 + 1] = __floats2half2_rn(a.y, b.y);
+        packed[vec * 4 + 2] = __floats2half2_rn(a.z, b.z);
+        packed[vec * 4 + 3] = __floats2half2_rn(a.w, b.w);
+        return;
+    }
     __shared__ int s_eid_to_u[256];
     __shared__ int s_cnt[64];
     __shared__ int s_n_u;
@@ -2198,10 +2211,17 @@ int fc_moe_gate_up_swiglu_q8_1(
     size_t grb = host_row_bytes(gate_type, K);
     size_t urb = host_row_bytes(up_type, K);
     MoeGroupMeta* gm = nullptr;
+    __half2* packed = nullptr;
     if (M >= 2 && M <= 8 && top_k == 8) {
         int dev = 0; cudaGetDevice(&dev);
         gm = g_moe_grp[dev];
-        k_moe_build_groups<<<1, 64, 0, s>>>(expert_ids, gm, M, top_k);
+        // Reuse the down-projection workspace until gate/up completes on this stream.
+        if (gate_type == FC_TYPE_NVFP4 && up_type == FC_TYPE_NVFP4 &&
+            (K & 511) == 0 && (size_t)M * K * sizeof(__half) <= 64 * 2048 * sizeof(float)) {
+            packed = reinterpret_cast<__half2*>(g_moe_down_tmp[dev]);
+        }
+        const int pack_blocks = packed ? M * (K / 512) : 0;
+        k_moe_build_groups<<<1 + pack_blocks, 64, 0, s>>>(expert_ids, gm, M, top_k, x_fb, packed);
     }
     if (gate_type == FC_TYPE_NVFP4 && up_type == FC_TYPE_NVFP4) {
         const size_t g_exp_stride = 16 + (size_t)inter * grb;
@@ -2209,15 +2229,24 @@ int fc_moe_gate_up_swiglu_q8_1(
         if (gm != nullptr) {
             if ((K & 511) == 0) {
                 dim3 b_g(32, 8);
-                dim3 g_g((inter + 7) / 8, 64);
-                k_moe_gate_up_nvfp4_grouped_smem<<<g_g, b_g, 0, s>>>(
-                    (const uint8_t*)W_gate, g_exp_stride, grb,
-                    (const uint8_t*)W_up,   u_exp_stride, urb,
-                    x_fb, gm, h_out, top_k, inter, K
-                );
+                // The number of distinct experts cannot exceed the number of routes.
+                dim3 g_g((inter + 7) / 8, M * top_k);
+                if (packed) {
+                    k_moe_gate_up_nvfp4_grouped_smem<true><<<g_g, b_g, 0, s>>>(
+                        (const uint8_t*)W_gate, g_exp_stride, grb,
+                        (const uint8_t*)W_up,   u_exp_stride, urb,
+                        x_fb, packed, gm, h_out, top_k, inter, K
+                    );
+                } else {
+                    k_moe_gate_up_nvfp4_grouped_smem<false><<<g_g, b_g, 0, s>>>(
+                        (const uint8_t*)W_gate, g_exp_stride, grb,
+                        (const uint8_t*)W_up,   u_exp_stride, urb,
+                        x_fb, nullptr, gm, h_out, top_k, inter, K
+                    );
+                }
             } else {
                 dim3 b_g(32, 4);
-                dim3 g_g((inter + 3) / 4, 64);
+                dim3 g_g((inter + 3) / 4, M * top_k);
                 k_moe_gate_up_nvfp4_grouped<<<g_g, b_g, 0, s>>>(
                     (const uint8_t*)W_gate, g_exp_stride, grb,
                     (const uint8_t*)W_up,   u_exp_stride, urb,
@@ -2297,14 +2326,14 @@ int fc_moe_down_combine_q8_1(
             float* tmp = g_moe_down_tmp[dev];
             if (inter == 256) {
                 dim3 b_g(32, 8);
-                dim3 g_g((N + 127) / 128, 64);
+                dim3 g_g((N + 127) / 128, M * top_k);
                 k_moe_down_nvfp4_grouped_k256<<<g_g, b_g, 0, s>>>(
                     (const uint8_t*)W_down, d_exp_stride, drb,
                     h_fb, expert_weights, gm, tmp, top_k, N
                 );
             } else {
                 dim3 b_g(32, 4);
-                dim3 g_g((N + 3) / 4, 64);
+                dim3 g_g((N + 3) / 4, M * top_k);
                 k_moe_down_nvfp4_grouped<<<g_g, b_g, 0, s>>>(
                     (const uint8_t*)W_down, d_exp_stride, drb,
                     h_fb, expert_weights, gm, tmp, top_k, N, inter
@@ -2517,16 +2546,21 @@ int fc_gemv_q8_1_triple(
 }
 
 
+} // extern "C"
+
 static float* g_fp8_tc_part[8] = {nullptr};
 
-int fc_gemv_row_fp8_f16(
-    const void* W, const void* x_f16, float* y, int M, int N, int K, void* stream
+// Apply SiLU only after the full FP32 reduction and row scale. The raw GEMV
+// specialization retains the original output for callers outside TP2.
+template <bool HC_SILU>
+static int launch_row_fp8_bf16(
+    const void* W, const void* x_bf16, float* y, int M, int N, int K, float inv_hc, void* stream
 ) {
     size_t rb = host_row_bytes(FC_TYPE_ROW_FP8, K);
     cudaStream_t s = (cudaStream_t)stream;
     if (M == 1) {
-        k_gemm_row_fp8_h2_256cta<1, 4><<<dim3(N, 1), dim3(32, 4), 0, s>>>(
-            (const uint8_t*)W, rb, (const __nv_bfloat16*)x_f16, y, 1, N, K
+        k_gemm_row_fp8_h2_256cta<1, 4, HC_SILU><<<dim3(N, 1), dim3(32, 4), 0, s>>>(
+            (const uint8_t*)W, rb, (const __nv_bfloat16*)x_bf16, y, 1, N, K, inv_hc
         );
     } else {
         static int g_fp8_vtc = -1;
@@ -2539,18 +2573,29 @@ int fc_gemv_row_fp8_f16(
             if (!g_fp8_tc_part[dev]) cudaMalloc(&g_fp8_tc_part[dev], (size_t)16 * 8 * 512 * sizeof(float));
             const int sk = K / 512;
             k_gemm_row_fp8_tc_m8_bf16_sk16<<<dim3(N / 16, sk), dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W, rb, (const __nv_bfloat16*)x_f16, g_fp8_tc_part[dev], M, N, K
+                (const uint8_t*)W, rb, (const __nv_bfloat16*)x_bf16, g_fp8_tc_part[dev], M, N, K
             );
-            k_gemm_row_fp8_tc_m8_reduce<<<dim3((N + 127) / 128, M), 128, 0, s>>>(
-                g_fp8_tc_part[dev], (const uint8_t*)W, rb, y, M, N, K, sk
+            k_gemm_row_fp8_tc_m8_reduce<HC_SILU><<<dim3((N + 127) / 128, M), 128, 0, s>>>(
+                g_fp8_tc_part[dev], (const uint8_t*)W, rb, y, M, N, K, sk, inv_hc
             );
         } else {
-            k_gemm_row_fp8_h2_256cta<8, 4><<<dim3(N, 1), dim3(32, 4), 0, s>>>(
-                (const uint8_t*)W, rb, (const __nv_bfloat16*)x_f16, y, M, N, K
+            k_gemm_row_fp8_h2_256cta<8, 4, HC_SILU><<<dim3(N, 1), dim3(32, 4), 0, s>>>(
+                (const uint8_t*)W, rb, (const __nv_bfloat16*)x_bf16, y, M, N, K, inv_hc
             );
         }
     }
     return (int)cudaGetLastError();
 }
 
-} // extern "C" 
+extern "C" int fc_gemv_row_fp8_f16(
+    const void* W, const void* x_f16, float* y, int M, int N, int K, void* stream
+) {
+    return launch_row_fp8_bf16<false>(W, x_f16, y, M, N, K, 1.0f, stream);
+}
+
+extern "C" int fc_hc_down_silu_row_fp8_bf16(
+    const void* W, const void* x_bf16, float* lo, int M, int lr, int hc_dim, int hc, void* stream
+) {
+    if (M < 1 || M > 8 || hc < 1) return -1;
+    return launch_row_fp8_bf16<true>(W, x_bf16, lo, M, lr, hc_dim, 1.0f / (float)hc, stream);
+}

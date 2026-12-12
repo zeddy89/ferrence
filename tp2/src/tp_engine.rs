@@ -4,6 +4,7 @@ use crate::engine::{EnginePrefixState, Qwen4Engine, TOPK_BLOCKS, TOPK_CANDIDATES
 use crate::ffi::*;
 use crate::gguf::Qwen4HParams;
 use crate::ple;
+use crate::kv_snapshot::{split_range, LiveKv};
 use crate::weights::{GpuTensor, LayerWeights, MixerWeights, Tp2Weights};
 use anyhow::{bail, Result};
 use std::os::raw::{c_int, c_void};
@@ -242,11 +243,13 @@ struct TpVerifyRankBufs {
     ple_saved_normed: Option<DevBuf>,
     verify_logits_half: DevBuf, // [8, vocab_half]
     graphs: [*mut c_void; 9],
+    // 0 commits the entire snapshot. 1..=7 replay that many accepted rows.
+    rollback_graphs: [*mut c_void; 8],
 }
 
 impl Drop for TpVerifyRankBufs {
     fn drop(&mut self) {
-        for &g in &self.graphs {
+        for &g in self.graphs.iter().chain(&self.rollback_graphs) {
             if !g.is_null() {
                 unsafe { let _ = fc_graph_exec_destroy(g); }
             }
@@ -279,6 +282,7 @@ pub struct Tp2Engine<'a> {
     graph_m1: [*mut c_void; 2],
     pub use_graphs: bool,
     pub history_tokens: Vec<i32>,
+    live_kv: LiveKv,
     pub pos: usize,
     pub max_ctx: usize,
     pub vram_ctx: usize,
@@ -494,6 +498,7 @@ impl<'a> Tp2Engine<'a> {
             graph_m1: [std::ptr::null_mut(); 2],
             use_graphs,
             history_tokens: Vec::with_capacity(max_ctx),
+            live_kv: LiveKv::default(),
             pos: 0,
             max_ctx,
             vram_ctx,
@@ -527,6 +532,7 @@ impl<'a> Tp2Engine<'a> {
             cuda_check(unsafe { fc_stream_sync(self.ranks[rank].stream) }, "tp reset sync");
         }
         self.pos = 0;
+        self.live_kv.reset();
         self.history_tokens.clear();
         for rank in 0..2 {
             cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp reset dev");
@@ -608,19 +614,21 @@ impl<'a> Tp2Engine<'a> {
                     if !skip_norm {
                         cuda_check(fc_hc_norm_f16(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), s.qx_xn.ptr, m, embd, hc, hp.rms_eps, s.stream), "tp hc_norm_f16");
                     }
-                    cuda_check(fc_gemv_row_fp8_f16(w_down.ptr(), s.qx_xn.ptr, s.lo_inject.as_f32_mut(), m, lr, hc_dim, s.stream), "tp hc_down_f16");
+                    cuda_check(fc_hc_down_silu_row_fp8_bf16(
+                        w_down.ptr(), s.qx_xn.ptr, s.lo.as_f32_mut(), m, lr, hc_dim, hc, s.stream,
+                    ), "tp hc_down_silu_bf16");
                 } else {
                     if !skip_norm {
                         cuda_check(fc_hc_norm_q8_1(res_hc_ptr, w_norm.f32_ptr(), s.xn.as_f32_mut(), s.qx_xn.ptr, m, embd, hc, hp.rms_eps, s.stream), "tp hc_norm_q8");
                     }
                     cuda_check(fc_gemv_q8_1(w_down.ptr(), w_down.dt(), s.qx_xn.ptr, s.xn.as_f32(), s.lo_inject.as_f32_mut(), m, lr, hc_dim, s.stream), "tp hc_down");
+                    cuda_check(fc_hc_scale_silu_split(s.lo_inject.as_f32(), s.lo.as_f32_mut(), std::ptr::null_mut(), m, lr, hc, 0, s.stream), "tp hc_silu");
                 }
                 if let Some(wi) = w_inject {
                     if has_inject {
                         cuda_check(fc_gemv(wi.ptr(), wi.dt(), s.xn.as_f32(), s.inject.as_f32_mut(), m, hc, hc_dim, s.stream), "tp hc_inj");
                     }
                 }
-                cuda_check(fc_hc_scale_silu_split(s.lo_inject.as_f32(), s.lo.as_f32_mut(), std::ptr::null_mut(), m, lr, hc, 0, s.stream), "tp hc_silu");
                 cuda_check(fc_hc_up_pre_mix(w_up.ptr(), w_up.dt(), s.lo.as_f32(), s.xn.as_f32(), s.cur.as_f32_mut(), m, embd, hc, lr, s.stream), "tp hc_up");
             }
         }
@@ -640,7 +648,9 @@ impl<'a> Tp2Engine<'a> {
         gdn_rec: Option<GdnVerifyRec>,
         skip_attn_norm: bool,
         tap_out: Option<(*mut f32, c_int, c_int)>,
+        state_only: bool,
     ) {
+        debug_assert!(!state_only || (m >= 16 && !use_dpos && gdn_rec.is_none()));
         let embd = hp.n_embd as c_int;
         let hc = hp.hc as c_int;
         let hc_dim = embd * hc;
@@ -716,6 +726,7 @@ impl<'a> Tp2Engine<'a> {
                     } else {
                         cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "tp gdn_recr");
                     }
+                    if state_only { return; }
                     if m >= 16 {
                         cuda_check(fc_gdn_norm_sigmoid_gate(s.gdn_out.as_f32(), qkv_z_p, gw.ssm_norm.f32_ptr(), s.gdn_normed.as_f32_mut(), m, n_v, hd, qkv_dim, total_qkvz, hp.rms_eps, s.stream), "tp gdn_norm");
                         cuda_check(fc_blas_gemm(gw.ssm_out.ptr(), gw.ssm_out.dt(), s.gdn_normed.as_f32(), s.block_out.as_f32_mut(), m, embd, d_inner, s.stream), "tp blas_gdn_out");
@@ -781,6 +792,7 @@ impl<'a> Tp2Engine<'a> {
                                 k_cache, v_cache,
                                 m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
                             ), "tp attn_prep_q8");
+                            if state_only { return; }
                             if m < 16 {
                                 cuda_check(fc_attn_gqa_causal_gated_q8_1_kvq8(
                                     s.q_rot.as_f32(), s.attn_gate.as_f32(),
@@ -802,6 +814,7 @@ impl<'a> Tp2Engine<'a> {
                                 k_cache, v_cache,
                                 m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
                             ), "tp attn_prep");
+                            if state_only { return; }
                             if m < 16 {
                                 cuda_check(fc_attn_gqa_causal_gated_q8_1(
                                     s.q_rot.as_f32(), s.attn_gate.as_f32(),
@@ -995,7 +1008,7 @@ impl<'a> Tp2Engine<'a> {
                 let skip_in = il > 0 && self.hp.ple_layer != Some(il);
                 Self::run_layer_mixer(
                     s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], self.layer_states[rank][il].as_ptrs(),
-                    self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), 1, 0, true, None, skip_in, None,
+                    self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), 1, 0, true, None, skip_in, None, false,
                 );
                 unsafe {
                     cuda_check(fc_tp_allreduce_hc_combine_norm_f16(
@@ -1136,13 +1149,15 @@ impl<'a> Tp2Engine<'a> {
 
         for il in 0..self.hp.n_layer {
             let skip_in = il > 0 && self.hp.ple_layer != Some(il) && (use_p2p_kernel || m_i >= 16);
+            // Intermediate chunks only need the last layer's KV or recurrent state.
+            let state_only = !compute_logit && m >= 16 && il + 1 == self.hp.n_layer;
             for rank in 0..2 {
                 cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp lmix dev");
                 let s = &self.ranks[rank];
                 Self::run_layer_mixer(
                     s, &self.hp, &self.hp_loc,
                     &self.weights.layers[rank][il], self.layer_states[rank][il].as_ptrs(),
-                    self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), m_i, pos_start, false, None, skip_in, None,
+                    self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), m_i, pos_start, false, None, skip_in, None, state_only,
                 );
                 if use_p2p_kernel {
                     unsafe {
@@ -1155,6 +1170,7 @@ impl<'a> Tp2Engine<'a> {
                     }
                 }
             }
+            if state_only { break; }
             if !use_p2p_kernel {
                 unsafe {
                     cuda_check(fc_tp_allreduce_prefill_f32(
@@ -1297,6 +1313,7 @@ impl<'a> Tp2Engine<'a> {
                 gdn_snap, spec_ssm_ptrs, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
                 ple_snap, ple_saved_normed, verify_logits_half,
                 graphs: [std::ptr::null_mut(); 9],
+                rollback_graphs: [std::ptr::null_mut(); 8],
             });
         }
         let [vr0, vr1]: [TpVerifyRankBufs; 2] = rbufs.try_into().ok().unwrap();
@@ -1307,6 +1324,9 @@ impl<'a> Tp2Engine<'a> {
         self.verify = Some(TpVerifyBufs { ranks: [vr0, vr1], target_features, tap_layers });
         if self.use_graphs {
             self.capture_verify_graphs();
+            if std::env::var("FERRENCE_NO_ROLLBACK_GRAPHS").as_deref() != Ok("1") {
+                self.capture_rollback_graphs();
+            }
         }
     }
 
@@ -1369,7 +1389,7 @@ impl<'a> Tp2Engine<'a> {
                     } else { None };
                     Self::run_layer_mixer(
                         s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], self.layer_states[rank][il].as_ptrs(),
-                        self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), m_i, 0, true, rec, skip_in, tap_out,
+                        self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), m_i, 0, true, rec, skip_in, tap_out, false,
                     );
                     if self.hp.ple_layer == Some(il) {
                         if let Some(ref psv) = vr.ple_saved_normed {
@@ -1516,6 +1536,8 @@ impl<'a> Tp2Engine<'a> {
 
         for il in 0..self.hp.n_layer {
             let skip_in = il > 0 && self.hp.ple_layer != Some(il) && (use_p2p_kernel || m_i >= 16);
+            // DFlash taps read the mixed input before the state update in run_layer_mixer.
+            let state_only = !compute_logit && !snapshot_for_rollback && m >= 16 && il + 1 == self.hp.n_layer;
             for rank in 0..2 {
                 cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp df ldev");
                 let s = &self.ranks[rank];
@@ -1536,7 +1558,7 @@ impl<'a> Tp2Engine<'a> {
                 } else { None };
                 Self::run_layer_mixer(
                     s, &self.hp, &self.hp_loc, &self.weights.layers[rank][il], self.layer_states[rank][il].as_ptrs(),
-                    self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), m_i, pos_start, false, rec, skip_in, tap_out,
+                    self.ple_conv_states[rank].as_ref().map(|b| b.as_f32_mut()), m_i, pos_start, false, rec, skip_in, tap_out, state_only,
                 );
                 if snapshot_for_rollback && self.hp.ple_layer == Some(il) {
                     if let Some(ref psv) = vr.ple_saved_normed {
@@ -1556,6 +1578,7 @@ impl<'a> Tp2Engine<'a> {
                     }
                 }
             }
+            if state_only { break; }
             if !use_p2p_kernel {
                 unsafe {
                     cuda_check(fc_tp_allreduce_prefill_f32(
@@ -1653,56 +1676,83 @@ impl<'a> Tp2Engine<'a> {
         Ok(self.merge_argmax_host(n_out))
     }
 
+    fn capture_rollback_graphs(&mut self) {
+        // Each rank has private, stable state and scratch buffers. Replay uses
+        // the same stream as verify, so these graphs need no extra barriers.
+        for rank in 0..2 {
+            let stream = self.ranks[rank].stream;
+            let mut graphs = [std::ptr::null_mut(); 8];
+            cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp rb cap dev");
+            cuda_check(unsafe { fc_stream_sync(stream) }, "tp rb cap sync");
+            for (replay_rows, graph) in graphs.iter_mut().enumerate() {
+                cuda_check(unsafe { fc_stream_begin_capture(stream) }, "tp rb cap begin");
+                self.enqueue_rollback(rank, replay_rows);
+                cuda_check(unsafe { fc_stream_end_capture(stream, graph) }, "tp rb cap end");
+            }
+            self.verify.as_mut().unwrap().ranks[rank].rollback_graphs = graphs;
+        }
+    }
+
     pub fn rollback_verify(&mut self, block_len: usize, n_commit: usize) {
+        // A verify block always commits at least its anchor token. Only the
+        // CPU history depends on how many speculative rows were discarded.
+        assert!(n_commit > 0 && n_commit <= block_len && block_len <= 8);
+        let replay_rows = if n_commit == block_len {
+            0
+        } else {
+            let drop_n = block_len - n_commit;
+            self.pos -= drop_n;
+            self.history_tokens.truncate(self.history_tokens.len() - drop_n);
+            n_commit
+        };
         let vb = self.verify.as_ref().unwrap();
-        if n_commit == block_len {
-            for rank in 0..2 {
-                let dev = self.weights.devs[rank];
-                let s = &self.ranks[rank];
-                let vr = &vb.ranks[rank];
-                unsafe {
-                    cuda_check(fc_set_device(dev), "tp cm dev");
-                    cuda_check(fc_memcpy_d2d_async(self.gdn_pools[rank].ptr, vr.gdn_snap.ptr, self.gdn_pools[rank].bytes, s.stream), "tp cm gdn");
-                    for il in 0..self.hp.n_layer {
-                        if let (TpLayerState::Gdn { conv_state, .. }, Some(ref csnap)) = (&self.layer_states[rank][il], &vr.conv_snaps[il]) {
-                            cuda_check(fc_memcpy_d2d_async(conv_state.ptr, csnap.ptr, conv_state.bytes, s.stream), "tp cm conv");
-                        }
+        for rank in 0..2 {
+            cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp rb dev");
+            let graph = vb.ranks[rank].rollback_graphs[replay_rows];
+            if graph.is_null() {
+                self.enqueue_rollback(rank, replay_rows);
+            } else {
+                cuda_check(unsafe { fc_graph_launch(graph, self.ranks[rank].stream) }, "tp rb launch");
+            }
+        }
+    }
+
+    fn enqueue_rollback(&self, rank: usize, replay_rows: usize) {
+        let s = &self.ranks[rank];
+        let vr = &self.verify.as_ref().unwrap().ranks[rank];
+        if replay_rows == 0 {
+            unsafe {
+                cuda_check(fc_memcpy_d2d_async(self.gdn_pools[rank].ptr, vr.gdn_snap.ptr, self.gdn_pools[rank].bytes, s.stream), "tp cm gdn");
+                for il in 0..self.hp.n_layer {
+                    if let (TpLayerState::Gdn { conv_state, .. }, Some(ref csnap)) = (&self.layer_states[rank][il], &vr.conv_snaps[il]) {
+                        cuda_check(fc_memcpy_d2d_async(conv_state.ptr, csnap.ptr, conv_state.bytes, s.stream), "tp cm conv");
                     }
                 }
             }
             return;
         }
-        let drop_n = block_len - n_commit;
-        self.pos -= drop_n;
-        self.history_tokens.truncate(self.history_tokens.len() - drop_n);
 
-        let nc = n_commit as c_int;
+        let nc = replay_rows as c_int;
         let n_k = self.hp_loc.ssm_n_group as c_int; // 8
         let n_v = self.hp_loc.ssm_dt_rank as c_int; // 16
         let hd = self.hp_loc.ssm_d_state as c_int; // 128
         let qkv_dim_loc = ((2 * self.hp_loc.ssm_n_group + self.hp_loc.ssm_dt_rank) * self.hp_loc.ssm_d_state) as c_int; // 4096
         let total_qkvz_loc = qkv_dim_loc + self.hp_loc.ssm_d_inner as c_int; // 6144
 
-        for rank in 0..2 {
-            let dev = self.weights.devs[rank];
-            let s = &self.ranks[rank];
-            let vr = &vb.ranks[rank];
-            unsafe {
-                cuda_check(fc_set_device(dev), "tp rb dev");
-                if let (Some(ref ps), Some(ref pcs), Some(ref psv)) = (&vr.ple_snap, &self.ple_conv_states[rank], &vr.ple_saved_normed) {
-                    cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, s.stream), "tp rb ple");
-                    cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, 8192, 9, 8192, s.stream), "tp rb ple adv");
-                }
-                for il in 0..self.hp.n_layer {
-                    if let TpLayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[rank][il] {
-                        cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), vr.saved_qkv_raw[il].as_ref().unwrap().as_f32(), nc, qkv_dim_loc, 3, total_qkvz_loc, s.stream), "tp rb cadv");
-                        cuda_check(fc_gdn_recurrence(
-                            vr.saved_qkv_conv[il].as_ref().unwrap().as_f32(),
-                            vr.saved_gate[il].as_ref().unwrap().as_f32(),
-                            vr.saved_beta[il].as_ref().unwrap().as_f32(),
-                            *ssm_ptr, s.gdn_out.as_f32_mut(), nc, n_k, n_v, hd, s.stream,
-                        ), "tp rb gdn");
-                    }
+        unsafe {
+            if let (Some(ref ps), Some(ref pcs), Some(ref psv)) = (&vr.ple_snap, &self.ple_conv_states[rank], &vr.ple_saved_normed) {
+                cuda_check(fc_memcpy_d2d_async(pcs.ptr, ps.ptr, pcs.bytes, s.stream), "tp rb ple");
+                cuda_check(fc_conv_state_advance(pcs.as_f32_mut(), psv.as_f32(), nc, 8192, 9, 8192, s.stream), "tp rb ple adv");
+            }
+            for il in 0..self.hp.n_layer {
+                if let TpLayerState::Gdn { conv_state, ssm_ptr } = &self.layer_states[rank][il] {
+                    cuda_check(fc_conv_state_advance(conv_state.as_f32_mut(), vr.saved_qkv_raw[il].as_ref().unwrap().as_f32(), nc, qkv_dim_loc, 3, total_qkvz_loc, s.stream), "tp rb cadv");
+                    cuda_check(fc_gdn_recurrence(
+                        vr.saved_qkv_conv[il].as_ref().unwrap().as_f32(),
+                        vr.saved_gate[il].as_ref().unwrap().as_f32(),
+                        vr.saved_beta[il].as_ref().unwrap().as_f32(),
+                        *ssm_ptr, s.gdn_out.as_f32_mut(), nc, n_k, n_v, hd, s.stream,
+                    ), "tp rb gdn");
                 }
             }
         }
@@ -1836,7 +1886,7 @@ impl<'a> Tp2Engine<'a> {
         total
     }
 
-    pub fn snapshot_prefix(&self) -> EnginePrefixState {
+    pub fn snapshot_prefix(&mut self) -> EnginePrefixState {
         for rank in 0..2 {
             unsafe {
                 cuda_check(fc_set_device(self.weights.devs[rank]), "tp snap sdev");
@@ -1864,46 +1914,50 @@ impl<'a> Tp2Engine<'a> {
         let kv_row_bytes = if self.kv_q8 { 272 } else { self.hp_loc.head_dim * 2 };
         let kv_bytes = pos * self.hp_loc.n_head_kv * kv_row_bytes;
         let mut gdn_convs = Vec::new();
-        let mut attn_kv = Vec::new();
+        let cap = self.vram_ctx * self.hp_loc.n_head_kv * kv_row_bytes;
+        // Recurrent state changes on every step, but committed attention rows are immutable.
         for rank in 0..2 {
             unsafe { cuda_check(fc_set_device(self.weights.devs[rank]), "tp snap ldev"); }
             for (il, st) in self.layer_states[rank].iter().enumerate() {
-                let key = il * 2 + rank;
-                match st {
-                    TpLayerState::Gdn { conv_state, .. } => {
-                        let mut cv = vec![0u8; conv_state.bytes];
-                        unsafe {
-                            cuda_check(fc_memcpy_d2h(cv.as_mut_ptr() as *mut c_void, conv_state.ptr, conv_state.bytes), "tp snap conv");
-                        }
-                        gdn_convs.push((key, cv));
+                if let TpLayerState::Gdn { conv_state, .. } = st {
+                    let mut cv = vec![0u8; conv_state.bytes];
+                    unsafe {
+                        cuda_check(fc_memcpy_d2h(cv.as_mut_ptr().cast(), conv_state.ptr, cv.len()), "tp snap conv");
                     }
-                    TpLayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, .. } => {
-                        let mut kb = vec![0u8; kv_bytes];
-                        let mut vb = vec![0u8; kv_bytes];
-                        if kv_bytes > 0 {
-                            let row_stride = self.hp_loc.n_head_kv * kv_row_bytes;
-                            let vram_bytes = (pos.min(self.vram_ctx)) * row_stride;
-                            let spill_bytes = kv_bytes.saturating_sub(vram_bytes);
-                            unsafe {
-                                if vram_bytes > 0 {
-                                    cuda_check(fc_memcpy_d2h(kb.as_mut_ptr() as *mut c_void, k_cache.ptr, vram_bytes), "tp snap k");
-                                    cuda_check(fc_memcpy_d2h(vb.as_mut_ptr() as *mut c_void, v_cache.ptr, vram_bytes), "tp snap v");
-                                }
-                                if spill_bytes > 0 {
-                                    if let (Some(ks), Some(vs)) = (k_spill.as_ref(), v_spill.as_ref()) {
-                                        let ks_h = ks.host_mapped.expect("k_spill host_mapped") as *const u8;
-                                        let vs_h = vs.host_mapped.expect("v_spill host_mapped") as *const u8;
-                                        std::ptr::copy_nonoverlapping(ks_h, kb.as_mut_ptr().add(vram_bytes), spill_bytes);
-                                        std::ptr::copy_nonoverlapping(vs_h, vb.as_mut_ptr().add(vram_bytes), spill_bytes);
-                                    }
-                                }
-                            }
-                        }
-                        attn_kv.push((key, kb, vb));
-                    }
+                    gdn_convs.push((il * 2 + rank, cv));
                 }
             }
         }
+        let attn_kv = self.live_kv.extend(kv_bytes, |start| {
+            let (gpu_len, spill_start) = split_range(start, kv_bytes, cap);
+            let len = kv_bytes - start;
+            let read = |cache: &DevBuf, spill: &Option<DevBuf>| {
+                let mut out = vec![0u8; len];
+                unsafe {
+                    if gpu_len > 0 {
+                        assert!(start + gpu_len <= cache.bytes);
+                        cuda_check(fc_memcpy_d2h(out.as_mut_ptr().cast(), cache.ptr.byte_add(start), gpu_len), "tp snap kv");
+                    }
+                    if gpu_len < len {
+                        let spill = spill.as_ref().expect("missing KV spill");
+                        assert!(spill_start + len - gpu_len <= spill.bytes);
+                        let src = spill.host_mapped.expect("unmapped KV spill") as *const u8;
+                        std::ptr::copy_nonoverlapping(src.add(spill_start), out.as_mut_ptr().add(gpu_len), len - gpu_len);
+                    }
+                }
+                out
+            };
+            let mut layers = Vec::new();
+            for rank in 0..2 {
+                unsafe { cuda_check(fc_set_device(self.weights.devs[rank]), "tp snap kv dev"); }
+                for (il, st) in self.layer_states[rank].iter().enumerate() {
+                    if let TpLayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, .. } = st {
+                        layers.push((il * 2 + rank, read(k_cache, k_spill), read(v_cache, v_spill)));
+                    }
+                }
+            }
+            layers
+        });
         EnginePrefixState { tokens, gdn_pool_s0, gdn_pool_s1, gdn_convs, ple_conv, attn_kv }
     }
 
@@ -1943,31 +1997,33 @@ impl<'a> Tp2Engine<'a> {
         if restore_kv {
             let kv_row_bytes = if self.kv_q8 { 272 } else { self.hp_loc.head_dim * 2 };
             let vram_max_bytes = self.vram_ctx * self.hp_loc.n_head_kv * kv_row_bytes;
-            for (key, kb, vb) in &st.attn_kv {
-                if kb.is_empty() { continue; }
-                let il = key / 2;
-                let rank = key % 2;
-                if let TpLayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, .. } = &self.layer_states[rank][il] {
-                    let vram_bytes = kb.len().min(vram_max_bytes);
-                    let spill_bytes = kb.len().saturating_sub(vram_max_bytes);
+            for part in &st.attn_kv.parts {
+                let start = part.start;
+                let write = |cache: &DevBuf, spill: &Option<DevBuf>, src: &[u8]| {
+                    let (gpu_len, spill_start) = split_range(start, start + src.len(), vram_max_bytes);
                     unsafe {
-                        if vram_bytes > 0 {
-                            cuda_check(fc_set_device(k_cache.dev), "tp rest kv dev");
-                            cuda_check(fc_memcpy_h2d(k_cache.ptr, kb.as_ptr() as *const c_void, vram_bytes), "tp rest k");
-                            cuda_check(fc_memcpy_h2d(v_cache.ptr, vb.as_ptr() as *const c_void, vram_bytes), "tp rest v");
+                        if gpu_len > 0 {
+                            assert!(start + gpu_len <= cache.bytes);
+                            cuda_check(fc_memcpy_h2d(cache.ptr.byte_add(start), src.as_ptr().cast(), gpu_len), "tp rest kv");
                         }
-                        if spill_bytes > 0 {
-                            if let (Some(ks), Some(vs)) = (k_spill.as_ref(), v_spill.as_ref()) {
-                                let ks_h = ks.host_mapped.expect("k_spill host_mapped") as *mut u8;
-                                let vs_h = vs.host_mapped.expect("v_spill host_mapped") as *mut u8;
-                                std::ptr::copy_nonoverlapping(kb.as_ptr().add(vram_bytes), ks_h, spill_bytes);
-                                std::ptr::copy_nonoverlapping(vb.as_ptr().add(vram_bytes), vs_h, spill_bytes);
-                            }
+                        if gpu_len < src.len() {
+                            let spill = spill.as_ref().expect("missing KV spill");
+                            assert!(spill_start + src.len() - gpu_len <= spill.bytes);
+                            let dst = spill.host_mapped.expect("unmapped KV spill") as *mut u8;
+                            std::ptr::copy_nonoverlapping(src.as_ptr().add(gpu_len), dst.add(spill_start), src.len() - gpu_len);
                         }
+                    }
+                };
+                for (key, kb, vb) in &part.layers {
+                    if let TpLayerState::FullAttn { k_cache, v_cache, k_spill, v_spill, .. } = &self.layer_states[key % 2][key / 2] {
+                        unsafe { cuda_check(fc_set_device(k_cache.dev), "tp rest kv dev"); }
+                        write(k_cache, k_spill, kb);
+                        write(v_cache, v_spill, vb);
                     }
                 }
             }
         }
+        self.live_kv.restore(&st.attn_kv, restore_kv);
         self.pos = st.tokens.len();
         self.history_tokens.clear();
         self.history_tokens.extend_from_slice(&st.tokens);
@@ -2360,7 +2416,7 @@ impl<'a> Tp2Engine<'a> {
                     Self::run_layer_mixer(
                         s, &self.hp, &self.hp_loc,
                         &self.weights.layers[rank][il], st_ptrs,
-                        ple_ptrs_pair[rank], m_i, pos_start, false, None, skip_in, None,
+                        ple_ptrs_pair[rank], m_i, pos_start, false, None, skip_in, None, false,
                     );
                     if use_p2p_kernel {
                         unsafe {
@@ -2908,7 +2964,7 @@ impl<'a> RunEngine<'a> {
     pub fn estimated_snapshot_bytes(&self) -> usize {
         match self { Self::Pipeline(e) => e.estimated_snapshot_bytes(), Self::Tp2(e) => e.estimated_snapshot_bytes() }
     }
-    pub fn snapshot_prefix(&self) -> EnginePrefixState {
+    pub fn snapshot_prefix(&mut self) -> EnginePrefixState {
         match self { Self::Pipeline(e) => e.snapshot_prefix(), Self::Tp2(e) => e.snapshot_prefix() }
     }
     pub fn restore_prefix(&mut self, st: &EnginePrefixState, restore_kv: bool) {

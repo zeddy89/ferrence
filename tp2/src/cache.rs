@@ -51,7 +51,7 @@ impl PrefixCache {
     }
 
     /// Save the current engine (and optional DFlash2) state at `eng.pos()` into the LRU.
-    pub fn save_snapshot(&mut self, eng: &RunEngine, df: Option<&DFlash2Drafter>) {
+    pub fn save_snapshot(&mut self, eng: &mut RunEngine, df: Option<&DFlash2Drafter>) {
         if !self.is_enabled() || eng.pos() < 32 {
             return;
         }

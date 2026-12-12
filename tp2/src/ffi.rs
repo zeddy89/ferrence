@@ -484,6 +484,10 @@ extern "C" {
         w: *const c_void, x_f16: *const c_void, y: *mut f32,
         m: c_int, n: c_int, k: c_int, stream: *mut c_void,
     ) -> c_int;
+    pub fn fc_hc_down_silu_row_fp8_bf16(
+        w: *const c_void, x_bf16: *const c_void, lo: *mut f32,
+        m: c_int, lr: c_int, hc_dim: c_int, hc: c_int, stream: *mut c_void,
+    ) -> c_int;
     pub fn fc_kv_spill_register(
         dev: c_int,
         vram_ptrs: *const *const c_void,

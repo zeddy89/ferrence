@@ -35,11 +35,12 @@ static __device__ __forceinline__ __half2 fc_e2m1x2_to_h2(uint8_t b) {
         : "=r"(out) : "h"(tmp));
     return *reinterpret_cast<__half2*>(&out);
 #else
-    static constexpr float LUT[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
-    };
-    return __floats2half2_rn(LUT[b & 15], LUT[b >> 4]);
+    // E2M1 magnitudes are exactly representable in the high byte of a half.
+    // Select both bytes in registers on Ada, then restore both signs (including -0).
+    const uint32_t sel = ((b & 7u) << 4) | ((b & 0x70u) << 8);
+    const uint32_t signs = ((b & 8u) << 12) | ((b & 0x80u) << 24);
+    const uint32_t bits = __byte_perm(0x3e3c3800u, 0x46444240u, sel) | signs;
+    return __halves2half2(__ushort_as_half(bits & 0xffffu), __ushort_as_half(bits >> 16));
 #endif
 }
 
@@ -602,6 +603,21 @@ static __global__ void k_hc_up_pre_mix_row_fp8_tile(
 // ======================== FC_TYPE_NVFP4 (ZERO-OVERFLOW FP32 ACC + SM120a E2M1) ========================
 
 static __device__ __forceinline__ void fc_nvfp4_decode_h2(uint32_t q0, uint32_t q1, __half2 w[8]) {
+#if __CUDA_ARCH__ < 1200
+    // Four magnitudes per permutation. Replicate each nibble's sign at
+    // the top of its byte, then interleave zero bytes to form two half2s.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q = ((i < 2 ? q0 : q1) >> (16 * (i & 1))) & 0xffffu;
+        const uint32_t mag = __byte_perm(0x3e3c3800u, 0x46444240u, q & 0x7777u);
+        const uint32_t signs = __byte_perm(q * 0x00100001u, 0u, 0x1302u) & 0x80808080u;
+        const uint32_t hi = mag | signs;
+        const uint32_t a = __byte_perm(hi, 0u, 0x1404u);
+        const uint32_t b = __byte_perm(hi, 0u, 0x3424u);
+        w[2*i] = __halves2half2(__ushort_as_half(a), __ushort_as_half(a >> 16));
+        w[2*i+1] = __halves2half2(__ushort_as_half(b), __ushort_as_half(b >> 16));
+    }
+#else
     w[0] = fc_e2m1x2_to_h2((uint8_t)(q0 & 0xFFu));
     w[1] = fc_e2m1x2_to_h2((uint8_t)((q0 >> 8) & 0xFFu));
     w[2] = fc_e2m1x2_to_h2((uint8_t)((q0 >> 16) & 0xFFu));
@@ -610,6 +626,7 @@ static __device__ __forceinline__ void fc_nvfp4_decode_h2(uint32_t q0, uint32_t 
     w[5] = fc_e2m1x2_to_h2((uint8_t)((q1 >> 8) & 0xFFu));
     w[6] = fc_e2m1x2_to_h2((uint8_t)((q1 >> 16) & 0xFFu));
     w[7] = fc_e2m1x2_to_h2((uint8_t)(q1 >> 24));
+#endif
 }
 
 // Exact FP32 dot product (ZERO FP16 overflow even on huge SwiGLU activations!)
@@ -1395,10 +1412,11 @@ static __global__ void k_moe_down_combine_nvfp4_k256_gen(
 // Input x is RMS-normalized sigmoid-gated (bounded ~[-5, 5]), weights in [-6, 6] -> 16-elem __hfma2 CANNOT overflow FP16!
 // Cuts 48 F2F + 32 FFMA down to 8 packed __hfma2 per block, 0 bytes stack frame, ~44 regs -> high occupancy!
 // Grid: (ceil(inter/8), 64), Block: (32, 8)
+template<bool PACKED>
 static __global__ void k_moe_gate_up_nvfp4_grouped_smem(
     const uint8_t* __restrict__ W_gate, size_t gate_exp_stride, size_t gate_rb,
     const uint8_t* __restrict__ W_up,   size_t up_exp_stride,   size_t up_rb,
-    const float* __restrict__ x,
+    const float* __restrict__ x, const __half2* __restrict__ packed,
     const MoeGroupMeta* __restrict__ meta,
     float* __restrict__ h_out,
     int top_k, int inter, int K
@@ -1450,11 +1468,13 @@ static __global__ void k_moe_gate_up_nvfp4_grouped_smem(
 
     for (int b0 = 0; b0 < nb; b0 += 8) {
         const int k_base = b0 << 6;
-        for (int i = 0; i < cnt; ++i) {
-            const float* xp = x + (size_t)s_toks[i] * K + k_base;
-            s_x[i][tid] = __floats2half2_rn(xp[load_lo], xp[load_lo + 8]);
+        if constexpr (!PACKED) {
+            for (int i = 0; i < cnt; ++i) {
+                const float* xp = x + (size_t)s_toks[i] * K + k_base;
+                s_x[i][tid] = __floats2half2_rn(xp[load_lo], xp[load_lo + 8]);
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         if (row_g != nullptr) {
             const int b = b0 + b_in_w;
@@ -1472,7 +1492,10 @@ static __global__ void k_moe_gate_up_nvfp4_grouped_smem(
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 if (i < cnt) {
-                    const uint4* xp = reinterpret_cast<const uint4*>(&s_x[i][x_pair_off]);
+                    const __half2* pairs = PACKED
+                        ? packed + ((size_t)s_toks[i] * K + k_base) / 2 + x_pair_off
+                        : &s_x[i][x_pair_off];
+                    const uint4* xp = reinterpret_cast<const uint4*>(pairs);
                     const uint4 x0 = xp[0];
                     const uint4 x1 = xp[1];
                     const __half2 h0 = *reinterpret_cast<const __half2*>(&x0.x);
@@ -1508,7 +1531,7 @@ static __global__ void k_moe_gate_up_nvfp4_grouped_smem(
                 }
             }
         }
-        __syncthreads();
+        if constexpr (!PACKED) __syncthreads();
     }
 
     if (row_g != nullptr) {
@@ -1533,13 +1556,13 @@ static __device__ __forceinline__ __nv_bfloat162 fc_e4m3x2_to_bf16x2(uint16_t b2
     return __floats2bfloat162_rn(f.x, f.y);
 }
 
-template <int TM, int N_WARPS>
+template <int TM, int N_WARPS, bool HC_SILU>
 static __global__ void k_gemm_row_fp8_h2_256cta(
     const uint8_t* __restrict__ W,
     size_t row_stride,
     const __nv_bfloat16* __restrict__ x_bf16,
     float* __restrict__ y,
-    int M, int N, int K
+    int M, int N, int K, float inv_hc
 ) {
     const int row_idx = blockIdx.x;
     const int lane = threadIdx.x;
@@ -1594,7 +1617,8 @@ static __global__ void k_gemm_row_fp8_h2_256cta(
 #pragma unroll
         for (int w = 0; w < N_WARPS; ++w) tot += s_w[w][lane];
         const float scale = fc_bf16_bits_to_f32(*(const uint16_t*)(row + K));
-        y[(size_t)lane * N + row_idx] = tot * scale;
+        const float projected = tot * scale;
+        y[(size_t)lane * N + row_idx] = HC_SILU ? fc_silu(projected * inv_hc) : projected;
     }
 }
 
@@ -2316,10 +2340,11 @@ static __global__ void __launch_bounds__(128, 4) k_gemm_row_fp8_tc_m8_bf16_sk16(
 #endif
 }
 
+template <bool HC_SILU>
 static __global__ void k_gemm_row_fp8_tc_m8_reduce(
     const float* __restrict__ part_out,
     const uint8_t* __restrict__ W, size_t row_stride,
-    float* __restrict__ y, int M, int N, int K, int sk_count
+    float* __restrict__ y, int M, int N, int K, int sk_count, float inv_hc
 ) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     const int m = blockIdx.y;
@@ -2330,5 +2355,6 @@ static __global__ void k_gemm_row_fp8_tc_m8_reduce(
         acc += part_out[((size_t)s * 8 + m) * N + r];
     }
     const float ws = fc_bf16_bits_to_f32(*reinterpret_cast<const uint16_t*>(W + (size_t)r * row_stride + K));
-    y[(size_t)m * N + r] = acc * ws;
+    const float projected = acc * ws;
+    y[(size_t)m * N + r] = HC_SILU ? fc_silu(projected * inv_hc) : projected;
 }
