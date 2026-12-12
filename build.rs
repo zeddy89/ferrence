@@ -62,6 +62,7 @@ fn main() {
         println!("cargo:rerun-if-changed=hip/attn_wmma.cuh");
         println!("cargo:rerun-if-changed=hip/qsa_select.cuh");
         println!("cargo:rerun-if-changed=hip/prefill_wmma.cuh");
+        println!("cargo:rerun-if-changed=hip/prefill_strix.cuh");
         let mut objs = Vec::new();
         for f in &hip_files {
             println!("cargo:rerun-if-changed={f}");
