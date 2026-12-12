@@ -13,6 +13,8 @@ import math
 from pathlib import Path
 import statistics
 
+from bench_strix import RENAMES
+
 
 SETTINGS = ("draft", "vocab", "ctx", "batch", "cache_mb", "verify", "gamma",
             "graphs", "static", "copy", "schema", "kv", "runtime", "flags", "cases", "repetitions")
@@ -101,12 +103,54 @@ def matches(a, b):
     return all(a[f] == b[f] for f in ("sha256", "finish", "output"))
 
 
+def repeat_matches(rows):
+    """All unordered pairs of repeats of the same request on one build."""
+    counts = collections.Counter()
+    exact = collections.Counter()
+    same = total = 0
+    for r in rows:
+        prompt = (r["model"], r["request"], r["cached"], r.get("limit"), r.get("temp"))
+        result = (prompt, r["sha256"], r["finish"], r["output"])
+        total += counts[prompt]
+        same += exact[result]
+        counts[prompt] += 1
+        exact[result] += 1
+    return same, total
+
+
+def details(model, group):
+    left, right = map(list, zip(*group))
+    print(f"{model} measured requests per build {len(group)}")
+    for rows in (left, right):
+        same, n = repeat_matches(rows)
+        wall = sum(r["wall_s"] for r in rows)
+        rounds = sum(r["rounds"] for r in rows)
+        elapsed = sum((r["output"] - 1) / r["decode"] for r in rows if r["decode"])
+        per_round = f"{elapsed * 1000 / rounds:.2f} ms/round" if rounds else "no rounds"
+        repeated = f"{same}/{n} exact repeat pairs" if n else "no repeat pairs"
+        print(f"  {rows[0]['binary']} wall {wall:.2f} s, {per_round}, {repeated}")
+
+    changes = [100 * (b["decode"] / a["decode"] - 1) for a, b in group if a["decode"] and b["decode"]]
+    if changes:
+        print(f"  Faster on {sum(c > 0 for c in changes)}/{len(changes)} pairs, "
+              f"median per-request change {statistics.median(changes):+.1f}%")
+    edits = {"edit", "patch", "revision", *RENAMES}
+    for label, subset in (("Excluding edits", [(a, b) for a, b in group if a["case"] not in edits]),
+                          ("Exact only", [(a, b) for a, b in group if matches(a, b)])):
+        if 0 < len(subset) < len(group):
+            a, b = (rates(rows)[0] for rows in zip(*subset))
+            if a and b:
+                print(f"  {label} n={len(subset)} {a:.2f} to {b:.2f} tok/s ({100 * (b / a - 1):+.1f}%)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", type=Path, nargs="+")
     parser.add_argument("--baseline", default="base", help="Filename of baseline executable")
     parser.add_argument("--allow-drift", action="store_true")
+    parser.add_argument("--details", action="store_true", help="Report total time, repeatability and decode subsets")
     args = parser.parse_args()
+    measured = collections.defaultdict(list)
     cases = collections.defaultdict(list)
     builds, settings, workloads = set(), set(), set()
     drift = total = 0
@@ -120,6 +164,7 @@ def main():
             builds.add((a["build"], b["build"]))
             settings.add(json.dumps([a.get(k) for k in (*SETTINGS, *CACHE_SETTINGS)], sort_keys=True))
             if a["case"] != "warmup":
+                measured[a["model"]].append((a, b))
                 cases[(a["model"], a["case"])].append((a, b))
                 if len(a.get("cases", [])) > 1:
                     cases[(a["model"], "all")].append((a, b))
@@ -137,6 +182,9 @@ def main():
         print(f"{model} {name:8} {len(group):3} {same:3} | {a[0]:6.2f} {b[0]:6.2f} {delta:>7} | "
               f"{a[1]:4.2f} {b[1]:4.2f} | {a[4]:4.1f} {b[4]:4.1f} | {a[2]:6.1f} {b[2]:6.1f} | "
               f"{a[3]:7.1f} {b[3]:7.1f} | {a[5]:5.2f} {b[5]:5.2f}")
+    if args.details:
+        for model, group in sorted(measured.items()):
+            details(model, group)
     print(f"{total-drift}/{total} exact replies, lengths and finish reasons including warmups")
     if drift and not args.allow_drift:
         raise SystemExit("Output drift detected")

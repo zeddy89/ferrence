@@ -19,7 +19,7 @@ Run this from the repository root. The switch reports the observed differences w
 ```bash
 for q in q4 q5 q8
 do
-    python3 -B scripts/compare_strix.py --allow-drift docs/strix-halo/results/final-$q-{ab,ba}.jsonl
+    python3 -B scripts/compare_strix.py --details --allow-drift docs/strix-halo/results/final-$q-{ab,ba}.jsonl
 done
 ```
 
@@ -93,3 +93,26 @@ The candidate decoded faster on 31 of the 40 Q4 pairs, 36 of 40 Q5 pairs and 29 
 A long response contributes more time to the pooled rate. As a cross-check, the median of the 40 individual decode changes was +6.3% on Q4, +9.5% on Q5 and +3.9% on Q8. Dropping all four measurements of one task at a time gave pooled gains of +9.2 to +14.9% on Q4, +7.9 to +13.6% on Q5 and +10.5 to +17.8% on Q8. Leaving out the repeated spelling change reduced the gain the most on every quant. These sensitivity checks describe this particular set of ten tasks.
 
 The change in decode rate combines round time and utilization. For example, at 17,129 tokens Q5 needed 29.96 ms per round, down from 31.17 ms, while committing 2.41 instead of 2.49 tokens per round. That left little net gain in decode. On Q8, the Python tree implementation slowed from 88.82 to 87.35 tok/s even though average round time fell from 36.41 to 33.33 ms. The verifier selected a narrower batch and committed 2.91 instead of 3.23 tokens per round. Live timing and different continuations both influence these figures.
+
+## How repeatable are the replies?
+
+Compare every unordered pair of repetitions of an identical request on the same executable, excluding warm-up. Each quant has nine short requests with four repetitions each, plus two inventory requests with two repetitions each. That gives 56 comparisons per quant. Pairs can share a reply, so they are dependent. The `--details` option computes these counts and total wall time.
+
+| Weights | Master vs itself | Candidate vs itself | Master vs candidate |
+|---|---:|---:|---:|
+| Q4 | 19/56 | 30/56 | 13/40 |
+| Q5 | 18/56 | 28/56 | 10/40 |
+| Q8 | 19/56 | 35/56 | 13/40 |
+
+Live adaptive timing was active for all three columns. Even after ordering the expert sums, different timings can select different verification widths. A single changed token can affect the rest of a reply. For an arithmetic check we also locked the grouping.
+
+### Fixed-width serving
+
+Use a 384-token limit on the same ten tasks, fix M at eight, disable copy drafting and use the static timing table. Each comparison has one measured repetition. The [ordered control](../reproduce.md#numerical-controls) removes the variable prefill addition order. Only the master comparison includes that source of variation.
+
+| Left build and weights | Exact | Decode tok/s | Change | Long prefill tok/s | Total wall s |
+|---|---:|---:|---:|---:|---:|
+| [Master Q5](fixed-base.jsonl) | 2/10 | 71.04 → 73.62 | +3.6% | 911 → 1,454 | 62.07 → 52.52 |
+| [Ordered Q5](fixed.jsonl) | 10/10 | 71.40 → 73.58 | +3.0% | 947 → 1,456 | 61.22 → 52.52 |
+
+The two candidate sessions produced identical replies and round counts on every measured task. The ordered Q5 pair averaged 2.63 commitments per round on each side. To check it, run `python3 scripts/compare_strix.py --details --baseline ordered docs/strix-halo/results/fixed.jsonl`.

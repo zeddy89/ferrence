@@ -11,7 +11,7 @@ from unittest.mock import patch
 from bench_strix import RENAMES, manifest, prime_ple, quality, rename_input, requests_for
 from profile_strix import counters, trace
 from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
-from compare_strix import main as compare, matches, pairs, rates
+from compare_strix import main as compare, matches, pairs, rates, repeat_matches
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -35,6 +35,22 @@ class BenchmarkTests(unittest.TestCase):
     def read(self):
         self.path.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
         return list(pairs(self.path, "base"))
+
+    def test_repeatability_same_request_only(self):
+        row = self.rows[1]
+        repeats = [row, dict(row, rep=2), dict(row, sha256="other"), dict(row, rep=3)]
+        self.assertEqual(repeat_matches(repeats), (3, 6))
+        for change in (dict(request="new"), dict(cached=10), dict(temp=.2), dict(limit=8)):
+            self.assertEqual(repeat_matches([row, dict(row, **change)]), (0, 0))
+        for change in (dict(finish="stop"), dict(output=8)):
+            self.assertEqual(repeat_matches([row, dict(row, **change)]), (0, 1))
+
+    def test_measured_details_exclude_warmups(self):
+        self.read()
+        with patch("sys.argv", ["compare_strix.py", "--details", str(self.path)]):
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                compare()
+        self.assertIn("base wall 0.40 s, 78.43 ms/round, no repeat pairs", out.getvalue())
 
     def test_logit_replay_differences(self):
         import struct
