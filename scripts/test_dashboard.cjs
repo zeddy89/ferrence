@@ -351,15 +351,32 @@ async function checkDevices(browser) {
   await read('lbl-hyb-hot', null);
   await read('lbl-hyb-cold', '8060S · Cold experts / layer');
 
+  // An unresolved discrete card also has is_hot=false. It is not a cold worker.
+  const unresolved = { ...discrete, role: 'Placement unconfirmed', is_hot: false, experts_held: 0 };
+  await load('uncertain.test', [cold, unresolved, { ...unresolved, index: 2 }], dual,
+    { mode: 'DUAL-HIP HYBRID', regime: 'Dual-HIP Overflow' });
+  await read('gpu1-experts', '—');
+  await read('gpu2-experts', '—');
+  await tab('experts');
+  await read('lbl-tier0', null);
+  await read('lbl-tier1', '8060S · Cold');
+  await tab('dflash');
+  await read('lbl-hyb-hot', null);
+  await read('lbl-hyb-cold', '8060S · Cold experts / layer');
+
   const nvidia = { ...cuda, role: 'Standby eGPU', is_hot: false, experts_held: 0 };
   const cards = [nvidia, { ...nvidia, index: 1 }, { ...apu, index: 2 }];
   await load('standby.test', cards, single, { mode: 'HIP', regime: 'Single GPU', runtime: 'ROCm HIP' });
   await singleView(true);
   await load('missing.test', [], single);
   await singleView(false);
-  await load('unloaded.test', cards, { ...single, total_experts: 0, experts_per_layer: 0 },
+  const integrated = { ...apu, is_integrated: true, role: 'Standby APU', name: 'AMD Radeon APU',
+    short_name: 'AMD APU', index: 2, is_hot: false, experts_held: 0 };
+  await load('unloaded.test', [nvidia, { ...nvidia, index: 1 }, integrated],
+    { ...single, total_experts: 0, experts_per_layer: 0 },
     { state: 'Unloaded', active_model_id: null, regime: 'Unloaded', model_name: 'No model loaded' });
   await read('gpu2-experts', '—');
+  assert.match(await page.innerText('#hw-grid'), /Unified VRAM \+ GTT/);
   await singleView(false);
   const inactive = { ...dual, total_experts: 0, experts_per_layer: 0, hot_per_layer: 0, cold_per_layer: 0 };
   await load('startup.test', [cuda, { ...cold, index: 1 }], inactive, { mode: 'HYBRID CUDA+HIP' });

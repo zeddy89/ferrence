@@ -449,6 +449,8 @@
     return Array.isArray(reported) ? reported.filter(gpuName) : [];
   }
 
+  const unassigned = g => /standby|unconfirmed/i.test(g.role);
+
   // Hardware lists every detected device, including standby cards. Placement
   // uses only unambiguous execution roles. DRM enumeration order is not rank.
   function devices(d) {
@@ -457,7 +459,7 @@
     const hybrid = d.hybrid.is_hybrid;
     const configured = d.hybrid.total_experts > 0 && d.state !== 'Loading' && d.state !== 'Unloaded';
     if (!configured) return { gpus, tp, hybrid, configured, main: null, peer: null };
-    const active = gpus.filter(g => !/standby/i.test(g.role));
+    const active = gpus.filter(g => !unassigned(g));
     const unique = (vendor, matches) => {
       const candidates = active.filter(g => (!g.vendor || g.vendor === vendor) && matches(g));
       return candidates.length === 1 ? candidates[0] : null;
@@ -612,16 +614,17 @@
     const { gpus, tp, configured, main, peer } = devices(d);
     const assigned = g => g === main || g === peer;
     const rank = g => tp && assigned(g);
+    const integrated = g => g.is_integrated ?? g.name?.includes('8060S');
     // Some builds mark every detected card of the same vendor as primary.
     // Avoid multiplying the placement across unconfirmed devices.
     function role(g) {
-      if (assigned(g) || /standby/i.test(g.role)) return g.role;
+      if (assigned(g) || unassigned(g)) return g.role;
       if (!configured) return 'No active expert configuration';
       return g.experts_held === 0 ? 'No experts assigned' : 'Placement unconfirmed';
     }
     $('gpu-missing').hidden = gpus.length > 0;
     const sig = JSON.stringify([d.host, hw.cpu_model, d.mode, configured,
-      gpus.map(g => [g.index, g.name, g.short_name, role(g), g === main, g === peer])]);
+      gpus.map(g => [g.index, g.name, g.short_name, role(g), integrated(g), g === main, g === peer])]);
     if (sig !== hardwareSignature) {
       hardwareSignature = sig;
       settle();
@@ -629,7 +632,7 @@
       $('hw-grid').replaceChildren(...gpus.map((g, i) => hardwarePanel(
         'gpu' + i, Number.isInteger(g.index) ? 'GPU ' + g.index : 'GPU', g.name || gpuName(g),
         role(g), {
-          vram: g.name?.includes('8060S') ? 'Unified VRAM + GTT' : 'VRAM',
+          vram: integrated(g) ? 'Unified VRAM + GTT' : 'VRAM',
           power: 'Power', util: 'Utilization', temp: 'Temperature', link: 'Link',
           experts: rank(g) ? 'Expert width' : 'Experts held', driver: 'Driver',
         }, g === peer ? 'peer' : ''
@@ -648,7 +651,8 @@
       metric(id + 'temp', g.temp_c, x => one(x) + ' °C');
       write(id + 'link', g.link || '—');
       write(id + 'driver', g.driver || '—');
-      const held = configured && (assigned(g) || g.experts_held === 0) && Number.isFinite(g.experts_held);
+      const held = configured && Number.isFinite(g.experts_held)
+        && (assigned(g) || (g.experts_held === 0 && !/unconfirmed/i.test(g.role)));
       write(id + 'experts', rank(g) ? '50%' : held ? integer(g.experts_held) : '—');
     });
     $('cpu-memory').style.transform = 'scaleX(' + ratio(hw.ram_used_gib, hw.ram_total_gib) + ')';

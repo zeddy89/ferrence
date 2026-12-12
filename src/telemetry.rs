@@ -7,12 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const HEX_COUNT: usize = 640; // 40 layers x 16 cells (matches 640 of 10,240 shown)
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Default)]
 pub struct GpuInfo {
     pub index: usize,
     pub vendor: String, // "NVIDIA" | "AMD"
     pub name: String,
     pub short_name: String,
+    pub is_integrated: bool,
     pub is_hot: bool,
     pub role: String,
     pub temp_c: f64,
@@ -126,7 +127,7 @@ pub struct ModelCatalogEntry {
     pub has_vision: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Default)]
 pub struct HybridTimingSnapshot {
     pub is_hybrid: bool,
     pub experts_per_layer: usize,
@@ -148,7 +149,7 @@ pub struct HybridTimingSnapshot {
 pub struct TelemetrySnapshot {
     pub version: String,
     pub host: String,
-    pub mode: String, // "HYBRID CUDA+HIP" | "HIP" | "CUDA"
+    pub mode: String, // "DUAL-HIP HYBRID" | "HYBRID CUDA+HIP" | "HIP" | "CUDA"
     pub model_name: String,
     pub active_model_id: Option<String>,
     pub loading_model_id: Option<String>,
@@ -297,7 +298,7 @@ impl TelemetryHandle {
             decode_series.push_back(0.0);
             prefill_series.push_back(0.0);
         }
-        let hw = sample_hardware(&hybrid, &mode, None);
+        let hw = sample_hardware(None);
         let startup_msg = format!(
             "ready | {} | {} | ctx={} | KV={} | DFlash2={}",
             mode,
@@ -391,14 +392,10 @@ impl TelemetryHandle {
 
                 // Sample hardware every 2s outside the mutex!
                 let hw_opt = if tick % 2 == 0 {
-                    let (hyb_snap, mode_str) = {
-                        let g = bg.lock().unwrap();
-                        (g.hybrid.clone(), g.mode.clone())
-                    };
                     let cur_cpu = read_cpu_stat();
                     let cpu_pct = compute_cpu_pct(prev_cpu, cur_cpu);
                     prev_cpu = cur_cpu;
-                    Some(sample_hardware(&hyb_snap, &mode_str, Some(cpu_pct)))
+                    Some(sample_hardware(Some(cpu_pct)))
                 } else {
                     None
                 };
@@ -528,8 +525,7 @@ impl TelemetryHandle {
         };
         g.loading_started_at = None;
         g.status_detail = format!("Ready · {regime} ({split_note}) · {}", g.runtime);
-        let hw_mode = g.mode.clone();
-        g.hybrid = hybrid.clone();
+        g.hybrid = hybrid;
         g.hex_tiers = hex_tiers;
         g.hex_heat = [0; HEX_COUNT];
         let title = format!("Loaded {}", g.model_name);
@@ -544,7 +540,7 @@ impl TelemetryHandle {
             detail,
         });
         drop(g);
-        let hw = sample_hardware(&hybrid, &hw_mode, None);
+        let hw = sample_hardware(None);
         let mut g2 = self.inner.lock().unwrap();
         g2.hardware = hw;
     }
@@ -562,13 +558,8 @@ impl TelemetryHandle {
         g.dflash.enabled = false;
         g.prefix_cache.entries = 0;
         g.prefix_cache.used_mb = 0.0;
-        g.hybrid.hot_per_layer = 0;
-        g.hybrid.cold_per_layer = 0;
-        g.hybrid.hot_experts_total = 0;
-        g.hybrid.cold_experts_total = 0;
-        g.hybrid.total_experts = 0;
-        g.hybrid.hot_hit_pct = 0.0;
-        g.hybrid.cold_hit_pct = 0.0;
+        g.hybrid = HybridTimingSnapshot { is_hybrid: g.hybrid.is_hybrid, ..Default::default() };
+        g.hex_tiers = [0; HEX_COUNT];
         g.hex_heat = [0; HEX_COUNT];
         g.loading_started_at = None;
         g.status_detail = "Unloaded · GPU VRAM released".into();
@@ -581,10 +572,8 @@ impl TelemetryHandle {
             title: "Model unloaded".into(),
             detail: "GPU VRAM and host bridge memory released.".into(),
         });
-        let hyb_snap = g.hybrid.clone();
-        let hw_mode = g.mode.clone();
         drop(g);
-        let hw = sample_hardware(&hyb_snap, &hw_mode, None);
+        let hw = sample_hardware(None);
         let mut g2 = self.inner.lock().unwrap();
         g2.hardware = hw;
     }
@@ -640,6 +629,18 @@ impl TelemetryHandle {
             0.0
         };
         let warn_count = g.logs.iter().filter(|l| l.level == "warn").count();
+        let active = g.active_model_id.is_some() && !matches!(g.state.as_str(), "Loading" | "Unloaded");
+        let hybrid = if active {
+            g.hybrid.clone()
+        } else {
+            HybridTimingSnapshot { is_hybrid: g.hybrid.is_hybrid, ..Default::default() }
+        };
+        let dual_override = g.mode == "DUAL-HIP HYBRID"
+            && ["FERRENCE_HOT_GPU", "FERRENCE_COLD_GPU"]
+                .iter()
+                .any(|key| std::env::var(key).is_ok_and(|value| value.parse::<i32>().is_ok()));
+        let mut hardware = g.hardware.clone();
+        hardware.place_experts(&g.mode, &hybrid, dual_override);
         TelemetrySnapshot {
             version: "Ferrence 0.2.0".into(),
             host: g.host.clone(),
@@ -654,7 +655,7 @@ impl TelemetryHandle {
             max_ctx: g.max_ctx,
             max_batch: g.max_batch,
             runtime: g.runtime.clone(),
-            regime: compute_regime(&g.mode, &g.hybrid, &g.state),
+            regime: compute_regime(&g.mode, &hybrid, &g.state),
             status_detail: g.status_detail.clone(),
             loading_elapsed_s: g.loading_started_at.map_or(0.0, |t| t.elapsed().as_secs_f64()),
             last_event: g.last_event.clone(),
@@ -680,10 +681,10 @@ impl TelemetryHandle {
             avg_prefill_tps,
             prefix_cache: g.prefix_cache.clone(),
             dflash: g.dflash.clone(),
-            hybrid: g.hybrid.clone(),
-            hex_tiers: g.hex_tiers.to_vec(),
-            hex_heat: g.hex_heat.to_vec(),
-            hardware: g.hardware.clone(),
+            hybrid,
+            hex_tiers: if active { g.hex_tiers.to_vec() } else { vec![0; HEX_COUNT] },
+            hex_heat: if active { g.hex_heat.to_vec() } else { vec![0; HEX_COUNT] },
+            hardware,
             logs: g.logs.iter().cloned().collect(),
             warn_count,
             ticker_line: g.ticker_line.clone(),
@@ -753,7 +754,98 @@ fn read_u64_file(path: &str) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
 }
 
-fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f64>) -> HardwareSnapshot {
+// Sampling is asynchronous. Resolve placement only when creating the API
+// snapshot so an old hardware poll cannot restore a previous model's roles.
+impl HardwareSnapshot {
+    fn place_experts(&mut self, mode: &str, hyb: &HybridTimingSnapshot, dual_override: bool) {
+        for gpu in &mut self.gpus {
+            gpu.is_hot = false;
+            gpu.experts_held = 0;
+            gpu.role = if gpu.is_integrated {
+                "Standby APU"
+            } else {
+                "Standby GPU"
+            }
+            .into();
+        }
+        if hyb.total_experts == 0 {
+            return;
+        }
+
+        // nvidia-smi and DRM inventory positions are not runtime device IDs.
+        // Attribute a tier only when exactly one device can own it.
+        let ambiguous_dual = mode == "DUAL-HIP HYBRID"
+            && (dual_override
+                || (hyb.cold_experts_total > 0
+                    && self.gpus.iter().filter(|g| g.vendor == "AMD").count() < 2));
+        if ambiguous_dual {
+            // Explicit HIP ordinals may reverse the default discrete/APU
+            // split. A single visible adapter cannot identify both workers.
+            for gpu in self.gpus.iter_mut().filter(|g| g.vendor == "AMD") {
+                gpu.role = "Placement unconfirmed".into();
+            }
+            return;
+        }
+        let mut assign =
+            |vendor: &str, integrated: Option<bool>, hot: bool, count: usize, label: &str| {
+                if count == 0 {
+                    return;
+                }
+                let matches = |g: &GpuInfo| {
+                    g.vendor == vendor && integrated.map_or(true, |apu| g.is_integrated == apu)
+                };
+                let unique = self.gpus.iter().filter(|g| matches(g)).count() == 1;
+                for gpu in self.gpus.iter_mut().filter(|g| matches(g)) {
+                    if unique {
+                        gpu.is_hot = hot;
+                        gpu.experts_held = count;
+                        gpu.role = label.into();
+                    } else {
+                        gpu.role = "Placement unconfirmed".into();
+                    }
+                }
+            };
+        let hot = hyb.hot_experts_total;
+        let cold = hyb.cold_experts_total;
+        let hot_role = "Hot Experts · Spine · KV · DFlash2";
+        match mode {
+            "HIP" => assign(
+                "AMD",
+                None,
+                true,
+                hyb.total_experts,
+                &format!("Primary {} Inference", detect_hip_runtime()),
+            ),
+            "CUDA" => assign("NVIDIA", None, true, hyb.total_experts, "CUDA Inference"),
+            "HYBRID CUDA+HIP" => {
+                assign("NVIDIA", None, true, hot, hot_role);
+                assign("AMD", None, false, cold, "Cold MoE Worker");
+            }
+            "DUAL-HIP HYBRID" => {
+                let role = if cold == 0 {
+                    "All-Hot Single-GPU · Spine · KV · DFlash2 (HIP Graphs)"
+                } else {
+                    hot_role
+                };
+                assign("AMD", Some(false), true, hot, role);
+                assign(
+                    "AMD",
+                    Some(true),
+                    false,
+                    cold,
+                    "Cold MoE Worker · Unified RAM",
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn amd_is_integrated(pci_id: &str, vram: u64, gtt: u64) -> bool {
+    matches!(pci_id, "0x1586" | "0x164e") || (vram > 0 && vram <= 8 << 30 && gtt >= 32 << 30)
+}
+
+fn sample_hardware(cpu_pct_opt: Option<f64>) -> HardwareSnapshot {
     let mut gpus = Vec::new();
     let mut idx = 0usize;
 
@@ -785,22 +877,12 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                     } else {
                         format!("Gen{gen} x{width}")
                     };
-                    let (experts_held, role) = if hyb.is_hybrid {
-                        (hyb.hot_experts_total, "Hot Experts · Spine · KV · DFlash2".into())
-                    } else if mode == "CUDA" {
-                        (hyb.total_experts, "CUDA Inference".into())
-                    } else {
-                        (0, "Standby eGPU".into())
-                    };
                     let short_name = name.replace("NVIDIA ", "");
-                    let is_hot = hyb.is_hybrid || mode == "CUDA";
                     gpus.push(GpuInfo {
                         index: idx,
                         vendor: "NVIDIA".into(),
                         name,
                         short_name,
-                        is_hot,
-                        role,
                         temp_c,
                         power_w,
                         power_limit_w,
@@ -809,7 +891,7 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                         util_pct,
                         link,
                         driver,
-                        experts_held,
+                        ..Default::default()
                     });
                     idx += 1;
                 }
@@ -819,7 +901,6 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
 
     // 2. Poll AMD ROCm/libhrx GPUs via /sys/class/drm/card*/device (distinguishes discrete R9700/7900 vs integrated 8060S APU!)
     let hip_rt = detect_hip_runtime();
-    let all_hot_active = hyb.is_hybrid && hyb.cold_per_layer == 0 && hyb.hot_per_layer > 0;
     if let Ok(rd) = fs::read_dir("/sys/class/drm") {
         let mut cards: Vec<String> = rd
             .flatten()
@@ -862,7 +943,7 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                 }
             }
 
-            let is_apu = pci_id == "0x1586" || (vram_t > 0 && vram_t <= 8 * 1024 * 1024 * 1024 && gtt_t >= 32 * 1024 * 1024 * 1024);
+            let is_apu = amd_is_integrated(&pci_id, vram_t, gtt_t);
             let (name, short_name, arch, link, default_cap) = match pci_id.as_str() {
                 "0x1586" => ("Radeon 8060S (gfx1151)".into(), "8060S".into(), "RDNA 3.5", "Unified LPDDR5X · 233 GB/s".into(), 120.0),
                 "0x7551" => ("Radeon AI PRO R9700 (gfx1201)".into(), "R9700".into(), "RDNA 4", "GDDR6 · 576 GB/s".into(), 300.0),
@@ -875,7 +956,8 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| if is_apu { "AMD Radeon APU".into() } else { format!("AMD GPU ({pci_id})") });
                     let short = if is_apu { "AMD APU".into() } else { "AMD GPU".into() };
-                    (prod, short, if is_apu { "RDNA APU" } else { "RDNA" }, if is_apu { "Unified RAM".into() } else { "Discrete VRAM".into() }, 250.0)
+                    let link = if is_apu { "Unified RAM" } else { "Discrete VRAM" };
+                    (prod, short, if is_apu { "RDNA APU" } else { "RDNA" }, link.into(), if is_apu { 0.0 } else { 250.0 })
                 }
             };
             if power_limit_w <= 0.0 { power_limit_w = default_cap; }
@@ -892,41 +974,12 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                 )
             };
 
-            let (is_hot, experts_held, role) = if mode.contains("DUAL-HIP") {
-                if !is_apu {
-                    let r = if all_hot_active {
-                        "All-Hot Single-GPU · Spine · KV · DFlash2 (HIP Graphs)".into()
-                    } else if hyb.total_experts > 0 {
-                        "Hot Experts · Spine · KV · DFlash2".into()
-                    } else {
-                        "Hot Discrete GPU (Idle)".into()
-                    };
-                    (true, hyb.hot_experts_total, r)
-                } else {
-                    let r = if all_hot_active {
-                        "Standby APU (All-Hot on Discrete GPU)".into()
-                    } else if hyb.cold_experts_total > 0 {
-                        "Cold MoE Worker · Unified RAM".into()
-                    } else {
-                        "Unified APU (Standby)".into()
-                    };
-                    (false, hyb.cold_experts_total, r)
-                }
-            } else if hyb.is_hybrid {
-                (false, hyb.cold_experts_total, "Cold MoE Worker · Unified RAM".into())
-            } else if mode == "HIP" {
-                (true, hyb.total_experts, format!("Primary {hip_rt} Inference"))
-            } else {
-                (false, 0, if is_apu { "Unified APU".into() } else { "Standby AMD GPU".into() })
-            };
-
             gpus.push(GpuInfo {
                 index: idx,
                 vendor: "AMD".into(),
                 name,
                 short_name,
-                is_hot,
-                role,
+                is_integrated: is_apu,
                 temp_c,
                 power_w,
                 power_limit_w,
@@ -935,7 +988,7 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                 util_pct: busy,
                 link,
                 driver: format!("{hip_rt} · {arch}"),
-                experts_held,
+                ..Default::default()
             });
             idx += 1;
         }
@@ -992,5 +1045,125 @@ fn compute_regime(mode: &str, hyb: &HybridTimingSnapshot, state: &str) -> String
         }
     } else {
         "Single GPU".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Only synthetic inventory and placement facts. No GPU runtime is needed.
+    fn inventory(devices: &[(&str, bool)]) -> HardwareSnapshot {
+        let gpus = devices
+            .iter()
+            .enumerate()
+            .map(|(index, &(vendor, is_integrated))| GpuInfo {
+                index,
+                vendor: vendor.into(),
+                is_integrated,
+                ..Default::default()
+            })
+            .collect();
+        HardwareSnapshot {
+            gpus,
+            ..Default::default()
+        }
+    }
+
+    fn model(cold: usize) -> HybridTimingSnapshot {
+        HybridTimingSnapshot {
+            is_hybrid: cold > 0,
+            total_experts: 10240,
+            hot_experts_total: 10240 - cold,
+            cold_experts_total: cold,
+            ..Default::default()
+        }
+    }
+
+    fn standby(gpu: &GpuInfo) {
+        assert!(!gpu.is_hot);
+        assert_eq!(gpu.experts_held, 0);
+        assert!(gpu.role.starts_with("Standby"), "{}", gpu.role);
+    }
+
+    fn unconfirmed(gpu: &GpuInfo) {
+        assert!(!gpu.is_hot);
+        assert_eq!(gpu.experts_held, 0);
+        assert_eq!(gpu.role, "Placement unconfirmed");
+    }
+
+    #[test]
+    fn unloaded_builds_clear_previous_placements() {
+        let mut hw = inventory(&[("NVIDIA", false), ("NVIDIA", false), ("AMD", true)]);
+        for mode in ["HIP", "DUAL-HIP HYBRID", "HYBRID CUDA+HIP", "CUDA"] {
+            hw.place_experts("HIP", &model(0), false);
+            assert!(hw.gpus[2].is_hot);
+            let empty = HybridTimingSnapshot {
+                is_hybrid: mode.contains("HYBRID"),
+                ..Default::default()
+            };
+            hw.place_experts(mode, &empty, false);
+            hw.gpus.iter().for_each(standby);
+        }
+    }
+
+    #[test]
+    fn hip_does_not_use_detected_nvidia_cards() {
+        assert!(amd_is_integrated("0x164e", 512 << 20, 4 << 30));
+        assert!(amd_is_integrated("0x1586", 64 << 30, 64 << 30));
+        assert!(!amd_is_integrated("0x7551", 32 << 30, 32 << 30));
+        let mut hw = inventory(&[("NVIDIA", false), ("NVIDIA", false), ("AMD", true)]);
+        hw.place_experts("HIP", &model(0), false);
+        standby(&hw.gpus[0]);
+        standby(&hw.gpus[1]);
+        assert!(hw.gpus[2].is_hot);
+        assert_eq!(hw.gpus[2].experts_held, 10240);
+    }
+
+    #[test]
+    fn dual_hip_uses_the_discrete_amd_and_apu_in_either_order() {
+        for (hot, cold) in [(0, 2), (2, 0)] {
+            let mut hw = inventory(&[("AMD", cold == 0), ("NVIDIA", false), ("AMD", cold == 2)]);
+            hw.place_experts("DUAL-HIP HYBRID", &model(2240), false);
+            standby(&hw.gpus[1]);
+            assert!(hw.gpus[hot].is_hot);
+            assert_eq!(hw.gpus[hot].experts_held, 8000);
+            assert!(!hw.gpus[cold].is_hot);
+            assert_eq!(hw.gpus[cold].experts_held, 2240);
+            hw.place_experts("DUAL-HIP HYBRID", &model(0), false);
+            standby(&hw.gpus[cold]);
+            assert_eq!(hw.gpus[hot].experts_held, 10240);
+
+            // Explicit runtime ordinals cannot be decoded from DRM order.
+            hw.place_experts("DUAL-HIP HYBRID", &model(2240), true);
+            unconfirmed(&hw.gpus[hot]);
+            unconfirmed(&hw.gpus[cold]);
+        }
+    }
+
+    #[test]
+    fn dual_hip_does_not_assign_a_second_worker_to_a_lone_apu() {
+        let mut hw = inventory(&[("NVIDIA", false), ("NVIDIA", false), ("AMD", true)]);
+        hw.place_experts("DUAL-HIP HYBRID", &model(2240), false);
+        standby(&hw.gpus[0]);
+        standby(&hw.gpus[1]);
+        unconfirmed(&hw.gpus[2]);
+    }
+
+    #[test]
+    fn cuda_hip_keeps_confirmed_cold_assignment_when_hot_is_ambiguous() {
+        let mut hw = inventory(&[("AMD", true), ("NVIDIA", false)]);
+        hw.place_experts("HYBRID CUDA+HIP", &model(2240), false);
+        assert!(hw.gpus[1].is_hot);
+        assert_eq!(hw.gpus[1].experts_held, 8000);
+        assert_eq!(hw.gpus[0].experts_held, 2240);
+
+        for (mode, vendor) in [("HYBRID CUDA+HIP", "NVIDIA"), ("DUAL-HIP HYBRID", "AMD")] {
+            let mut hw = inventory(&[("AMD", true), (vendor, false), (vendor, false)]);
+            hw.place_experts(mode, &model(2240), false);
+            assert_eq!(hw.gpus[0].experts_held, 2240);
+            unconfirmed(&hw.gpus[1]);
+            unconfirmed(&hw.gpus[2]);
+        }
     }
 }
