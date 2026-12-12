@@ -67,6 +67,13 @@ check_backend() (
             # The allocator test is the one hybrid test with no device buffers.
             cargo test "${args[@]}" -- --exact hybrid::tests::test_variable_layer_nhot_equalizes_and_respects_budget
         fi
+        if [[ "$feature" == cuda ]]; then
+            # Build on GPU-free CI. Run on a CUDA host to check reduction order.
+            "${NVCC:-/usr/local/cuda/bin/nvcc}" -O3 -std=c++17 --use_fast_math -Icuda \
+                -gencode arch=compute_80,code=sm_80 -gencode arch=compute_89,code=sm_89 \
+                -gencode arch=compute_120,code=sm_120 scripts/test_cuda_prefill_order.cu \
+                -lcublas -o "$target/release/test-cuda-prefill-order"
+        fi
     else
         # The two-GPU integration tests are #[ignore] by default. Compile
         # the portable kernel parity test on both SDKs even on CPU-only CI.

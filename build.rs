@@ -162,6 +162,7 @@ fn main() {
                     "--use_fast_math",
                     "-Xcompiler", "-fPIC",
                     "-Icuda",
+                    "-gencode", "arch=compute_80,code=sm_80",
                     "-gencode", "arch=compute_89,code=sm_89",
                     "-gencode", "arch=compute_120,code=sm_120",
                     "-c", cu,

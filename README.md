@@ -12,7 +12,7 @@ The root crate provides these backends.
 
 | Backend | Cargo Feature | Hardware Target |
 |---|---|---|
-| **CUDA** *(default)* | `--features cuda` | 1–2 NVIDIA GPUs (`sm_89` Ada, `sm_120` Blackwell) |
+| **CUDA** *(default)* | `--features cuda` | 1–2 NVIDIA GPUs (`sm_80` Ampere, `sm_89` Ada, `sm_120` Blackwell) |
 | **HIP (ROCm)** | `--no-default-features --features hip` | Single AMD GPU or unified-memory APU (e.g. Strix Halo 8060S `gfx1151`) |
 | **Hybrid CUDA + HIP** | `--no-default-features --features hybrid` | NVIDIA GPU (PCIe / OCuLink / TB5) + AMD GPU or Strix Halo APU |
 | **Dual-HIP Hybrid** | `--no-default-features --features hip-hybrid` | Discrete AMD GPU (RX 7900 XT/XTX `gfx1100`, R9700 `gfx1201`) + Strix Halo (`gfx1151`), pure `libamdhip64` (zero `hipblas`/Tensile) |
