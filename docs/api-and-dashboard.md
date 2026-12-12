@@ -1,5 +1,7 @@
 # API Reference, Clients & Live Dashboard
 
+For the [standalone TP2 server](../tp2/README.md#diagnostics), `GET /api/metrics` includes `dflash.copy_commits` and `dflash.copy_draft_hits`. Divide their changes over the same interval to get tokens per copy round. Subtract them from `total_commits` and `total_rounds` respectively to calculate the neural average. Skip a ratio when the corresponding round count is zero.
+
 When started with `--serve 0.0.0.0:8080`, Ferrence serves an OpenAI-compatible HTTP/SSE API alongside its built-in web dashboard on the same port.
 
 ---

@@ -1133,9 +1133,11 @@ pub fn choose_verify_m_curve(mode: &str, gamma: f32, confs: &[f32; 7], rem: usiz
     best_m
 }
 
-/// Adaptive M selector for temperature-matched p/q speculative sampling:
-/// under min(1, p/q), survival is sum_x min(p(x), q(x)) which is substantially higher than raw argmax conf!
+/// Only use the sampled prefix rule on the measured TP2 path.
 pub fn choose_verify_m_sampled(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize, tp2_nvfp4: bool, sampled: bool) -> usize {
+    if mode == "auto" && sampled && tp2_nvfp4 {
+        return crate::draft_policy::sampled_width(confs, rem, gamma);
+    }
     let eff_gamma = if sampled { gamma * 0.50 } else { gamma };
     choose_verify_m_curve(mode, eff_gamma, confs, rem, tp2_nvfp4)
 }

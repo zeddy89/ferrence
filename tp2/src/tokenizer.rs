@@ -176,45 +176,158 @@ impl BpeTokenizer {
         }
     }
 
-    pub fn decode_token(&self, id: i32) -> String {
+    /// Append raw decoded bytes for a single token ID into `out`, preserving
+    /// partial UTF-8 byte sequences across byte-level BPE token boundaries.
+    pub fn decode_token_bytes(&self, id: i32, out: &mut Vec<u8>) {
         if id < 0 || (id as usize) >= self.id_to_token.len() {
-            return String::new();
+            return;
         }
         let s = &self.id_to_token[id as usize];
         // Special tokens like <|im_end|> pass through verbatim
         if s.starts_with("<|") && s.ends_with("|>") {
-            return s.clone();
+            out.extend_from_slice(s.as_bytes());
+            return;
         }
-        let mut bytes = Vec::with_capacity(s.len());
         for ch in s.chars() {
             if let Some(&b) = self.char_to_byte.get(&ch) {
-                bytes.push(b);
+                out.push(b);
             } else {
                 let mut tmp = [0u8; 4];
-                bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
             }
         }
+    }
+
+    pub fn decode_token(&self, id: i32) -> String {
+        let mut bytes = Vec::with_capacity(16);
+        self.decode_token_bytes(id, &mut bytes);
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
-            if id < 0 || (id as usize) >= self.id_to_token.len() { continue; }
-            let s = &self.id_to_token[id as usize];
-            if s.starts_with("<|") && s.ends_with("|>") {
-                bytes.extend_from_slice(s.as_bytes());
-                continue;
-            }
-            for ch in s.chars() {
-                if let Some(&b) = self.char_to_byte.get(&ch) {
-                    bytes.push(b);
-                } else {
-                    let mut tmp = [0u8; 4];
-                    bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            self.decode_token_bytes(id, &mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Incremental UTF-8 decoder for streaming byte-level BPE tokens.
+/// Buffers trailing incomplete UTF-8 byte sequences (1..3 bytes) across token
+/// boundaries so split emojis and multibyte Unicode characters reassemble cleanly
+/// instead of emitting U+FFFD replacement diamonds.
+#[derive(Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn new() -> Self {
+        Self { pending: Vec::with_capacity(16) }
+    }
+
+    pub fn push_token(&mut self, tok: &BpeTokenizer, id: i32) -> String {
+        tok.decode_token_bytes(id, &mut self.pending);
+        self.drain_valid()
+    }
+
+    #[cfg(test)]
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        self.drain_valid()
+    }
+
+    fn drain_valid(&mut self) -> String {
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        let s = std::str::from_utf8(&self.pending[..valid_up_to]).unwrap();
+                        out.push_str(s);
+                    }
+                    match e.error_len() {
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid_up_to + invalid_len);
+                        }
+                        None => {
+                            if valid_up_to > 0 {
+                                self.pending.drain(..valid_up_to);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        out
+    }
+
+    /// Flush any leftover incomplete UTF-8 bytes at end-of-stream.
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_utf8_stream_decoder_split_emojis_and_unicode() {
+        let mut dec = Utf8StreamDecoder::new();
+        let mut acc = String::new();
+
+        // 2-token emoji 😄 (f0 9f 98 | 84) + 3-token emoji 🚀 (f0 9f | 9a | 80) + 4-token 🛠️ + split CJK
+        let chunks: &[&[u8]] = &[
+            b"Glad you like it ",
+            &[0xF0, 0x9F, 0x98],
+            &[0x84],
+            b" Android ",
+            &[0xF0, 0x9F],
+            &[0x9A],
+            &[0x80],
+            b" ",
+            &[0xF0, 0x9F],
+            &[0x9B],
+            &[0xA0],
+            &[0xEF, 0xB8, 0x8F],
+            b" ",
+            &[0xE4, 0xBD],
+            &[0xA0, 0xE5],
+            &[0xA5, 0xBD],
+        ];
+        for c in chunks {
+            acc.push_str(&dec.push_bytes(c));
+        }
+        acc.push_str(&dec.finish());
+        assert_eq!(acc, "Glad you like it 😄 Android 🚀 🛠️ 你好");
+
+        // Truly invalid byte in middle recovers cleanly without stalling
+        let mut dec2 = Utf8StreamDecoder::new();
+        let mut out2 = String::new();
+        out2.push_str(&dec2.push_bytes(b"ok"));
+        out2.push_str(&dec2.push_bytes(&[0x80]));
+        out2.push_str(&dec2.push_bytes(b"fine"));
+        out2.push_str(&dec2.finish());
+        assert_eq!(out2, "ok\u{FFFD}fine");
+
+        // Truncated EOF flushes U+FFFD only on finish()
+        let mut dec3 = Utf8StreamDecoder::new();
+        assert_eq!(dec3.push_bytes(&[0xF0, 0x9F]), "");
+        assert_eq!(dec3.finish(), "\u{FFFD}");
     }
 }
