@@ -119,7 +119,7 @@
         <svg class="icon"><use href="#bolt"/></svg>DFlash2 <span id="tab-df-badge" class="badge" title="Session average including the target token"></span>
       </button>
       <button id="tab-hardware" role="tab" aria-controls="pane-hardware" aria-selected="false" tabindex="-1">
-        <svg class="icon"><use href="#chip"/></svg>Hardware <span id="tab-hw-cnt" class="badge"></span>
+        <svg class="icon"><use href="#chip"/></svg>Hardware <span id="tab-hw-cnt" class="badge" title="Detected GPUs, including standby devices"></span>
       </button>
       <button id="tab-experts" role="tab" aria-controls="pane-experts" aria-selected="false" tabindex="-1">
         <svg class="icon"><use href="#matrix"/></svg>Experts
@@ -254,8 +254,8 @@
           <h2 id="hyb-head">Execution split</h2>
           <dl>
             <dt>Active regime</dt><dd id="hyb-regime">—</dd>
-            <dt id="lbl-hyb-hot">Hot experts / layer</dt><dd id="hyb-hot-l">—</dd>
-            <dt id="lbl-hyb-cold">Cold experts / layer</dt><dd id="hyb-cold-l">—</dd>
+            <dt id="lbl-hyb-hot" hidden></dt><dd id="hyb-hot-l" hidden></dd>
+            <dt id="lbl-hyb-cold" hidden></dt><dd id="hyb-cold-l" hidden></dd>
           </dl>
           <dl id="hybrid-timing" hidden>
             <dt>Hot-expert hit rate</dt><dd id="hyb-hit">—</dd>
@@ -280,6 +280,7 @@
 
     <section id="pane-hardware" role="tabpanel" aria-labelledby="tab-hardware" hidden>
       <div id="hw-grid" class="summary-grid"></div>
+      <p id="gpu-missing" hidden>GPU telemetry unavailable</p>
     </section>
 
     <section id="pane-experts" role="tabpanel" aria-labelledby="tab-experts" hidden>
@@ -288,22 +289,24 @@
           <h2 id="map-title">Expert activity</h2>
           <label id="range-control">Expert IDs <select id="expert-range" aria-label="Expert ID range"></select></label>
         </div>
-        <div class="map-meta"><span id="map-dims"></span><span id="sample-count"></span></div>
-        <div class="map-layout">
-          <div id="layer-axis" aria-hidden="true"></div>
-          <div class="map-region">
-            <canvas id="expert-map" tabindex="0" role="group" aria-label="Expert activity by layer and expert ID"
-              aria-describedby="inspect-help map-readout"></canvas>
-            <div class="locator" hidden></div>
+        <div id="map-body">
+          <div class="map-meta"><span id="map-dims"></span><span id="sample-count"></span></div>
+          <div class="map-layout">
+            <div id="layer-axis" aria-hidden="true"></div>
+            <div class="map-region">
+              <canvas id="expert-map" tabindex="0" role="group" aria-label="Expert activity by layer and expert ID"
+                aria-describedby="inspect-help map-readout"></canvas>
+              <div class="locator" hidden></div>
+            </div>
+            <div id="expert-axis" aria-hidden="true"></div>
           </div>
-          <div id="expert-axis" aria-hidden="true"></div>
+          <div class="map-info">
+            <span id="map-readout"></span>
+            <span id="heat-legend">Older <i class="scale"></i> Recent</span>
+            <span class="legend" id="tier-legend" hidden><span>Cold</span><span>Hot</span></span>
+          </div>
+          <p id="inspect-help">Point at a cell or focus the map and use the arrow keys to inspect it.</p>
         </div>
-        <div class="map-info">
-          <span id="map-readout"></span>
-          <span id="heat-legend">Older <i class="scale"></i> Recent</span>
-          <span class="legend" id="tier-legend" hidden><span>Cold</span><span>Hot</span></span>
-        </div>
-        <p id="inspect-help">Point at a cell or focus the map and use the arrow keys to inspect it.</p>
         <p id="map-note"></p>
       </section>
       <div class="summary-grid">

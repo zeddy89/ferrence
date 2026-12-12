@@ -205,7 +205,7 @@
     metric('tab-df-badge', session, x => two(x) + '/8', '', null, df.enabled ? 'On' : 'Off');
     metric('mobile-session', hasDraft ? session : null, x => 'Session ' + two(x) + '/8', '', null, '');
     write('tab-req-cnt', integer(d.requests_served));
-    const n = d.hardware.gpus.length;
+    const n = inventory(d).length;
     write('tab-hw-cnt', n ? n + (n === 1 ? ' GPU' : ' GPUs') : '');
     write('tab-log-badge', d.warn_count ? integer(d.warn_count) + ' warn' : '');
   }
@@ -440,14 +440,43 @@
     metric('tot-avg-pre', d.avg_prefill_tps || null, x => integer(x) + ' tok/s');
   }
 
+  function gpuName(gpu) {
+    return gpu?.short_name || gpu?.name || (Number.isInteger(gpu?.index) ? 'GPU ' + gpu.index : '');
+  }
+
+  function inventory(d) {
+    const reported = d.hardware?.gpus;
+    return Array.isArray(reported) ? reported.filter(gpuName) : [];
+  }
+
+  // Hardware lists every detected device, including standby cards. Placement
+  // uses only unambiguous execution roles. DRM enumeration order is not rank.
   function devices(d) {
-    const gpus = d.hardware.gpus;
+    const gpus = inventory(d);
     const tp = d.mode.includes('TP=2');
     const hybrid = d.hybrid.is_hybrid;
-    const main = tp ? gpus[0] : gpus.find(g => g.is_hot) || gpus[0];
-    const peer = tp ? gpus[1] : gpus.find(g => g !== main);
-    const name = (g, i) => g?.short_name || g?.name || 'GPU ' + i;
-    return { tp, hybrid, main: name(main, 0), peer: name(peer, 1) };
+    const configured = d.hybrid.total_experts > 0 && d.state !== 'Loading' && d.state !== 'Unloaded';
+    if (!configured) return { gpus, tp, hybrid, configured, main: null, peer: null };
+    const active = gpus.filter(g => !/standby/i.test(g.role));
+    const unique = (vendor, matches) => {
+      const candidates = active.filter(g => (!g.vendor || g.vendor === vendor) && matches(g));
+      return candidates.length === 1 ? candidates[0] : null;
+    };
+    if (tp) {
+      // TP2 reports NVIDIA indices 0 and 1. Other detected GPUs are not ranks.
+      const rank = i => unique('NVIDIA', g => g.index === i);
+      return { gpus, tp, hybrid, configured, main: rank(0), peer: rank(1) };
+    }
+    const vendor = d.mode === 'HIP' || d.mode.includes('DUAL-HIP') ? 'AMD' : 'NVIDIA';
+    const main = unique(vendor, g => hybrid ? g.is_hot === true : g.is_hot !== false);
+    const peer = hybrid && d.hybrid.cold_per_layer > 0 ? unique('AMD', g => g.is_hot === false) : null;
+    return { gpus, tp, hybrid, configured, main, peer };
+  }
+
+  function deviceRow(labelId, valueId, gpu, suffix, text) {
+    $(labelId).hidden = $(valueId).hidden = !gpu;
+    write(labelId, gpu ? gpuName(gpu) + suffix : '');
+    if (text !== undefined) write(valueId, gpu ? text : '');
   }
 
   const histogram = [];
@@ -542,15 +571,17 @@
     }
 
     const h = d.hybrid;
-    const { tp, hybrid, main, peer } = devices(d);
+    const { tp, hybrid, configured, main, peer } = devices(d);
     write('hyb-head', tp ? 'Tensor parallelism' : hybrid ? 'Hybrid execution' : 'GPU execution');
     write('hyb-regime', d.regime || d.mode);
-    write('lbl-hyb-hot', main + (tp ? ' · Rank 0' : ' hot experts / layer'));
-    write('lbl-hyb-cold', peer + (tp ? ' · Rank 1' : ' cold experts / layer'));
-    write('hyb-hot-l', !h.total_experts ? '—' : tp ? '50% width' : h.hot_per_layer + ' / ' + h.experts_per_layer);
-    write('hyb-cold-l', !h.total_experts ? '—' : tp ? '50% width' : h.cold_per_layer + ' / ' + h.experts_per_layer);
-    $('hybrid-timing').hidden = !hybrid;
-    if (hybrid) {
+    const layerLabel = hybrid ? ' · Hot experts / layer' : ' · Experts / layer';
+    const layerCount = hybrid ? h.hot_per_layer + ' / ' + h.experts_per_layer : integer(h.experts_per_layer);
+    deviceRow('lbl-hyb-hot', 'hyb-hot-l', main, tp ? ' · Rank 0' : layerLabel,
+      !h.total_experts ? '—' : tp ? '50% width' : layerCount);
+    deviceRow('lbl-hyb-cold', 'hyb-cold-l', peer, tp ? ' · Rank 1' : ' · Cold experts / layer',
+      !h.total_experts ? '—' : tp ? '50% width' : h.cold_per_layer + ' / ' + h.experts_per_layer);
+    $('hybrid-timing').hidden = !hybrid || !configured;
+    if (hybrid && configured) {
       metric('hyb-hit', h.hot_hit_pct, percent);
       metric('hyb-zc', h.zero_cold_pct, percent);
       metric('hyb-evtx', h.ev_tx_ms || null, ms);
@@ -577,25 +608,37 @@
 
   let hardwareSignature = '';
   function renderHardware(d) {
-    const hw = d.hardware;
-    const tp = d.mode.includes('TP=2');
-    const sig = JSON.stringify([hw.cpu_model, d.mode, hw.gpus.map(g => [g.index, g.name, g.role])]);
+    const hw = d.hardware || {};
+    const { gpus, tp, configured, main, peer } = devices(d);
+    const assigned = g => g === main || g === peer;
+    const rank = g => tp && assigned(g);
+    // Some builds mark every detected card of the same vendor as primary.
+    // Avoid multiplying the placement across unconfirmed devices.
+    function role(g) {
+      if (assigned(g) || /standby/i.test(g.role)) return g.role;
+      if (!configured) return 'No active expert configuration';
+      return g.experts_held === 0 ? 'No experts assigned' : 'Placement unconfirmed';
+    }
+    $('gpu-missing').hidden = gpus.length > 0;
+    const sig = JSON.stringify([d.host, hw.cpu_model, d.mode, configured,
+      gpus.map(g => [g.index, g.name, g.short_name, role(g), g === main, g === peer])]);
     if (sig !== hardwareSignature) {
       hardwareSignature = sig;
       settle();
       values.clear();
-      $('hw-grid').replaceChildren(...hw.gpus.map((g, i) => hardwarePanel(
-        'gpu' + i, 'GPU ' + g.index, g.name, g.role, {
-          vram: g.name.includes('8060S') ? 'Unified VRAM + GTT' : 'VRAM',
+      $('hw-grid').replaceChildren(...gpus.map((g, i) => hardwarePanel(
+        'gpu' + i, Number.isInteger(g.index) ? 'GPU ' + g.index : 'GPU', g.name || gpuName(g),
+        role(g), {
+          vram: g.name?.includes('8060S') ? 'Unified VRAM + GTT' : 'VRAM',
           power: 'Power', util: 'Utilization', temp: 'Temperature', link: 'Link',
-          experts: tp ? 'Expert width' : 'Experts held', driver: 'Driver',
-        }, i === 1 ? 'peer' : ''
+          experts: rank(g) ? 'Expert width' : 'Experts held', driver: 'Driver',
+        }, g === peer ? 'peer' : ''
       )), hardwarePanel('cpu', 'CPU', hw.cpu_model || 'Host system', d.host, {
         ram: 'System RAM', util: 'Utilization', experts: 'Experts resident',
         regime: 'Regime', runtime: 'Runtime', ctx: 'Context · KV', batch: 'Max batch',
       }, 'host-panel'));
     }
-    hw.gpus.forEach((g, i) => {
+    gpus.forEach((g, i) => {
       const id = 'gpu' + i + '-';
       const frac = ratio(g.vram_used_gib, g.vram_total_gib);
       $(id + 'memory').style.transform = 'scaleX(' + frac + ')';
@@ -605,13 +648,14 @@
       metric(id + 'temp', g.temp_c, x => one(x) + ' °C');
       write(id + 'link', g.link || '—');
       write(id + 'driver', g.driver || '—');
-      write(id + 'experts', tp ? '50%' : integer(g.experts_held));
+      const held = configured && (assigned(g) || g.experts_held === 0) && Number.isFinite(g.experts_held);
+      write(id + 'experts', rank(g) ? '50%' : held ? integer(g.experts_held) : '—');
     });
     $('cpu-memory').style.transform = 'scaleX(' + ratio(hw.ram_used_gib, hw.ram_total_gib) + ')';
     metric('cpu-ram', hw.ram_used_gib, x => one(x) + ' / ' + one(hw.ram_total_gib) + ' GiB');
     metric('cpu-util', hw.cpu_pct, percent);
     const h = d.hybrid;
-    write('cpu-experts', integer(h.hot_experts_total + h.cold_experts_total) + ' / ' + integer(h.total_experts));
+    write('cpu-experts', configured ? integer(h.hot_experts_total + h.cold_experts_total) + ' / ' + integer(h.total_experts) : '—');
     write('cpu-regime', d.regime || '—');
     write('cpu-runtime', d.runtime || d.mode);
     write('cpu-ctx', integer(d.max_ctx) + ' · ' + d.kv_quant.toUpperCase());
@@ -732,13 +776,56 @@
     $(id).replaceChildren(...labels);
   }
 
+  function renderPlacement(d) {
+    const { tp, hybrid, configured, main, peer } = devices(d);
+    const h = d.hybrid;
+    $('shared-width').hidden = !(tp && main && peer);
+    write('expert-title', tp ? 'Width per expert' : hybrid ? 'Expert hit rate' : 'Placement');
+    function tier(i, gpu, suffix, hitRate) {
+      deviceRow('lbl-tier' + i, 'pct-tier' + i, gpu, suffix);
+      const value = gpu && h.total_experts ? (tp ? 50 : hitRate) : null;
+      metric('pct-tier' + i, value, percent, gpuName(gpu), null, gpu ? '—' : '');
+    }
+    tier(0, main, tp ? ' · Rank 0' : hybrid ? ' · Hot' : '', h.hot_hit_pct);
+    tier(1, peer, tp ? ' · Rank 1' : ' · Cold', h.cold_hit_pct);
+    write('pct-tier2', configured ? 'mmap' : '—');
+    write('experts-total', configured ? integer(h.total_experts) : '—');
+    write('experts-layer', configured && h.experts_per_layer ? integer(h.experts_per_layer) : '—');
+    write('exp-profile-tag', !configured ? '—' : !hybrid ? d.mode : !h.cold_per_layer ? d.regime || d.mode
+      : h.profiled ? 'Profiled' : 'Contiguous split');
+  }
+
   function renderMap(d, preview) {
     const source = d.expert_map;
     const real = !!(source?.layers && source.experts_per_layer && source.heat?.length === source.layers * source.experts_per_layer);
     // Hybrid builds publish relative activity in 16 groups per layer.
     // Older TP2 servers only pulse an illustration. Never infer expert IDs from it.
     const h = d.hybrid;
-    const grouped = !real && h.is_hybrid && h.total_experts > 0;
+    const legacy = d.hex_heat?.length === 640;
+    const grouped = !real && legacy && d.hex_tiers?.length === 640 && h.is_hybrid
+      && h.total_experts > 0 && h.experts_per_layer > 0 && d.state !== 'Loading' && d.state !== 'Unloaded';
+    const available = real || grouped || (!switchable && legacy);
+    if (preview) {
+      $('expert-preview').hidden = !available;
+      $('preview-scale').hidden = grouped || !available;
+      write('open-map', available ? 'Inspect ↗' : 'Details →');
+    } else {
+      renderPlacement(d);
+      $('map-body').hidden = !available;
+      $('routing-samples').hidden = !real;
+    }
+    if (!available) {
+      if (preview) {
+        write('preview-caption', 'Routing activity unavailable');
+      } else {
+        currentMap = null;
+        cursor = null;
+        $('range-control').hidden = true;
+        write('map-title', 'Expert activity');
+        write('map-note', 'This engine has no expert activity samples to display.');
+      }
+      return;
+    }
     const map = real ? source : {
       layers: grouped ? Math.min(40, Math.ceil(h.total_experts / h.experts_per_layer)) : 40,
       experts_per_layer: 16, heat: d.hex_heat, tiers: grouped ? d.hex_tiers : null,
@@ -749,8 +836,7 @@
     if (preview) {
       const group = Math.ceil(cols / 64);
       const caption = real ? `${rows} layers · Peak of ${group} per cell`
-        : grouped ? 'Hot and cold groups' : 'Illustrative activity';
-      $('preview-scale').hidden = grouped;
+        : grouped ? (h.cold_per_layer ? 'Hot and cold groups' : 'Hot groups') : 'Illustrative activity';
       write('preview-caption', caption);
       const canvas = $('expert-preview');
       canvas.title = real ? 'Most recent sampled hit in each group of ' + group + ' neighboring experts'
@@ -760,7 +846,6 @@
       return;
     }
 
-    const { tp, hybrid, main, peer } = devices(d);
     const configChanged = !currentMap || real !== currentMap.real
       || cols !== currentMap.map.experts_per_layer || rows !== currentMap.map.layers;
     if (configChanged) {
@@ -783,7 +868,7 @@
     inspectCell(cursor?.layer, cursor?.expert);
     $('heat-legend').hidden = grouped;
     $('tier-legend').hidden = !grouped;
-    $('routing-samples').hidden = !real;
+    $('tier-legend').firstElementChild.hidden = !h.cold_per_layer;
     write('map-title', real ? 'Expert activity' : grouped ? 'Grouped activity' : 'Expert activity · Illustration');
     write('map-dims', real
       ? `${rows} layers × ${cols} experts · ${integer((end - first) * rows)} cells shown`
@@ -796,18 +881,6 @@
     write('map-k', real ? integer(map.top_k) : '—');
     write('map-rows', real ? integer(map.samples) : '—');
     write('map-interval', real ? '≥ 50 ms' : '—');
-    $('shared-width').hidden = !tp;
-    write('expert-title', tp ? 'Width per expert' : hybrid ? 'Expert hit rate' : 'Placement');
-    write('lbl-tier0', main + (tp ? ' · Rank 0' : hybrid ? ' · Hot' : ''));
-    write('lbl-tier1', peer + (tp ? ' · Rank 1' : hybrid ? ' · Cold' : ''));
-    const allHot = !h.cold_per_layer;
-    metric('pct-tier0', h.total_experts ? (tp ? 50 : allHot ? 100 : h.hot_hit_pct) : null, percent);
-    metric('pct-tier1', h.total_experts ? (tp ? 50 : allHot ? 0 : h.cold_hit_pct) : null, percent);
-    write('pct-tier2', h.total_experts ? 'mmap' : '—');
-    write('experts-total', h.total_experts ? integer(h.total_experts) : '—');
-    write('experts-layer', h.experts_per_layer ? integer(h.experts_per_layer) : '—');
-    write('exp-profile-tag', !h.total_experts ? '—' : tp ? d.mode : allHot ? 'All on one GPU'
-      : h.profiled ? 'Profiled' : 'Contiguous split');
   }
 
   let logFilter = 'all';
@@ -937,7 +1010,7 @@
       if (!response.ok) throw new Error(response.statusText);
       const d = await response.json();
       if (request !== controller) return;
-      if (!d.dflash || !d.hybrid || !d.hardware || !d.state) throw new Error('Invalid metrics snapshot');
+      if (!d.dflash || !d.hybrid || !d.state) throw new Error('Invalid metrics snapshot');
       render(d);
       delay = d.active || d.state === 'Loading' || d.queue_depth || modelAction ? 250 : 600;
     } catch (error) {

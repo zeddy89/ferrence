@@ -107,6 +107,9 @@ async function checkTP2(browser) {
   await page.goto(origin + '/#experts');
   await page.locator('#pane-experts').waitFor();
   await waitFor('map-rows', '42');
+  await waitFor('lbl-tier0', 'GPU 0 · Rank 0');
+  await waitFor('lbl-tier1', 'GPU 1 · Rank 1');
+  assert.equal(await page.isVisible('#shared-width'), true);
   assert.equal(await page.locator('#model-select').isVisible(), false);
   assert.equal(await page.textContent('#pre-kpi'), '9,123');
   assert.equal(await page.textContent('#df-kpi'), '5.50');
@@ -192,6 +195,13 @@ async function checkTP2(browser) {
   assert.equal(await page.isVisible('#scatter'), false);
   await click('tab-experts');
   await waitFor('map-title', 'Expert activity · Illustration');
+  state.data.hardware.gpus = [];
+  await waitFor('tab-hw-cnt', '');
+  assert.equal(await page.isVisible('#lbl-tier0'), false);
+  assert.equal(await page.isVisible('#lbl-tier1'), false);
+  assert.equal(await page.isVisible('#shared-width'), false);
+  await click('tab-dflash');
+  assert.equal(await page.isVisible('#lbl-hyb-cold'), false);
   assert.deepEqual(state.posts, []);
   assert.deepEqual(state.errors, []);
   await page.close();
@@ -214,6 +224,148 @@ async function checkHybrid(browser) {
   assert.deepEqual(state.posts, [
     ['/api/models/load', '{"model":"other"}'], ['/api/models/unload', null],
   ]);
+  assert.deepEqual(state.errors, []);
+  await page.close();
+}
+
+// Match src/server.rs mode names and src/telemetry.rs device records.
+// Change snapshots in place to expose stale rows when inventory changes.
+async function checkDevices(browser) {
+  const { page, state, waitFor } = await monitor(browser, 'web');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const sample = state.data;
+  const defaults = sample.hardware.gpus[0];
+  const apu = {
+    ...defaults, vendor: 'AMD', name: 'Radeon 8060S (gfx1151)', short_name: '8060S',
+    role: 'Primary ROCm HIP Inference', is_hot: true, experts_held: 10240,
+  };
+  const discrete = {
+    ...defaults, index: 1, vendor: 'AMD', name: 'Radeon AI PRO R9700 (gfx1201)', short_name: 'R9700',
+    role: 'Hot Experts · Spine · KV · DFlash2', is_hot: true, experts_held: 8000,
+  };
+  const cold = { ...apu, role: 'Cold MoE Worker · Unified RAM', is_hot: false, experts_held: 2240 };
+  const cuda = { ...discrete, index: 0, vendor: 'NVIDIA', name: 'RTX 4080', short_name: 'RTX 4080' };
+  Object.assign(sample, {
+    active: null, state: 'Idle', mode: 'HIP', regime: 'Single GPU', runtime: 'ROCm HIP',
+    model_name: 'Qwen4', models: [{ id: model, name: 'Qwen4' }],
+  });
+  delete sample.dflash.copy_commits;
+  delete sample.expert_map;
+  const single = {
+    ...sample.hybrid, hot_per_layer: 256, cold_per_layer: 0, hot_hit_pct: 100, cold_hit_pct: 0,
+    hot_experts_total: 10240, cold_experts_total: 0,
+  };
+  const dual = {
+    ...sample.hybrid, is_hybrid: true, hot_per_layer: 200, cold_per_layer: 56, hot_hit_pct: 86.5,
+    cold_hit_pct: 13.5, hot_experts_total: 8000, cold_experts_total: 2240,
+  };
+  sample.hex_tiers[0] = 1;
+  sample.hex_heat[0] = 194;
+
+  const tab = name => page.locator('#tab-' + name).click();
+  const read = async (id, expected) => {
+    const el = page.locator('#' + id);
+    assert.equal(await el.isVisible(), expected != null, sample.host + ' visibility of ' + id);
+    assert.equal(await el.textContent(), expected ?? '', sample.host + ' text of ' + id);
+  };
+  async function load(host, gpus, hybrid, fields = {}) {
+    Object.assign(sample, { host, hybrid, ...fields });
+    sample.hardware.gpus = gpus;
+    if (page.url() === 'about:blank') await page.goto(origin);
+    await waitFor('hdr-host', host);
+    await read('tab-hw-cnt', gpus.length ? gpus.length + (gpus.length === 1 ? ' GPU' : ' GPUs') : null);
+    await tab('hardware');
+    const names = await page.locator('#hw-grid .panel:not(.host-panel) h2').allTextContents();
+    assert.deepEqual(names, gpus.map(g => g.name));
+    assert.equal(await page.isVisible('#gpu-missing'), !gpus.length);
+  }
+  async function singleView(primary) {
+    await tab('dflash');
+    await read('lbl-hyb-hot', primary ? '8060S · Experts / layer' : null);
+    await read('hyb-hot-l', primary ? '256' : null);
+    await read('lbl-hyb-cold', null);
+    await read('hyb-cold-l', null);
+    assert.equal(await page.isVisible('#hybrid-timing'), false);
+    await tab('experts');
+    await read('lbl-tier0', primary ? '8060S' : null);
+    await read('pct-tier0', primary ? '100.0%' : null);
+    await read('lbl-tier1', null);
+    await read('pct-tier1', null);
+    assert.equal(await page.isVisible('#expert-map'), false);
+    assert.equal(await page.isVisible('#shared-width'), false);
+    await tab('requests');
+    await read('preview-caption', 'Routing activity unavailable');
+    assert.equal(await page.isVisible('#expert-preview'), false);
+  }
+  async function hybridView(hot) {
+    assert.equal(await page.locator('#hw-grid .peer h2').textContent(), apu.name);
+    await tab('dflash');
+    await read('lbl-hyb-hot', hot + ' · Hot experts / layer');
+    await read('lbl-hyb-cold', '8060S · Cold experts / layer');
+    await read('hyb-hot-l', '200 / 256');
+    await read('hyb-cold-l', '56 / 256');
+    assert.equal(await page.isVisible('#hybrid-timing'), true);
+    await tab('experts');
+    await read('lbl-tier0', hot + ' · Hot');
+    await read('lbl-tier1', '8060S · Cold');
+    await read('pct-tier0', '86.5%');
+    await read('pct-tier1', '13.5%');
+    await read('map-dims', '40 layers × 16 groups');
+    assert.equal(await page.isVisible('#tier-legend'), true);
+    await page.locator('#expert-map').focus();
+    await page.keyboard.press('Home');
+    await read('map-readout', 'Layer 0 · Group 0 · Cold · Heat 194 / 255');
+    await tab('requests');
+    await read('preview-caption', 'Hot and cold groups');
+    assert.equal(await page.isVisible('#expert-preview'), true);
+  }
+
+  await load('single.test', [apu], single);
+  assert.match(await page.innerText('#hw-grid'), /Unified VRAM \+ GTT/);
+  await singleView(true);
+
+  // Deliberately enumerate the APU before the hot discrete card.
+  await load('dual.test', [cold, discrete], dual, { mode: 'DUAL-HIP HYBRID', regime: 'Dual-HIP Overflow' });
+  await hybridView('R9700');
+  const standby = { ...cold, role: 'Standby APU (All-Hot on Discrete GPU)', experts_held: 0 };
+  await load('allhot.test', [standby, { ...discrete, experts_held: 10240 }],
+    { ...single, is_hybrid: true }, { regime: 'All-Hot Single-GPU' });
+  await tab('experts');
+  await read('lbl-tier0', 'R9700 · Hot');
+  await read('lbl-tier1', null);
+  await read('pct-tier1', null);
+
+  await load('mixed.test', [cuda, { ...cold, index: 1 }], dual,
+    { mode: 'HYBRID CUDA+HIP', regime: 'Hybrid Overflow', runtime: 'CUDA + ROCm HIP' });
+  await hybridView('RTX 4080');
+  // A hybrid sampler can mark multiple NVIDIA cards as hot. It provides
+  // no way to attribute the same expert count to a particular one.
+  await load('ambiguous.test', [cuda, { ...cuda, index: 1 }, { ...cold, index: 2 }], dual);
+  await read('gpu0-experts', '—');
+  await read('gpu1-experts', '—');
+  await read('gpu2-experts', '2,240');
+  await tab('experts');
+  await read('lbl-tier0', null);
+  await read('lbl-tier1', '8060S · Cold');
+  await tab('dflash');
+  await read('lbl-hyb-hot', null);
+  await read('lbl-hyb-cold', '8060S · Cold experts / layer');
+
+  const nvidia = { ...cuda, role: 'Standby eGPU', is_hot: false, experts_held: 0 };
+  const cards = [nvidia, { ...nvidia, index: 1 }, { ...apu, index: 2 }];
+  await load('standby.test', cards, single, { mode: 'HIP', regime: 'Single GPU', runtime: 'ROCm HIP' });
+  await singleView(true);
+  await load('missing.test', [], single);
+  await singleView(false);
+  await load('unloaded.test', cards, { ...single, total_experts: 0, experts_per_layer: 0 },
+    { state: 'Unloaded', active_model_id: null, regime: 'Unloaded', model_name: 'No model loaded' });
+  await read('gpu2-experts', '—');
+  await singleView(false);
+  const inactive = { ...dual, total_experts: 0, experts_per_layer: 0, hot_per_layer: 0, cold_per_layer: 0 };
+  await load('startup.test', [cuda, { ...cold, index: 1 }], inactive, { mode: 'HYBRID CUDA+HIP' });
+  await read('gpu0-experts', '—');
+  await read('gpu1-experts', '—');
+  await singleView(false);
   assert.deepEqual(state.errors, []);
   await page.close();
 }
@@ -272,6 +424,7 @@ async function benchmark(browser) {
     console.log('Chromium', browser.version());
     await checkTP2(browser);
     await checkHybrid(browser);
+    await checkDevices(browser);
     if (process.argv.includes('--timings')) await benchmark(browser);
     console.log('Dashboard checks passed');
   } finally {
