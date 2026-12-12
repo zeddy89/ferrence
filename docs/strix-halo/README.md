@@ -1,6 +1,6 @@
 # Single-user inference on Radeon 8060S
 
-This is the native HIP engine on one Strix Halo APU. The workload is Qwen4-35B-A3B serving one request at a time with DFlash2, INT8 KV, automatic verification and a 98,304-token drafter shortlist. These numbers compare master at `4de697f` with the optimized build on the same machine. The discrete GPU did no work for either build.
+This is the native HIP engine on one Strix Halo APU. The workload is Qwen4-35B-A3B serving one request at a time with DFlash2, INT8 KV, automatic verification and a 98,304-token drafter shortlist. These numbers compare master at `4de697f` with the optimized build at `d293e94` on the same machine. Later changes are measured separately. The discrete GPU did no work for either build.
 
 [Reproduce the runs](reproduce.md) · [Per-workload data and controls](results/README.md) · [Successful and rejected experiments](experiments.md)
 
@@ -87,6 +87,10 @@ At fixed work, the [320-round control](results/README.md#controlled-verifier-lat
 **Prefill has different limits.** Many prompt rows reuse the same weights. Conversion, tiled matrix operations, reductions and sparse attention take a larger share. For example, the original Q5 batch of 512 spent 97 ms in one dense FP16 WMMA kernel family and 189 ms in grouped expert projections out of 491 ms elapsed. [Those projection kernels](results/README.md#q5-prefill-traffic) saved 127 ms while reducing cache-side requests from 99.83 to 44.43 GB. Reusing activations in local data share, changing the Q6_K conversion path, preserving the reduction order when fusing the mixer and skipping the unused last-layer output of intermediate batches produced much larger gains here. Long prompts also spend increasing time scoring and selecting sparse attention blocks.
 
 AMD lists [the Radeon 8060S as RDNA 3.5 with 32 MiB of Infinity Cache and 2 MiB of L2](https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html). A single replay interval requests several gigabytes across the selected projection kernels. The small firmware carveout on this machine is compatible with [AMD's description of GTT-backed allocations](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html). The firmware reservation and the dynamic aperture draw from the same physical memory.
+
+### Changes after the main comparison
+
+A [follow-up for `--no-graphs`](results/README.md#matching-dflash2-with-graphs-disabled) puts the drafter on the same fused kernels as graph capture. All three eager replays now match the original graph-enabled traces, including the draft confidences. The four-request Q5 check gained 1.4% versus the previous eager implementation.
 
 ## Single-user settings
 

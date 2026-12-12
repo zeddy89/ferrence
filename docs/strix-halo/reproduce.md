@@ -2,7 +2,7 @@
 
 See [the results](README.md) and [experiment log](experiments.md).
 
-Use a Linux host with a single idle Radeon 8060S visible to ROCm. These commands create disposable source trees and use separate Cargo output directories. They leave other checkouts, serving ports and clock settings alone. Run from the candidate checkout with the PR history available. Use a filesystem with space for five release builds and at least 10 GB for traces. Keep the environment in a single Bash session. Set `Q4`, `Q5` and `Q8` to the absolute paths of the first GGUF shards and `DRAFT` to the absolute path of the Q8_0 drafter.
+Use a Linux host with a single idle Radeon 8060S visible to ROCm. These commands create disposable source trees and use separate Cargo output directories. They leave other checkouts, serving ports and clock settings alone. Run from the candidate checkout with the PR history available. Use a filesystem with space for six release builds and at least 10 GB for traces. Keep the environment in a single Bash session. Set `Q4`, `Q5` and `Q8` to the absolute paths of the first GGUF shards and `DRAFT` to the absolute path of the Q8_0 drafter.
 
 ```bash
 set -euo pipefail
@@ -18,7 +18,7 @@ out=$(mktemp -d)
 echo "$out"
 unset CARGO_TARGET_DIR
 flags=(--locked --release --no-default-features --features hip)
-for entry in base=4de697f testbase=3f36fa9 ordered=0d12f5b preperf=b997c63 perf=HEAD
+for entry in base=4de697f testbase=3f36fa9 ordered=0d12f5b preperf=b997c63 perf=4d61b66 latest=HEAD
 do
     dest="$out/${entry%=*}.src"
     mkdir "$dest"
@@ -32,12 +32,25 @@ do
     cp "$dest/target/release/ferrence" "$out/${entry%=*}"
 done
 "$out/perf" --probe
-(cd "$out/perf.src" && bash scripts/test_strix.sh)
+(cd "$out/latest.src" && bash scripts/test_strix.sh)
 ```
 
-Check the probe for the 8060S before proceeding. The [model hashes](results/models.sha256) use basenames so they can be checked with `sha256sum -c` in a directory containing the two shards per target and the drafter. The single-device HIP path uses both pipeline stages on this APU. Stock ROCm is the primary runtime. Record any environment overrides and check that the same runtime actually loaded for each pair. For a new run use an empty output directory. Benchmark logs and reply files are created exclusively.
+The primary tables label the original candidate `perf`. Commit `4d61b66` contains its production code from `d293e94` plus the expanded test suite. The `latest` build includes subsequent changes. Use separate result paths for those comparisons. Check the probe for the 8060S before proceeding. The [model hashes](results/models.sha256) use basenames so they can be checked with `sha256sum -c` in a directory containing the two shards per target and the drafter. The single-device HIP path uses both pipeline stages on this APU. Stock ROCm is the primary runtime. Record any environment overrides and check that the same runtime actually loaded for each pair. For a new run use an empty output directory. Benchmark logs and reply files are created exclusively.
 
 The executable SHA-256 identifies the measured file on that machine. A clean rebuild of the same production code produced a different file hash. The host `.text` and `.rodata` sections and all four GPU `.text` sections matched byte for byte. The GPU images differed in symbol and hash tables, with one different `__hip_cuid_` identifier in each. Check the source revision, compilation flags and [logit hashes](quality.md#ordered-replay-hashes) separately. Use fresh build directories even when comparing two nearby revisions.
+
+To reproduce individual changes after the main comparison, use the named revisions in the follow-up sections. The helper builds each revision once in the disposable directory.
+
+```bash
+build_variant() {
+    local label=$1 revision=$2
+    local dest="$out/$label.src"
+    mkdir "$dest"
+    git archive "$revision" | tar -xf - -C "$dest"
+    (cd "$dest" && cargo build "${flags[@]}")
+    cp "$dest/target/release/ferrence" "$out/$label"
+}
+```
 
 ## Matched HTTP requests
 
@@ -178,7 +191,7 @@ do
     cp src/strix_quality.rs src/strix_reference.rs "$src/"
     printf '\n#[cfg(test)]\nmod strix_quality;\n' >> "$src/main.rs"
 done
-cp src/strix_replay.rs "$out/ordered.src/src/"
+cp "$out/perf.src/src/strix_replay.rs" "$out/ordered.src/src/"
 printf '\n#[cfg(test)]\nmod strix_replay;\n' >> "$out/ordered.src/src/main.rs"
 
 run_test() {
@@ -231,6 +244,28 @@ cmp "$out/wide-0.ref" "$out/wide-1.ref"
 ```
 
 The long replay uses 3,072-token batches and contexts through 36,947. It crosses the drafter ring and hierarchical selection thresholds. The spill replay uses 1,536-token batches through 267,457 tokens. Confirm the tiered KV message reports 262,144 resident rows. Both controls request the full draft history. The wide test alternates 16 and 8 rows across six prompts. It grows prefill scratch after graph capture, then returns to the starting length. `STRIX_EAGER=1` disables target graphs in the replay while keeping the drafter graph.
+
+### DFlash2 without graphs
+
+For the original `perf` build the wide test kept the drafter graph. At `654e73e`, the replay's eager setting applies to both components. Copy the new test into the original optimized source to measure the previous eager drafter under the same conditions. Perform the earlier controls before this replacement.
+
+```bash
+build_variant eag1 654e73e
+FERRENCE_STATIC_TMS=1 q5_run eagnew perf eag1 "${focus[@]}" --no-graphs
+python3 scripts/compare_strix.py --baseline perf --allow-drift --check-replies "$out/eagnew.jsonl"
+cp "$out/eag1.src/src/strix_replay.rs" "$out/perf.src/src/"
+STRIX_MODEL="$Q5" STRIX_EAGER=1 STRIX_TRACE="$out/old-eager.ref" \
+    run_test perf strix_replay::replay_logits
+python3 scripts/compare_strix_scores.py --replay "$out/old-eager.ref" "$out/Q5-perf.ref"
+for quant in Q5 Q4 Q8
+do
+    STRIX_MODEL="${!quant}" STRIX_EAGER=1 STRIX_TRACE="$out/$quant-eager.ref" \
+        run_test eag1 strix_replay::replay_logits
+    cmp "$out/$quant-eager.ref" "$out/$quant-perf.ref"
+done
+STRIX_MODEL="$Q5" STRIX_TRACE="$out/new-graphs.ref" run_test eag1 strix_replay::replay_logits
+cmp "$out/new-graphs.ref" "$out/Q5-perf.ref"
+```
 
 ### Replaying the adaptive decisions
 
@@ -354,7 +389,7 @@ Top-1 agreement uses the first reference ID. KL divergence uses the BF16 log pro
 The baseline has no method for skipping expired drafter taps. Always collect all taps in the test shim. Only use the ordinary 512-batch replay on this build. The first two prompts stay below the grouped expert prefill threshold. The trace prints the cumulative file length after each prompt. Compare the full file for the ordered control and the first two prompts for the atomic baseline. Later prompts exercise the variable summation order.
 
 ```bash
-sed 's/!df.needs_prefill_taps(remaining)/false/' src/strix_replay.rs > "$out/testbase.src/src/strix_replay.rs"
+sed 's/!df.needs_prefill_taps(remaining)/false/' "$out/perf.src/src/strix_replay.rs" > "$out/testbase.src/src/strix_replay.rs"
 printf '\n#[cfg(test)]\nmod strix_replay;\n' >> "$out/testbase.src/src/main.rs"
 for quant in Q5 Q4 Q8
 do

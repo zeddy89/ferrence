@@ -4,7 +4,7 @@
 
 ## Paired requests
 
-Each primary JSONL contains two whole server sessions. A is master at `4de697f64325162fc761bd9c3988d5e44f40689a`. B uses the production sources at `d293e94`. Later commits added tests, analysis and reports. Check the `build` field for the SHA-256 of the executable. Check the [model file hashes](models.sha256) for both shards and the common DFlash2 model.
+Each primary JSONL contains two whole server sessions. A is master at `4de697f64325162fc761bd9c3988d5e44f40689a`. B uses the production sources at `d293e94`. The production code stayed unchanged through `4d61b66`. Later experiments are reported separately. Check the `build` field for the SHA-256 of the executable. Check the [model file hashes](models.sha256) for both shards and the common DFlash2 model.
 
 | Target | A then B | B then A |
 |---|---|---|
@@ -232,6 +232,12 @@ Each row is a separate master → candidate comparison with one repetition. [Com
 - The two cached follow-ups reused 17,128 rows each. The fast restore took 5.31 → 5.13 ms and the full restore after a different request took 15.52 → 15.53 ms. The candidate's four uncached answers and round histograms matched the separate spill run exactly. The cached and spill cases use different settings and are not pooled.
 - With graphs disabled, the Q5 build at `d293e94` used a different drafter path. For conversation the eager run needed 137 verification rounds while both graphed INT8 KV controls took 132. For the 17K case the candidate returned the same text in 130 rounds across all three runs, but used slightly different widths. The target-only graph comparison in the numerical tests keeps the drafter graph enabled.
 - The sampling check used temperature 0.6 for Python and zero for the loop fix, invoice and direct conversation. On the sampled portion alone, decode rose from 91.88 to 98.89 tok/s for 256-token outputs. This tests execution through the sampler. It provides no evidence of a change in the distribution of generated text.
+
+### Matching DFlash2 with graphs disabled
+
+At `d293e94`, eager drafting used a different kernel sequence from the captured graph. Across 498 Q5 verifier rows the target logits still matched, but 36 of 693 draft IDs and 443 of 693 confidences changed. The [follow-up](../reproduce.md#dflash2-without-graphs) at `654e73e` uses the captured sequence for native gfx1151 eager execution too. With both graphs off, all 498 rows per quant now match the graph-enabled build byte for byte, including drafts and confidences. Q5 with graphs enabled still matches its earlier trace.
+
+The [matched Q5 HTTP run](eagnew.jsonl) kept graphs off for both revisions. Decode rose from 89.50 to 90.79 tok/s (+1.4%) and elapsed time fell from 23.23 to 23.11 seconds. Three of four responses matched the previous eager path. The conversation changed from 137 to 132 rounds. The edit reached the 256-token cap before completing on both sides. All four new replies, stop reasons, lengths, width histograms, commits and copy counts matched the separate graph-enabled Q8 KV controls on their uncached requests. This is primarily a consistency fix. One four-prompt sample cannot establish a general speedup.
 
 ### Isolating the long QSA tile change
 
