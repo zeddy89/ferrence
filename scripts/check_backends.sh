@@ -44,10 +44,19 @@ check_backend() (
             exit 1
         fi
         grep -F "HIP backend supports --tp 1" <<<"$message"
-        # Type-check the portable TP dispatcher without the CUDA extensions.
-        # There is no HIP collective library yet, so do not link this variant.
-        # The actual HIP build and tests above still have to link normally.
-        RUSTFLAGS="${RUSTFLAGS:-} --cfg ferrence_tp" cargo check "${args[@]}" --tests
+        # Type-check the dispatcher independently of CUDA. No HIP collective
+        # library exists yet, so only link the actual HIP configuration above.
+        # Pass cfg to the final crate to reuse dependencies between checks.
+        check_tp() {
+            echo "Checking portable TP dispatch with $*"
+            cargo rustc --profile check --locked --manifest-path "$manifest" \
+                --target-dir "$target" --no-default-features --features hip --tests \
+                -- --cfg ferrence_tp "$@"
+        }
+        check_tp
+        check_tp --cfg ferrence_tp_tree
+        check_tp --cfg ferrence_tp_replay
+        check_tp --cfg ferrence_tp_tree --cfg ferrence_tp_replay
     fi
     if [[ "$manifest" == Cargo.toml ]]; then
         # These suites allocate device buffers or execute kernels. They still

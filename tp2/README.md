@@ -38,7 +38,7 @@ The [build script](build.rs) selects native capabilities for the [runtime dispat
 | `ferrence_tp_replay` | Batched recurrent recovery. The per-layer recovery loop works independently of tree support. |
 | `ferrence_cuda` | CUDA weight layouts and NVFP4 execution. Keep the ordinary interleaved Q8_0 layout for HIP. |
 
-The [native checks](../scripts/check_backends.sh) link servers and tests with real SDKs and inspect their dynamic dependencies. The HIP job additionally type-checks the TP dispatcher with both optional kernel sets disabled. It does not link or execute that future transport. To exercise the shared kernels on a GPU without model weights, follow the compiler examples in [test_dflash_portable.cpp](scripts/test_dflash_portable.cpp).
+The [native checks](../scripts/check_backends.sh) link servers and tests with real SDKs and inspect their dynamic dependencies. The HIP job also type-checks the TP dispatcher with the tree verifier and batched recovery disabled, enabled individually and enabled together. These four checks do not link or execute a future HIP transport. To exercise the shared kernels on a GPU without model weights, follow the compiler examples in [test_dflash_portable.cpp](scripts/test_dflash_portable.cpp).
 
 ## Serve
 
