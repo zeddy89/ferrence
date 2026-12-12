@@ -18,31 +18,37 @@ pub struct KvSnapshot {
 
 // The LRU owns the snapshots. The live engine must not keep evicted data alive.
 #[derive(Default)]
-pub struct LiveKv(Weak<KvSnapshot>);
+pub struct LiveKv {
+    // Checkpoints known to be prefixes of the actual live GPU rows. Keep
+    // weak handles even when a small part gets coalesced into a later save.
+    checkpoints: Vec<Weak<KvSnapshot>>,
+}
 
 impl LiveKv {
     pub fn reset(&mut self) {
-        self.0 = Weak::new();
+        self.checkpoints.clear();
+    }
+
+    pub fn remember(&mut self, saved: &Arc<KvSnapshot>) {
+        self.checkpoints
+            .retain(|weak| weak.upgrade().is_some_and(|live| live.end < saved.end));
+        self.checkpoints.push(Arc::downgrade(saved));
+    }
+
+    pub fn can_reuse(&self, saved: &Arc<KvSnapshot>) -> bool {
+        let weak = Arc::downgrade(saved);
+        self.checkpoints.iter().any(|cp| cp.ptr_eq(&weak))
     }
 
     pub fn restore(&mut self, saved: &Arc<KvSnapshot>, copied: bool) {
-        // A fast restore may reuse GPU rows computed in a different batch shape.
-        // Matching token IDs alone do not prove byte identity for future saves.
-        let same_parts = || {
-            self.0.upgrade().is_some_and(|live| {
-                live.parts.len() >= saved.parts.len()
-                    && live
-                        .parts
-                        .iter()
-                        .zip(&saved.parts)
-                        .all(|(a, b)| Arc::ptr_eq(a, b))
-            })
-        };
-        if copied || same_parts() {
-            self.0 = Arc::downgrade(saved);
-        } else {
+        if copied {
             self.reset();
+        } else if !self.can_reuse(saved) {
+            // Never attach unrelated GPU rows to an immutable snapshot.
+            self.reset();
+            return;
         }
+        self.remember(saved);
     }
 
     pub fn extend(
@@ -51,7 +57,13 @@ impl LiveKv {
         read: impl FnOnce(usize) -> Vec<LayerKv>,
     ) -> Arc<KvSnapshot> {
         let mut next = KvSnapshot::default();
-        if let Some(prev) = self.0.upgrade().filter(|p| p.end <= end) {
+        if let Some(prev) = self
+            .checkpoints
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .find(|p| p.end <= end)
+        {
             next.parts.clone_from(&prev.parts);
             next.end = prev.end;
             // Fold a tiny last part into the new suffix to bound the number
@@ -75,7 +87,7 @@ impl LiveKv {
             next.end = end;
         }
         let snapshot = Arc::new(next);
-        self.0 = Arc::downgrade(&snapshot);
+        self.remember(&snapshot);
         snapshot
     }
 }
@@ -142,7 +154,24 @@ mod tests {
         assert_eq!(second.parts[1].layers[0].1[0], 3);
         assert_eq!(branch.parts[1].layers[0].1[0], 7);
         drop(branch);
-        assert!(live.0.upgrade().is_none());
+        assert!(live.checkpoints.iter().all(|weak| weak.upgrade().is_none()));
+    }
+
+    #[test]
+    fn reuse_requires_the_same_computation_even_if_a_short_part_was_folded() {
+        let mut live = LiveKv::default();
+        let first = live.extend(16, |_| chunk(16, 1));
+        let second = live.extend(32, |_| chunk(32, 2));
+        assert_eq!(second.parts.len(), 1);
+        assert!(live.can_reuse(&first) && live.can_reuse(&second));
+        live.restore(&first, false);
+        assert!(live.can_reuse(&first) && !live.can_reuse(&second));
+        let other = live.extend(32, |_| chunk(32, 3));
+        assert!(!live.can_reuse(&second) && live.can_reuse(&other));
+        live.restore(&second, true);
+        assert!(!live.can_reuse(&other) && live.can_reuse(&second));
+        live.reset();
+        assert!(!live.can_reuse(&second));
     }
 
     #[test]

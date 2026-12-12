@@ -19,9 +19,8 @@ fn large_batch_draft_ring() {
     let hp = model.hparams().unwrap();
     let vocab = hp.n_vocab;
     let embd = hp.n_embd;
-    let mut eng = RunEngine::Tp2(
-        Tp2Engine::new(&model, hp, 8192, 4096, true, true, true, true, 1).unwrap(),
-    );
+    let mut eng =
+        RunEngine::Tp2(Tp2Engine::new(&model, hp, 8192, 4096, true, true, true, true, 1).unwrap());
     let embedding = eng.draft_embedding(&model).unwrap();
     assert_eq!(embedding.buf.dev, eng.stage1_dev());
     let mut df = DFlash2Drafter::load_auto(

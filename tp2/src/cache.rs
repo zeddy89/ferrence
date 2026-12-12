@@ -171,10 +171,11 @@ impl PrefixCache {
             let cp = &self.entries[idx];
             let cp_len = cp.eng.tokens.len();
 
-            // Fast path: if live VRAM already contains identical tokens in [0..cp_len],
-            // FullAttn KV (and DFlash2 KV if ctx_len >= cp_len) are still intact -> restore ONLY 63 MiB recurrent state!
-            let live_kv_valid = eng.history_tokens().len() >= cp_len
-                && eng.history_tokens()[..cp_len] == cp.eng.tokens[..];
+            // Equal token IDs can produce different KV rows when chunk
+            // boundaries change. Only pair the saved recurrent state with
+            // rows from this checkpoint's actual GPU computation.
+            let live_kv_valid = eng.has_live_kv(&cp.eng)
+                && eng.history_tokens().get(..cp_len) == Some(cp.eng.tokens.as_slice());
             eng.restore_prefix(&cp.eng, !live_kv_valid);
 
             let mode = if use_df {

@@ -886,6 +886,30 @@ fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (Str
     (piece.to_string(), false)
 }
 
+// A slot is smaller than the solo context. Admit the complete requested
+// generation budget, including tokens already emitted before promotion.
+fn fits_slot(prompt: usize, output: usize, capacity: usize) -> bool {
+    prompt.checked_add(output.max(1)).is_some_and(|n| n <= capacity)
+}
+
+impl QueuedJob {
+    fn fits_slot(&self, capacity: usize) -> bool {
+        fits_slot(self.prompt_ids.len(), self.req.max_tokens, capacity)
+    }
+}
+
+fn should_promote(slot: &ActiveSlot, queue: &VecDeque<QueuedJob>, capacity: usize) -> bool {
+    let Some(next) = queue.front() else { return false; };
+    let finish_short_utility = slot.prompt_len <= 1024
+        && slot.req.tool_schemas.is_empty()
+        && slot.gen_count < 192
+        && queue.len() == 1
+        && next.prompt_ids.len() >= 2048;
+    !finish_short_utility
+        && fits_slot(slot.prompt_len, slot.req.max_tokens, capacity)
+        && next.fits_slot(capacity)
+}
+
 fn find_free_slot(active: &[ActiveSlot], max_slots: usize) -> Option<usize> {
     for sl in 0..max_slots {
         if !active.iter().any(|a| a.slot_id == sl) {
@@ -1518,9 +1542,7 @@ fn run_multi_slot_loop(
         drain_incoming(job_rx, tok, eng.max_ctx(), queue);
 
         while active.len() < max_slots {
-            let can_admit = queue
-                .front()
-                .map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap);
+            let can_admit = queue.front().is_some_and(|q| q.fits_slot(slot_ctx_cap));
             if !can_admit {
                 break;
             }
@@ -1914,7 +1936,7 @@ pub fn serve(
         if max_slots > 1
             && !is_tiny_util_pair
             && queue.len() >= 2
-            && queue.front().map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap)
+            && queue.iter().take(2).all(|q| q.fits_slot(slot_ctx_cap))
         {
             run_multi_slot_loop(
                 eng,
@@ -2179,17 +2201,7 @@ pub fn serve(
 
             while alive && slot.gen_count < slot.req.max_tokens && eng.pos() + 8 <= eng.max_ctx() {
                 drain_incoming(&job_rx, tok, eng.max_ctx(), &mut queue);
-                let defer_for_tiny_util = slot.prompt_len <= 1024
-                    && slot.req.tool_schemas.is_empty()
-                    && slot.gen_count < 192
-                    && queue.len() == 1
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() >= 2048);
-                if max_slots > 1
-                    && !defer_for_tiny_util
-                    && !queue.is_empty()
-                    && eng.pos() + 256 < slot_ctx_cap
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap)
-                {
+                if max_slots > 1 && should_promote(&slot, &queue, slot_ctx_cap) {
                     eng.sync_slot0_from_single();
                     slot.mode_tag = " Batch";
                     promoted = true;
@@ -2391,17 +2403,7 @@ pub fn serve(
             let mut ema_dec_tps: f64 = 0.0;
             while alive && slot.gen_count < slot.req.max_tokens && eng.pos() + 1 < eng.max_ctx() {
                 drain_incoming(&job_rx, tok, eng.max_ctx(), &mut queue);
-                let defer_for_tiny_util = slot.prompt_len <= 1024
-                    && slot.req.tool_schemas.is_empty()
-                    && slot.gen_count < 192
-                    && queue.len() == 1
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() >= 2048);
-                if max_slots > 1
-                    && !defer_for_tiny_util
-                    && !queue.is_empty()
-                    && eng.pos() + 256 < slot_ctx_cap
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap)
-                {
+                if max_slots > 1 && should_promote(&slot, &queue, slot_ctx_cap) {
                     eng.sync_slot0_from_single();
                     slot.mode_tag = " Batch";
                     promoted = true;
@@ -2487,6 +2489,16 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batching_reserves_the_entire_output() {
+        assert!(!fits_slot(32_000, 2048, 32_768));
+        assert!(fits_slot(32_000, 768, 32_768));
+        assert!(!fits_slot(32_000, 769, 32_768));
+        assert!(fits_slot(32_767, 1, 32_768));
+        assert!(!fits_slot(32_768, 0, 32_768));
+        assert!(!fits_slot(64, usize::MAX, 32_768));
+    }
 
     #[test]
     fn test_leviathan_speculative_sampling_exact_distribution() {

@@ -9,47 +9,48 @@ use crate::weights::{GpuTensor, LayerWeights, MixerWeights, Tp2Weights};
 use crate::draft_tree::{DraftTree, META_WORDS};
 use anyhow::{bail, Result};
 use std::os::raw::{c_int, c_void};
+use std::rc::Rc;
 
 struct RankScratch {
     dev: c_int,
     stream: *mut c_void,
     max_batch: usize,
     res_hc: DevBuf,
-    xn: DevBuf,
+    xn: Rc<DevBuf>,
     lo_inject: DevBuf,
     lo: DevBuf,
     inject: DevBuf,
-    cur: DevBuf,
+    cur: Rc<DevBuf>,
     block_out: DevBuf,
     // GDN scratch (half-width)
-    qkv_z: DevBuf,
-    qkv_conv: DevBuf,
+    qkv_z: Rc<DevBuf>,
+    qkv_conv: Rc<DevBuf>,
     ba: DevBuf,
     beta: DevBuf,
     gdn_gate: DevBuf,
-    gdn_out: DevBuf,
-    gdn_normed: DevBuf,
+    gdn_out: Rc<DevBuf>,
+    gdn_normed: Rc<DevBuf>,
     // FullAttn scratch (half-width)
-    q_full: DevBuf,
+    q_full: Rc<DevBuf>,
     k_tmp: DevBuf,
     v_tmp: DevBuf,
-    q_rot: DevBuf,
-    attn_gate: DevBuf,
-    attn_gated: DevBuf,
+    q_rot: Rc<DevBuf>,
+    attn_gate: Rc<DevBuf>,
+    attn_gated: Rc<DevBuf>,
     // PLE scratch (replicated; ple_key aliases s.xn since Layer 1 PLE runs before hc_attn_norm!)
     ple_emb: DevBuf,
-    ple_val: DevBuf,
-    ple_gated: DevBuf,
+    ple_val: Rc<DevBuf>,
+    ple_gated: Rc<DevBuf>,
     ple_normed: DevBuf,
     // MoE scratch (half-width inter)
     router_logits: DevBuf,
     expert_ids: DevBuf,
     expert_wts: DevBuf,
-    moe_h: DevBuf,
+    moe_h: Rc<DevBuf>,
     shexp_h: DevBuf,
-    shexp_out: DevBuf,
+    shexp_out: Rc<DevBuf>,
     shexp_scalar: DevBuf,
-    qx_xn: DevBuf,
+    qx_xn: Rc<DevBuf>,
     qx_cur: DevBuf,
     qh_moe: DevBuf,
     // Input / Output (vocab half)
@@ -76,44 +77,60 @@ impl RankScratch {
         let hc_dim = hp.hc * hp.n_embd;
         let qkv_dim = (2 * hp_loc.ssm_n_group + hp_loc.ssm_dt_rank) * hp_loc.ssm_d_state; // 4096
         let total_qkvz = qkv_dim + hp_loc.ssm_d_inner; // 6144
+        // Each rank enqueues these stages in order on a single stream.
+        // Three allocations back views with disjoint lifetimes, including
+        // captured graphs. Per-layer rollback data, tap outputs, PLE input,
+        // PLE snapshots and the residual stream have separate storage.
+        // A: PLE gate -> HC quant -> mixer projection -> gated attention
+        //    -> HC quant -> expert intermediates
+        // B: HC norm -> conv or rotated Q -> normalized GDN -> shared expert
+        // C: PLE value -> mixed input -> GDN output or attention gate -> FFN input
+        let attn_dim = hp_loc.n_head * hp_loc.head_dim;
+        let a = Rc::new(f(m * hc_dim.max(total_qkvz).max(2 * attn_dim)
+            .max(hp.n_expert_used * hp_loc.n_ff_exp)));
+        let b = Rc::new(f(m * hc_dim.max(qkv_dim).max(attn_dim)
+            .max(hp_loc.ssm_d_inner).max(hp.n_embd)));
+        let c = Rc::new(f(m * hp.n_embd.max(hp_loc.ssm_d_inner).max(attn_dim)));
+        // The m>=16 projections and MoE dispatch use GEMM without Q8 scratch.
+        let short = m.min(15);
         Self {
             dev,
             stream,
             max_batch,
             res_hc: f(m * hc_dim),
-            xn: f(m * hc_dim),
+            xn: b.clone(),
             lo_inject: f(m * (hp.hc_low_rank + hp.hc)),
             lo: f(m * hp.hc_low_rank),
             inject: f(m * hp.hc),
-            cur: f(m * hp.n_embd),
+            cur: c.clone(),
             block_out: f(m * hp.n_embd),
-            qkv_z: f(m * total_qkvz),
-            qkv_conv: f(m * qkv_dim),
+            qkv_z: a.clone(),
+            qkv_conv: b.clone(),
             ba: f(m * 2 * hp_loc.ssm_dt_rank),
             beta: f(m * hp_loc.ssm_dt_rank),
             gdn_gate: f(m * hp_loc.ssm_dt_rank),
-            gdn_out: f(m * hp_loc.ssm_d_inner),
-            gdn_normed: f(m * hp_loc.ssm_d_inner),
-            q_full: f(m * hp_loc.n_head * 2 * hp_loc.head_dim),
+            gdn_out: c.clone(),
+            gdn_normed: b.clone(),
+            q_full: a.clone(),
             k_tmp: f(m * hp_loc.n_head_kv * hp_loc.head_dim),
             v_tmp: f(m * hp_loc.n_head_kv * hp_loc.head_dim),
-            q_rot: f(m * hp_loc.n_head * hp_loc.head_dim),
-            attn_gate: f(m * hp_loc.n_head * hp_loc.head_dim),
-            attn_gated: f(m * hp_loc.n_head * hp_loc.head_dim),
+            q_rot: b.clone(),
+            attn_gate: c.clone(),
+            attn_gated: a.clone(),
             ple_emb: f(m * hp.n_embd),
-            ple_val: f(m * hp.n_embd),
-            ple_gated: f(m * hc_dim),
+            ple_val: c.clone(),
+            ple_gated: a.clone(),
             ple_normed: f(m * hc_dim),
             router_logits: f(m * hp.n_expert),
             expert_ids: f(m * hp.n_expert_used),
             expert_wts: f(m * hp.n_expert_used),
-            moe_h: f(m * hp.n_expert_used * hp_loc.n_ff_exp),
+            moe_h: a.clone(),
             shexp_h: f(m * hp_loc.n_ff_shexp),
-            shexp_out: f(m * hp.n_embd),
+            shexp_out: b.clone(),
             shexp_scalar: f(m),
-            qx_xn: DevBuf::alloc(dev, m * hc_dim * 2),
-            qx_cur: DevBuf::alloc(dev, m * (hp.n_embd / 32) * 36),
-            qh_moe: DevBuf::alloc(dev, m * hp.n_expert_used * (hp_loc.n_ff_exp / 32) * 36),
+            qx_xn: a.clone(),
+            qx_cur: DevBuf::alloc(dev, short * (hp.n_embd / 32) * 36),
+            qh_moe: DevBuf::alloc(dev, short * hp.n_expert_used * (hp_loc.n_ff_exp / 32) * 36),
             tok_ids: f(m),
             d_pos: f(META_WORDS),
             logits_half: f(vocab_half),
@@ -337,6 +354,8 @@ impl<'a> Tp2Engine<'a> {
         bf16_wire: bool,
         max_slots: usize,
     ) -> Result<Self> {
+        anyhow::ensure!(max_batch >= max_slots.clamp(1, 8),
+            "--max-batch must cover all active TP2 slots");
         let basalt = match model {
             ModelSource::Basalt(b) => b,
             ModelSource::Gguf(_) => bail!("--tp 2 currently requires a .basalt NVFP4 model file"),
@@ -3031,14 +3050,21 @@ pub enum RunEngine<'a> {
 }
 
 impl<'a> RunEngine<'a> {
+    pub fn has_live_kv(&self, st: &EnginePrefixState) -> bool {
+        match self {
+            Self::Pipeline(e) => e.live_kv.can_reuse(&st.attn_kv),
+            Self::Tp2(e) => e.live_kv.can_reuse(&st.attn_kv),
+        }
+    }
+
     /// The rank-0 embedding tensor already lives on the same GPU as DFlash.
     /// The pipeline drafter runs on the other GPU and needs its own upload.
-    pub fn draft_embedding(&self, model: &ModelSource) -> Result<std::rc::Rc<GpuTensor>> {
+    pub fn draft_embedding(&self, model: &ModelSource) -> Result<Rc<GpuTensor>> {
         match self {
             Self::Tp2(e) => Ok(e.weights.tok_embd[0].clone()),
             Self::Pipeline(_) => {
                 let (dtype, bytes) = model.token_embd_bytes()?;
-                Ok(std::rc::Rc::new(GpuTensor::from_bytes(self.stage1_dev(), dtype, bytes)))
+                Ok(Rc::new(GpuTensor::from_bytes(self.stage1_dev(), dtype, bytes)))
             }
         }
     }
