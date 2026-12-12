@@ -47,6 +47,10 @@ The [native build workflow](../.github/workflows/native-builds.yml) uses clean L
 
 On a supported NVIDIA GPU, run `target/native-cuda/release/test-cuda-prefill-order` after `bash scripts/check_backends.sh cuda`. It checks that Q8_0 prefill sums expert contributions in router order, including when some routes are masked. It uses synthetic weights and needs no GGUF file.
 
+For the AMD cold worker shared by both hybrid builds, run `bash scripts/check_backends.sh hip-hybrid` and then `target/native-hip-hybrid/release/test-hip-cold-order` on the cold GPU (default `gfx1151`, HIP device 0). This model-free test checks Q8_0 batches of 128, 61, 9, 8 and 1 tokens against a sum in router order, including tokens with no cold experts.
+
+To check a full hybrid run, compare two fresh `--dump-logits` files with the same prompt, expert profile and hot expert count. Use a clean copy of the profile in each run so a sibling `.live.txt` cannot override it. Changing the split can change rounding even when each split is repeatable. For server comparisons, set `FERRENCE_NO_REBALANCE=1`, start with `--prefix-cache-mb 0`, and send identical requests with `temperature` set to zero.
+
 The separate `tp2-hip` pipeline uses hipBLAS. Four additional compile checks exercise its Rust TP dispatcher with neither optional kernel set, tree verification alone, batched recovery alone and both enabled. These checks protect a future collective port. HIP TP2 execution is still unavailable.
 
 The two `tp2-` jobs also build the [portable DFlash test](../tp2/scripts/test_dflash_portable.cpp). On a matching GPU, use the corresponding executable to check the selector, probabilities and feature copies without model weights. The paths below assume the default target directories. The argument is the device ordinal.

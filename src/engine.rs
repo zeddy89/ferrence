@@ -857,8 +857,20 @@ impl Qwen4Engine {
                 _ => {}
             }
         }
-        #[cfg(strix_halo)]
-        strix::finish_reset(&self.weights);
+        Self::finish_reset(&self.weights);
+    }
+
+    // The default stream can still be clearing state when a nonblocking
+    // stage starts the next request. Wait once per device after all clears.
+    fn finish_reset(weights: &ModelWeights) {
+        let wait = |dev| unsafe {
+            cuda_check(fc_set_device(dev), "reset device");
+            cuda_check(fc_stream_sync(std::ptr::null_mut()), "finish reset");
+        };
+        wait(weights.stage0_dev);
+        if weights.stage1_dev != weights.stage0_dev {
+            wait(weights.stage1_dev);
+        }
     }
 
     /// Fast byte-size estimate of `snapshot_prefix()` without touching GPU or host memory.
@@ -3363,8 +3375,7 @@ impl Qwen4Engine {
                 }
             }
         }
-        #[cfg(strix_halo)]
-        strix::finish_reset(&self.weights);
+        Self::finish_reset(&self.weights);
         c2.pos = 0;
         c2.history_tokens.clear();
     }

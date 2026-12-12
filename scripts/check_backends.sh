@@ -74,6 +74,19 @@ check_backend() (
                 -gencode arch=compute_120,code=sm_120 scripts/test_cuda_prefill_order.cu \
                 -lcublas -o "$target/release/test-cuda-prefill-order"
         fi
+        if [[ "$feature" == hip-hybrid ]]; then
+            # Both hybrid builds use the same HIP cold worker.
+            hipcc=${HIPCC:-/opt/rocm/bin/hipcc}
+            if [[ -z "${HIPCC:-}" && ! -x "$hipcc" ]]; then hipcc=hipcc; fi
+            IFS=, read -ra cold_archs <<< "${HIP_COLD_ARCH:-gfx1151}"
+            arch_args=()
+            for arch in "${cold_archs[@]}"; do
+                arch=${arch//[[:space:]]/}
+                if [[ -n "$arch" ]]; then arch_args+=("--offload-arch=$arch"); fi
+            done
+            "$hipcc" -O3 -std=c++17 -ffast-math -Wno-unused-value -I. "${arch_args[@]}" \
+                scripts/test_hip_cold_order.hip -o "$target/release/test-hip-cold-order"
+        fi
     else
         # The two-GPU integration tests are #[ignore] by default. Compile
         # the portable kernel parity test on both SDKs even on CPU-only CI.
