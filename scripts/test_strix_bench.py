@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from bench_strix import manifest, prime_ple, quality, requests_for
+from compare_strix_scores import compare as compare_scores
 from compare_strix import main as compare, matches, pairs, rates
 
 
@@ -33,6 +34,28 @@ class BenchmarkTests(unittest.TestCase):
     def read(self):
         self.path.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
         return list(pairs(self.path, "base"))
+
+    def test_score_repeats_and_alignment(self):
+        base = self.path.with_name("base.scores")
+        first = "code 0 13 13 0.2\ncode 1 18 19 0.8\n"
+        second = "code 0 13 13 0.4\ncode 1 18 18 0.6\n"
+        self.path.write_text(first)
+        base.write_text(first + second)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            compare_scores(self.path, [base])
+        self.assertIn("2 baseline passes", output.getvalue())
+        self.assertIn("hits 1.50", output.getvalue())
+        self.assertIn("from candidate 0.50", output.getvalue())
+        for wrong in (second.splitlines()[0], second.replace("1 18", "1 21"),
+                      second.replace("code", "chat"), second.replace("0.4", "nan")):
+            base.write_text(first + wrong)
+            with self.assertRaises(ValueError):
+                compare_scores(self.path, [base])
+
+    def test_multiple_candidate_passes(self):
+        self.path.write_text("test 0 10 12 1.0\n" * 2)
+        with self.assertRaisesRegex(ValueError, "repeated position"):
+            compare_scores(self.path, [self.path])
 
     def test_reverse_order_and_output_drift(self):
         self.rows[1]["sha256"] = "other"
