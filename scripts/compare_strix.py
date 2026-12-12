@@ -29,7 +29,7 @@ def validate_run(path, run):
     if any(any(r.get(k) != first.get(k) for k in (*constant, *CACHE_SETTINGS)) for r in run):
         raise ValueError(f"{path} changed configuration within a run")
     if first.get("schema") == 2:
-        if not first["runtime"] or any(k not in first for k in constant):
+        if not first.get("runtime") or any(k not in first for k in constant):
             raise ValueError(f"{path} missing benchmark metadata")
         names = list(first["cases"])
         if first["cache_mb"] and "long" in names:
@@ -39,13 +39,15 @@ def validate_run(path, run):
         if [(r["rep"], r["case"]) for r in run] != expected or len(expected) < 2:
             raise ValueError(f"{path} incomplete workload")
     for i, rec in enumerate(run):
-        if not all(math.isfinite(rec[f]) and rec[f] >= 0
+        if not all(f in rec and math.isfinite(rec[f]) and rec[f] >= 0
                    for f in ("decode", "prefill", "prompt_ms", "wall_s", "restore_ms", "accept")):
             raise ValueError(f"{path} row {i} has invalid timings or acceptance")
         n = rec["output"]
         if (n < 1 or n > rec.get("limit", n) or not 0 <= rec["cached"] <= rec["prompt"]
                 or rec["wall_s"] == 0 or (n > 1 and not rec["decode"])):
             raise ValueError(f"{path} row {i} invalid token counts or missing timing")
+        if not math.isclose(rec["prefill"] * rec["prompt_ms"], 1000 * (rec["prompt"] - rec["cached"])):
+            raise ValueError(f"{path} row {i} inconsistent prefill rate")
         if rec["case"] in ("long", "restore") and rec.get("recall") is not True:
             raise ValueError(f"{path} row {i} failed retrieval on {rec['binary']}")
         if rec["draft"]:
@@ -67,6 +69,8 @@ def validate_run(path, run):
 def pairs(path, baseline):
     with path.open() as stream:
         rows = [json.loads(line) for line in stream]
+    if any("reply" in r for r in rows):
+        raise ValueError(f"{path} contains saved replies. Pass the metrics files with --check-replies.")
     runs = [[r for r in rows if r["run"] == i] for i in range(2)]
     if not runs[0] or len(runs[0]) != len(runs[1]) or len(rows) != 2 * len(runs[0]):
         raise ValueError(f"{path} needs two complete runs of the same length")
@@ -129,7 +133,10 @@ def details(model, group):
         elapsed = sum((r["output"] - 1) / r["decode"] for r in rows if r["decode"])
         per_round = f"{elapsed * 1000 / rounds:.2f} ms/round" if rounds else "no rounds"
         repeated = f"{same}/{n} exact repeat pairs" if n else "no repeat pairs"
-        print(f"  {rows[0]['binary']} wall {wall:.2f} s, {per_round}, {repeated}")
+        prompt = sum(r["prompt_ms"] for r in rows) / 1000
+        count = sum(r["prompt"] - r["cached"] for r in rows)
+        print(f"  {rows[0]['binary']} wall {wall:.2f} s, {per_round}, {repeated}, "
+              f"prompt {prompt:.2f} s ({count:,} uncached tokens)")
 
     changes = [100 * (b["decode"] / a["decode"] - 1) for a, b in group if a["decode"] and b["decode"]]
     if changes:

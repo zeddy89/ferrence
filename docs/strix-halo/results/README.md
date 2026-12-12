@@ -33,6 +33,27 @@ Each session warms once and then measures the same ten requests twice in order. 
 - **Exact** requires the same answer hash, output length and finish reason. Chat hashes cover the returned message including any reasoning. A match on a shorter functional check is recorded separately. All tables exclude warm-ups. The last line of the command above also checks the two warm-up pairs.
 - **New code** covers a Python tree implementation and Rust edit distance. **Conversation** uses the same gardening dialogue with thinking enabled and disabled. **Short formats** covers a loop fix and invoice JSON. **Edits** covers a one-line TOML update, a 23-line Python file and 24 struct changes. **Long** asks for an embedded passphrase and a validation script after reading 17,129 tokens. Each table compares A → B even in reverse-order sessions.
 
+## Prefill by request
+
+These are median input tokens per second over four requests, measured by the server's prompt timer. That timer starts after tokenization and covers session preparation and prefill through selection of the first token. It excludes network time. There were no cached inputs.
+
+| Task | Input tokens | Q4 | Q5 | Q8 |
+|---|---:|---:|---:|---:|
+| Python tree | 22 | 294.1 → 300.2 | 181.4 → 303.9 | 269.1 → 265.8 |
+| Rust edit distance | 43 | 432.4 → 462.6 | 217.3 → 480.7 | 393.3 → 396.6 |
+| Reasoning chat | 89 | 576.9 → 650.7 | 307.8 → 636.5 | 523.2 → 564.2 |
+| Direct chat | 90 | 581.9 → 653.9 | 313.8 → 640.6 | 526.2 → 566.8 |
+| Loop fix | 69 | 495.9 → 535.8 | 297.6 → 552.7 | 444.2 → 453.8 |
+| Invoice | 88 | 554.1 → 624.7 | 297.7 → 615.6 | 501.5 → 538.3 |
+| TOML patch | 217 | 927.3 → 1,095.8 | 586.8 → 1,080.6 | 846.9 → 970.6 |
+| Python edit | 449 | 1,189.9 → 1,460.3 | 948.2 → 1,479.4 | 1,105.2 → 1,395.5 |
+| Struct revision | 410 | 1,168.1 → 1,450.4 | 942.2 → 1,464.5 | 1,092.9 → 1,401.1 |
+| Long retrieval | 17,129 | 1,055.6 → 1,433.7 | 913.5 → 1,470.9 | 1,034.7 → 1,481.1 |
+
+Prompt processing was faster on 116 of 120 pairs. The exception was the 22-token Python prompt on Q8, where median prompt time rose from 81.7 to 82.8 ms. With 74,424 input tokens per quant, the total prompt times were 71.87 → 53.79 s on Q4, 85.80 → 52.56 s on Q5 and 73.83 → 52.90 s on Q8. The retrieval tasks accounted for 92% of those input tokens.
+
+For Q5, **33.24 of the 51.08 seconds saved** across the 40 requests came from prompt processing. The four long prompts alone saved 28.42 seconds in that phase. With all four excluded, Q5 spent 4.81 seconds less on prompt processing and completed the remaining requests 22.48 seconds sooner in total.
+
 ## Decode and work per round
 
 | Workload | Decode tok/s | Change | Commits/round | Accepted % | Wall s | Exact |

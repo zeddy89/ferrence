@@ -51,6 +51,7 @@ class BenchmarkTests(unittest.TestCase):
             with patch("sys.stdout", new_callable=io.StringIO) as out:
                 compare()
         self.assertIn("base wall 0.40 s, 78.43 ms/round, no repeat pairs", out.getvalue())
+        self.assertEqual(out.getvalue().count("prompt 0.20 s (20 uncached tokens)"), 2)
 
     def test_logit_replay_differences(self):
         import struct
@@ -211,6 +212,18 @@ class BenchmarkTests(unittest.TestCase):
     def test_missing_both_requests(self):
         self.rows = self.rows[::2]
         with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.read()
+
+    def test_metrics_input(self):
+        self.rows[0]["reply"] = "file with replies"
+        with self.assertRaisesRegex(ValueError, "saved replies"):
+            self.read()
+        del self.rows[0]["reply"]
+        self.rows[0]["prefill"] = 99
+        with self.assertRaisesRegex(ValueError, "prefill rate"):
+            self.read()
+        del self.rows[0]["prefill"]
+        with self.assertRaisesRegex(ValueError, "timings"):
             self.read()
 
     def test_mismatch(self):

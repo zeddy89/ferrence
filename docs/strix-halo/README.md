@@ -16,7 +16,7 @@ Each row covers 40 matched requests per build, with four 17,129-token inventory 
 | Q5 | 87.0 → 97.0 | +11.5% | 914 → 1,471 | +61.0% | 80.0 → 80.5 | 256.0 → 204.9 | −20.0% |
 | Q8 | 76.2 → 87.2 | +14.3% | 1,035 → 1,481 | +43.1% | 72.9 → 85.6 | 268.0 → 223.0 | −16.8% |
 
-For Q5, processing the long prompt took a median of **11.65 seconds**, down from 18.75 seconds. Median time to receive the entire response fell from 25.11 to 18.31 seconds. Long decode alone was nearly flat. Some short responses slowed down. For the loop fix and invoice together, Q4 and Q8 decoded 3.9% and 6.0% more slowly. The eight short responses on each model still took about three seconds in total.
+[Prompt processing](results/README.md#prefill-by-request) was faster in 116 of 120 comparisons. On Q5 it accounted for 33.24 of the 51.08 seconds saved. The long prompt took a median of **11.65 seconds**, down from 18.75 seconds. Median time to receive the entire response fell from 25.11 to 18.31 seconds. Long decode alone was nearly flat. Some short responses slowed down. For the loop fix and invoice together, Q4 and Q8 decoded 3.9% and 6.0% more slowly. The eight short responses on each model still took about three seconds in total.
 
 The two orders, master first and candidate first, agree on the direction of the pooled speed change for all three quants. Repeating a few prompts does not measure the range of possible real workloads. The [full breakdown](results/README.md) includes exact reply counts, thermal samples and the effect of excluding edits.
 
