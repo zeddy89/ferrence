@@ -144,7 +144,46 @@ static void test(int m, int start, int topk, int spill, int heads = 16) {
     for (auto* p : {ds, pos}) check(hipFree(p));
 }
 
+// Check the FP32 scores before selection as well as the final block IDs.
+// Four unequal query heads expose a change in any of the reduction trees.
+template<int Rows, int Waves>
+static void scores_exact(int m, int start, int q0) {
+    const int stride = (start + m) / 4 + 5;
+    std::mt19937 rng(718 + start + m);
+    auto bf16 = [&rng]() { return uint16_t((rng() & 0x8000) | (0x3bd0 + rng() % 1460)); };
+    std::vector<uint16_t> q((m + q0) * 512), k(stride * 128);
+    std::generate(q.begin(), q.end(), bf16);
+    std::generate(k.begin(), k.end(), bf16);
+    auto dq = upload(q);
+    auto dk = upload(k);
+    std::vector<float> expected((m + 1) * stride, -123.f), actual = expected;
+    auto ref = upload(expected);
+    auto got = upload(actual);
+    for (int t = 0; t < m; t += 16) {
+        k_qsa_score_blocks<false><<<128, 256>>>(
+            dq, dk, ref + size_t(t) * stride, m + q0, q0 + t, std::min(16, m - t),
+            start - q0, nullptr, stride, 512);
+    }
+    k_strix_qsa_scores<Rows, Waves><<<dim3(128, (m + Rows - 1) / Rows), dim3(32, Waves)>>>(
+        dq, dk, got, q0, m, start - q0, nullptr, stride, 512);
+    check(hipGetLastError());
+    check(hipMemcpy(expected.data(), ref, expected.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(actual.data(), got, actual.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (expected != actual) {
+        std::fprintf(stderr, "QSA score differed at start=%d m=%d q0=%d\n", start, m, q0);
+        std::exit(1);
+    }
+    for (auto p : {dq, dk}) check(hipFree(p));
+    for (auto p : {ref, got}) check(hipFree(p));
+}
+
 int main() {
+    scores_exact<2, 4>(1, 32765, 0);
+    scores_exact<2, 4>(2, 65531, 0);
+    scores_exact<4, 4>(3, 196604, 0);
+    scores_exact<8, 1>(7, 196604, 0);
+    scores_exact<8, 1>(16, 262141, 0);
+    scores_exact<8, 1>(129, 32768, 193);
     for (int m : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
         test<true>(m, 0, 512, 0);
         test<true>(m, 126, 512, 61, 10);

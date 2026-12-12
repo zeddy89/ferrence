@@ -157,12 +157,13 @@ static __global__ void k_strix_qsa_parts(
 // Keep a small group of BF16 queries in registers for the entire scan.
 // All four heads of each key use the same 32 lanes and the original
 // FP32 sum order. Only complete blocks are visible to a query.
-template<int Rows>
+template<int Rows, int Waves>
 static __global__ void __launch_bounds__(128) k_strix_qsa_scores(
     const uint16_t* __restrict__ queries, const uint16_t* __restrict__ keys,
     float* __restrict__ scores, int q0, int count, int start, const int32_t* d_pos,
     int stride, int top_k
 ) {
+    static_assert(Rows == 2 || Rows == 4 || Rows == 8);
     const int pos = d_pos ? d_pos[0] : start;
     if (d_pos && ((pos + count) >> 2) <= top_k) return;
     const int tile = blockIdx.y * Rows;
@@ -182,35 +183,56 @@ static __global__ void __launch_bounds__(128) k_strix_qsa_scores(
         }
     }
 #pragma unroll 1
-    for (int b = blockIdx.x * 4 + threadIdx.y; b < n; b += gridDim.x * 4) {
+    for (int b = blockIdx.x * Waves + threadIdx.y; b < n; b += gridDim.x * Waves) {
         const uint2 k = ((const uint2*)keys)[(size_t)b * 32 + lane];
         const float k0 = fc_bf16_to_f32((uint16_t)k.x);
         const float k1 = fc_bf16_to_f32((uint16_t)(k.x >> 16));
         const float k2 = fc_bf16_to_f32((uint16_t)k.y);
         const float k3 = fc_bf16_to_f32((uint16_t)(k.y >> 16));
+        auto dot = [&](const uint2 v) {
+            return fc_bf16_to_f32((uint16_t)v.x) * k0
+                 + fc_bf16_to_f32((uint16_t)(v.x >> 16)) * k1
+                 + fc_bf16_to_f32((uint16_t)v.y) * k2
+                 + fc_bf16_to_f32((uint16_t)(v.y >> 16)) * k3;
+        };
+        // XOR 1 duplicates every sum. Keep a different query in each
+        // lane of the pair, then do the same after XOR 2. Shifts by 4
+        // and 8 add the same groups as the original mirror reductions.
+        // Shift right (0x114) for the second group so that lanes 4..7
+        // carry queries 4..7. Only lanes 0..Rows-1 store scores.
+        auto reduce = [&](int h) {
+            float partial[Rows / 2];
 #pragma unroll
-        for (int i = 0; i < Rows; ++i) {
-            // Keep independent head sums. Accumulating through a loop
-            // lets fast-math reassociate them and can change close ranks.
-            auto dot = [&](const uint2 v) {
-                return fc_bf16_to_f32((uint16_t)v.x) * k0
-                     + fc_bf16_to_f32((uint16_t)(v.x >> 16)) * k1
-                     + fc_bf16_to_f32((uint16_t)v.y) * k2
-                     + fc_bf16_to_f32((uint16_t)(v.y >> 16)) * k3;
-            };
-            float d0 = dot(q[i][0]);
-            float d1 = dot(q[i][1]);
-            float d2 = dot(q[i][2]);
-            float d3 = dot(q[i][3]);
-            d0 = fc_warp_sum(d0);
-            d1 = fc_warp_sum(d1);
-            d2 = fc_warp_sum(d2);
-            d3 = fc_warp_sum(d3);
-            const float score = fmaxf(0.f, d0) + fmaxf(0.f, d1)
-                              + fmaxf(0.f, d2) + fmaxf(0.f, d3);
-            if (!lane && i < rows && b < ((first + i + 1) >> 2)) {
-                scores[(size_t)i * stride + b] = score;
+            for (int i = 0; i < Rows; i += 2) {
+                float a = dot(q[i][h]);
+                float b = dot(q[i + 1][h]);
+                a += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0xb1, 0xf, 0xf, true));
+                b += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(b), 0xb1, 0xf, 0xf, true));
+                float p = (lane & 1) ? b : a;
+                p += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(p), 0x4e, 0xf, 0xf, true));
+                partial[i / 2] = p;
             }
+            float z = partial[0];
+            if constexpr (Rows >= 4) z = (lane & 2) ? partial[1] : z;
+            z += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(z), 0x104, 0xf, 0xf, true));
+            if constexpr (Rows == 8) {
+                float other = (lane & 2) ? partial[3] : partial[2];
+                other += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(other), 0x114, 0xf, 0xf, true));
+                if (lane & 4) z = other;
+            }
+            z += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(z), 0x108, 0xf, 0xf, true));
+            z += __int_as_float(__builtin_amdgcn_permlanex16(
+                __float_as_int(z), __float_as_int(z), 0x76543210u, 0xfedcba98u, true, false));
+            return z;
+        };
+        const float d0 = reduce(0);
+        const float d1 = reduce(1);
+        const float d2 = reduce(2);
+        const float d3 = reduce(3);
+        const float score = fmaxf(0.f, d0) + fmaxf(0.f, d1)
+                          + fmaxf(0.f, d2) + fmaxf(0.f, d3);
+        if (lane < rows && b < ((first + lane + 1) >> 2)) {
+            scores[(size_t)lane * stride + b] = score;
         }
     }
 }

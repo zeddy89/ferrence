@@ -887,12 +887,14 @@ int fc_qsa_score_and_select(
     if (d_pos != nullptr) {
         if (M > FC_QSA_Q_TILE) return -1;
 #if defined(FC_STRIX_HALO)
-        const dim3 block(32, 4);
         if (M <= 2) {
-            k_strix_qsa_scores<2><<<256, block, 0, s>>>(
+            k_strix_qsa_scores<2, 4><<<256, dim3(32, 4), 0, s>>>(
+                idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
+        } else if (M <= 4) {
+            k_strix_qsa_scores<4, 4><<<256, dim3(32, 4), 0, s>>>(
                 idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
         } else {
-            k_strix_qsa_scores<4><<<dim3(M <= 4 ? 256 : 128, (M + 3) / 4), block, 0, s>>>(
+            k_strix_qsa_scores<8, 1><<<dim3(512, (M + 7) / 8), dim3(32, 1), 0, s>>>(
                 idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
         }
         if (M <= 8 && top_k_blocks == 512 && score_stride >= 8192) {
@@ -921,7 +923,8 @@ int fc_qsa_score_and_select(
     // pack rows down to the active context without increasing that bound.
     if (score_stride < max_complete) return -1;
     // Reserve space after each active score row for local winners at
-    // long contexts. Keep whole groups of four register queries.
+    // long contexts. Round down in fours so full eight-row waves can
+    // share a tile with one partial wave when the buffer is tight.
     const int parts = top_k_blocks == 512 ? fc_qsa_parts(max_complete, 0) : 1;
     const int pitch = max_complete + (parts > 1 ? parts * 1024 : 0);
     const size_t rows = (size_t)FC_QSA_Q_TILE * score_stride / pitch;
@@ -931,7 +934,10 @@ int fc_qsa_score_and_select(
     for (int q0 = 0; q0 < M; q0 += group) {
         const int q_cnt = (q0 + group <= M) ? group : (M - q0);
 #if defined(FC_STRIX_HALO)
-        k_strix_qsa_scores<4><<<dim3(128, (q_cnt + 3) / 4), dim3(32, 4), 0, s>>>(
+        // At maximum context the scratch holds fewer query rows.
+        // Increase the number of waves scanning keys to compensate.
+        const int waves = q_cnt <= 16 ? 512 : (q_cnt <= 32 ? 256 : 128);
+        k_strix_qsa_scores<8, 1><<<dim3(waves, (q_cnt + 7) / 8), dim3(32, 1), 0, s>>>(
             idx_q_bf16, idx_k_cache, scores_scratch, q0, q_cnt,
             pos_start, nullptr, score_stride, top_k_blocks);
         if (parts > 1) {
