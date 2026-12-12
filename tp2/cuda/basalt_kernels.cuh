@@ -2249,7 +2249,7 @@ static __global__ void __launch_bounds__(128, 4) k_gemm_row_fp8_tc_m8_bf16_sk16(
     int M, int N, int K
 ) {
 #if __CUDA_ARCH__ >= 890
-    __shared__ __align__(16) uint32_t s_x[8][128]; // 8 x 512 FP8 = 4 KiB
+    __shared__ __align__(16) uint32_t s_x[8][132]; // Four extra words stagger adjacent tokens across the 32 banks.
     __shared__ float s_xsc[8];                     // per-token outlier scale in this 512-chunk
     __shared__ float s_red[4][16][8];              // 2 KiB warp reduce
 
@@ -2260,7 +2260,24 @@ static __global__ void __launch_bounds__(128, 4) k_gemm_row_fp8_tc_m8_bf16_sk16(
     const int sk = blockIdx.y;
     const int k_base = sk * 512;
 
-    // 4 warps load & quantize M <= 8 tokens (2 tokens/warp -> 16 BF16 elements per lane!)
+    // The launcher requires N % 16 == 0 and K % 512 == 0. Fetch all
+    // four MMA fragments before packing the activations so that the
+    // weight reads can overlap the warp maximum and the barrier.
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = row_base + g;
+    const int r1 = row_base + g + 8;
+    const auto* w0 = reinterpret_cast<const uint32_t*>(W + (size_t)r0 * row_stride + k_base + wid * 128);
+    const auto* w1 = reinterpret_cast<const uint32_t*>(W + (size_t)r1 * row_stride + k_base + wid * 128);
+    uint4 a[4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int off = ks * 8 + t;
+        a[ks] = make_uint4(w0[off], w1[off], w0[off + 4], w1[off + 4]);
+    }
+
+    // Reduce magnitudes in BF16 pairs. The maximum is an existing BF16
+    // value. Keep the inverse scale and both E4M3 conversions in FP32.
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
         const int xm = wid * 2 + pass; // 0..7
@@ -2270,16 +2287,14 @@ static __global__ void __launch_bounds__(128, 4) k_gemm_row_fp8_tc_m8_bf16_sk16(
             const uint4 v1 = xp[1]; // 8 BF16
             const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
             const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
-            float f[16];
-            float amax = 0.0f;
+            __nv_bfloat162 hi = __float2bfloat162_rn(0.0f);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                float2 p0 = __bfloat1622float2(b0[j]);
-                float2 p1 = __bfloat1622float2(b1[j]);
-                f[j * 2 + 0] = p0.x; f[j * 2 + 1] = p0.y;
-                f[8 + j * 2 + 0] = p1.x; f[8 + j * 2 + 1] = p1.y;
-                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)), fmaxf(fabsf(p1.x), fabsf(p1.y))));
+                hi = __hmax2(hi, __habs2(b0[j]));
+                hi = __hmax2(hi, __habs2(b1[j]));
             }
+            const float2 max2 = __bfloat1622float2(hi);
+            float amax = fmaxf(max2.x, max2.y);
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
             const float sc = (amax > 400.0f) ? (amax * (1.0f / 400.0f)) : 1.0f;
@@ -2288,14 +2303,14 @@ static __global__ void __launch_bounds__(128, 4) k_gemm_row_fp8_tc_m8_bf16_sk16(
             uint32_t q[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                __nv_fp8_e4m3 e0(f[j * 4 + 0] * inv);
-                __nv_fp8_e4m3 e1(f[j * 4 + 1] * inv);
-                __nv_fp8_e4m3 e2(f[j * 4 + 2] * inv);
-                __nv_fp8_e4m3 e3(f[j * 4 + 3] * inv);
-                q[j] = ((uint32_t)*reinterpret_cast<uint8_t*>(&e0))
-                     | ((uint32_t)*reinterpret_cast<uint8_t*>(&e1) << 8)
-                     | ((uint32_t)*reinterpret_cast<uint8_t*>(&e2) << 16)
-                     | ((uint32_t)*reinterpret_cast<uint8_t*>(&e3) << 24);
+                const __nv_bfloat162* pair = j < 2 ? b0 : b1;
+                float2 p0 = __bfloat1622float2(pair[(j & 1) * 2]);
+                float2 p1 = __bfloat1622float2(pair[(j & 1) * 2 + 1]);
+                const uint32_t lo = __nv_cvt_float2_to_fp8x2(
+                    make_float2(p0.x * inv, p0.y * inv), __NV_SATFINITE, __NV_E4M3);
+                const uint32_t high = __nv_cvt_float2_to_fp8x2(
+                    make_float2(p1.x * inv, p1.y * inv), __NV_SATFINITE, __NV_E4M3);
+                q[j] = lo | (high << 16);
             }
             *reinterpret_cast<uint4*>(&s_x[xm][lane * 4]) = make_uint4(q[0], q[1], q[2], q[3]);
         } else {
@@ -2305,20 +2320,10 @@ static __global__ void __launch_bounds__(128, 4) k_gemm_row_fp8_tc_m8_bf16_sk16(
     }
     __syncthreads();
 
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int r0 = row_base + g;
-    const int r1 = row_base + g + 8;
-    const uint8_t* w0 = (r0 < N) ? (W + (size_t)r0 * row_stride + k_base + wid * 128) : nullptr;
-    const uint8_t* w1 = (r1 < N) ? (W + (size_t)r1 * row_stride + k_base + wid * 128) : nullptr;
-
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
-        const int koff = ks * 32;
-        uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-        if (w0) { a0 = *reinterpret_cast<const uint32_t*>(w0 + koff + t * 4); a2 = *reinterpret_cast<const uint32_t*>(w0 + koff + 16 + t * 4); }
-        if (w1) { a1 = *reinterpret_cast<const uint32_t*>(w1 + koff + t * 4); a3 = *reinterpret_cast<const uint32_t*>(w1 + koff + 16 + t * 4); }
+        const uint32_t a0 = a[ks].x, a1 = a[ks].y, a2 = a[ks].z, a3 = a[ks].w;
         const int xoff = wid * 32 + ks * 8;
         const uint32_t b0 = s_x[g][xoff + t];
         const uint32_t b1 = s_x[g][xoff + 4 + t];
@@ -2353,12 +2358,18 @@ static __global__ void k_gemm_row_fp8_tc_m8_reduce(
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     const int m = blockIdx.y;
     if (r >= N || m >= M) return;
-    float acc = 0.0f;
-#pragma unroll 8
-    for (int s = 0; s < sk_count; ++s) {
-        acc += part_out[((size_t)s * 8 + m) * N + r];
-    }
     const float ws = fc_bf16_bits_to_f32(*reinterpret_cast<const uint16_t*>(W + (size_t)r * row_stride + K));
+    float acc = 0.0f;
+    if (sk_count == 16) {
+        // K=8192. Make every partial address known up front and retain
+        // the original accumulation order.
+#pragma unroll
+        for (int s = 0; s < 16; ++s)
+            acc += part_out[(s * 8 + m) * N + r];
+    } else {
+        for (int s = 0; s < sk_count; ++s)
+            acc += part_out[(s * 8 + m) * N + r];
+    }
     const float projected = acc * ws;
     y[(size_t)m * N + r] = HC_SILU ? fc_silu(projected * inv_hc) : projected;
 }
