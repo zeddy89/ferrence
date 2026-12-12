@@ -12,6 +12,8 @@ Each primary JSONL contains two whole server sessions. A is master at `4de697f64
 | UD-Q5_K_M | [Q5 AB](final-q5-ab.jsonl) | [Q5 BA](final-q5-ba.jsonl) |
 | Q8_0 | [Q8 AB](final-q8-ab.jsonl) | [Q8 BA](final-q8-ba.jsonl) |
 
+The separate [Q5 million-token pair](million.jsonl) used a larger batch, context and a static timing table. Compare it in a separate invocation of the same script. See the [analysis](../README.md#one-million-tokens).
+
 Run this from the repository root. The switch reports the observed differences without treating them as a malformed run. Removing it turns the same command into an exact reply test. All pairs must still agree on executable hashes after reorientation, request hashes, context, budgets, cache behavior, models and runtime. The harness verifies the passphrase in the long-context answers.
 
 ```bash

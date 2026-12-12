@@ -20,6 +20,22 @@ For Q5, processing the long prompt took a median of **11.65 seconds**, down from
 
 The two orders, master first and candidate first, agree on the direction of the pooled speed change for all three quants. Repeating a few prompts does not measure the range of possible real workloads. The [full breakdown](results/README.md) includes exact reply counts, thermal samples and the effect of excluding edits.
 
+### One million tokens
+
+On Q5, processing a **1,034,617-token** inventory and generating 256 tokens took **16 min 08 s**, down from **34 min 53 s**. Both replies started with the correct audit passphrase from a third of the way into the inventory. Both reached the token budget and produced different continuations. [Request records](results/million.jsonl) · [Settings and commands](reproduce.md#additional-controls)
+
+| Metric | Master | Candidate | Change |
+|---|---:|---:|---:|
+| Prefill tok/s | 495.84 | 1,072.70 | +116.3% |
+| Prefill seconds | 2,086.59 | 964.50 | −53.8% |
+| Decode tok/s | 40.15 | 75.44 | +87.9% |
+| Committed tokens per round | 2.22 | 2.77 | +25.0% |
+| Elapsed decode ms per round | 55.22 | 36.74 | −33.5% |
+
+This is **one matched pair**, master first, with a 1,048,576-token capacity, batch 1,536, a static verify timing table, automatic width and a warm embedding mapping. The first 262,144 KV positions used the device allocation and the rest used mapped host memory. These buffers share the APU's physical RAM. Neither run had a major page fault. Median busy GPU clocks were 2,732 and 2,453 MHz respectively. Both had a median reported temperature of 70 °C.
+
+Master took 115 rounds and accepted 36.18% of drafts. The candidate took 92 rounds and accepted 45.53%. One candidate round used copy drafting. Both lower round latency and higher acceptance contributed. The size of the decode gain depends on the continuation. One retrieval check does not measure general long-document accuracy.
+
 ### DFlash2 and adaptive verification
 
 | Weights | Rounds | Mean verification width | Copy rounds | Committed tokens per round | Accepted drafts |
