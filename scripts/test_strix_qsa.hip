@@ -48,8 +48,8 @@ int main() {
             }
         }
         check(hipMemcpy(k, keys.data(), keys.size() * 2, hipMemcpyHostToDevice));
-        for (int ctx : {2045, 2051, 3075, 17129, 65535, 262143, 1048560}) {
-            for (int m : {1, 3, 8, 16, 17, 64, 129}) {
+        for (int ctx : {2045, 2051, 3075, 17129, 32765, 65535, 196604, 262143, 524282, 1048560}) {
+            for (int m : {1, 3, 4, 5, 8, 9, 16, 17, 64, 129}) {
                 if (m > 16 && ctx > 65535) continue;
                 if ((ctx + m) / 4 <= top) continue;
                 check(hipMemcpy(pos, &ctx, sizeof(ctx), hipMemcpyHostToDevice));

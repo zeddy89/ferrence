@@ -11,19 +11,21 @@
 
 #include <float.h>
 #include <stdint.h>
-#if defined(FC_STRIX_HALO)
-#include "../hip/qsa_select.cuh"
-#include "../hip/qsa_tiles.cuh"
-#endif
 
 static constexpr int FC_QSA_RING_SLOTS = 32; // >= 4 + max_verify_m (16) -> zero rollback copy needed!
-static constexpr int FC_QSA_Q_TILE = 16;     // 16 queries share one coalesced pass over idx_k_cache
+static constexpr int FC_QSA_Q_TILE = 16;     // minimum number of score rows available in scratch
 static constexpr int FC_QSA_DECODE_SPLITS = 32;
 
 static __device__ __forceinline__ float fc_bf16_to_f32(uint16_t b) {
     uint32_t u = ((uint32_t)b) << 16;
     return __uint_as_float(u);
 }
+
+#if defined(FC_STRIX_HALO)
+#include "../hip/qsa_select.cuh"
+#include "../hip/qsa_tiles.cuh"
+#endif
+
 
 static __device__ __forceinline__ uint16_t fc_f32_to_bf16_rn(float f) {
     uint32_t u = __float_as_uint(f);
@@ -246,16 +248,6 @@ __global__ void k_qsa_score_blocks(
     const int batch_max_complete = (pos_start + M_total) >> 2;
     if (batch_max_complete <= top_k_blocks) return;
 
-#if defined(FC_STRIX_HALO)
-    if constexpr (!USE_DPOS) {
-        // One CTA still stages up to sixteen queries. Many independent
-        // query tiles can share a launch when their score rows are packed.
-        const int offset = blockIdx.y * FC_QSA_Q_TILE;
-        q0 += offset;
-        q_cnt = min(FC_QSA_Q_TILE, q_cnt - offset);
-        scores_out += (size_t)offset * score_stride;
-    }
-#endif
     const int tile_max_complete = (pos_start + q0 + q_cnt) >> 2;
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
@@ -350,6 +342,18 @@ __global__ void k_qsa_select_top512(
     const float* sc_row = scores_in + (size_t)qi * score_stride;
 
 #if defined(FC_STRIX_HALO)
+    if constexpr (USE_DPOS) {
+        if (M_total <= 8 && top_k_blocks == 512) {
+            const int parts = fc_qsa_parts(N, M_total);
+            if (parts > 1) {
+                const float* aux = sc_row + (size_t)M_total * score_stride;
+                fc_qsa_select_wave32(aux, dst, parts * 512, 512);
+                __syncthreads();
+                for (int j = tid; j < 512; j += 256) dst[j] = (int)aux[parts * 512 + dst[j]];
+                return;
+            }
+        }
+    }
     fc_qsa_select_wave32(sc_row, dst, N, top_k_blocks);
 #else
     __shared__ uint32_t s_hist[256];
@@ -882,10 +886,25 @@ int fc_qsa_score_and_select(
     cudaStream_t s = (cudaStream_t)stream;
     if (d_pos != nullptr) {
         if (M > FC_QSA_Q_TILE) return -1;
+#if defined(FC_STRIX_HALO)
+        const dim3 block(32, 4);
+        if (M <= 2) {
+            k_strix_qsa_scores<2><<<256, block, 0, s>>>(
+                idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
+        } else {
+            k_strix_qsa_scores<4><<<dim3(M <= 4 ? 256 : 128, (M + 3) / 4), block, 0, s>>>(
+                idx_q_bf16, idx_k_cache, scores_scratch, 0, M, 0, d_pos, score_stride, top_k_blocks);
+        }
+        if (M <= 8 && top_k_blocks == 512 && score_stride >= 8192) {
+            k_strix_qsa_parts<<<dim3(M > 4 ? 16 : 32, M), 256, 0, s>>>(
+                scores_scratch, M, d_pos, score_stride);
+        }
+#else
         k_qsa_score_blocks<true><<<128, 256, 0, s>>>(
             idx_q_bf16, idx_k_cache, scores_scratch,
             M, 0, M, 0, d_pos, score_stride, top_k_blocks
         );
+#endif
         k_qsa_select_top512<true><<<M, 256, 0, s>>>(
             scores_scratch, selected_out,
             M, 0, 0, d_pos, score_stride, top_k_blocks
@@ -908,15 +927,20 @@ int fc_qsa_score_and_select(
 #endif
     for (int q0 = 0; q0 < M; q0 += group) {
         const int q_cnt = (q0 + group <= M) ? group : (M - q0);
+#if defined(FC_STRIX_HALO)
+        k_strix_qsa_scores<4><<<dim3(128, (q_cnt + 3) / 4), dim3(32, 4), 0, s>>>(
+            idx_q_bf16, idx_k_cache, scores_scratch, q0, q_cnt,
+            pos_start, nullptr, score_stride, top_k_blocks);
+#else
         const int tile_max_c = (pos_start + q0 + q_cnt) >> 2;
         int n_cta = (tile_max_c + 7) >> 3;
         if (n_cta < 1) n_cta = 1;
         if (n_cta > 256) n_cta = 256;
-        const int query_tiles = (q_cnt + FC_QSA_Q_TILE - 1) / FC_QSA_Q_TILE;
-        k_qsa_score_blocks<false><<<dim3(n_cta, query_tiles), 256, 0, s>>>(
+        k_qsa_score_blocks<false><<<n_cta, 256, 0, s>>>(
             idx_q_bf16, idx_k_cache, scores_scratch,
             M, q0, q_cnt, pos_start, nullptr, score_stride, top_k_blocks
         );
+#endif
         k_qsa_select_top512<false><<<q_cnt, 256, 0, s>>>(
             scores_scratch, selected_out,
             M, q0, pos_start, nullptr, score_stride, top_k_blocks
