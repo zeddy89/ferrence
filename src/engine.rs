@@ -1666,7 +1666,7 @@ impl Qwen4Engine {
                         m, shexp_inter, embd, s.stream,
                     ), "hyb_shexp_gu");
                     cuda_check(fc_gemv(lw.ffn_down_shexp.ptr(), lw.ffn_down_shexp.dt(), s.shexp_h.as_f32(), s.shexp_out.as_f32_mut(), m, embd, shexp_inter, s.stream), "hyb_shexp_dn");
-                    cuda_check(crate::hybrid::fc_moe_down_hot_only_q8_1(
+                    cuda_check(fc_moe_down_hot_only_q8_1(
                         lw.ffn_down_exps.ptr(), d_dt,
                         s.qh_moe.ptr, s.moe_h.as_f32(), br.hot_ids_dev.as_i32(), s.expert_wts.as_f32(),
                         s.shexp_out.as_f32(), lw.ffn_gate_inp_shexp.f32_ptr(), s.cur.as_f32(),
@@ -4771,7 +4771,7 @@ mod hip_moe_tests {
                     let d_out = DevBuf::alloc_zero(dev, m * embd * 4);
                     unsafe {
                         cuda_check(fc_quantize_q8_1(d_h.as_f32(), d_qh.ptr, (m * top_k) as c_int, inter as c_int, stream), "177b qh");
-                        cuda_check(crate::hybrid::fc_moe_down_hot_only_q8_1(
+                        cuda_check(fc_moe_down_hot_only_q8_1(
                             d_wd.ptr, dt, d_qh.ptr, d_h.as_f32(),
                             d_ids.as_i32(), d_wts.as_f32(),
                             d_sh.as_f32(), d_sgw.as_f32(), d_cur.as_f32(),
