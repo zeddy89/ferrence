@@ -874,6 +874,19 @@ pub struct CopyDraft {
     pub widened_m16: bool,      // true when widened to 15 drafts (M=16) after a full copy accept
 }
 
+impl CopyDraft {
+    /// Copy proposals may end before a fixed verify width, particularly
+    /// near a request's token limit. Never verify padding as a proposal.
+    pub fn verify_width(&self, mode: &str, gamma: f32, rem: usize, times: &[f64; 9]) -> usize {
+        let k = self.k.min(7);
+        let mut conf = [0.0; 7];
+        conf[..k].copy_from_slice(&self.confs[..k]);
+        let cap = rem.min(k + 1);
+        debug_assert!(cap >= 2);
+        choose_verify_m_with_table(mode, gamma, &conf, cap, times).min(cap)
+    }
+}
+
 /// Full-context O(1) bigram suffix drafter with measured acceptance calibration
 /// and dynamic M=16 widening after full copy accepts (0 ms GPU time, 100% lossless).
 pub struct CopyDrafter {
@@ -1057,6 +1070,18 @@ mod copy_draft_tests {
         // Short history (< MIN_MATCH) returns None
         let short = vec![1, 2, 3, 4, 9, 1, 2, 3, 4];
         assert!(copy_draft_suffix(&short, 7).is_none());
+    }
+
+    #[test]
+    fn short_copy_never_verifies_zero_padding() {
+        let times = super::default_verify_t_ms();
+        let history = [14, 12, 14, 12, 14, 12, 14, 12];
+        let copy = super::CopyDrafter::new(&history).draft(80, false).unwrap();
+        assert_eq!(copy.k, 2);
+        assert_eq!(copy.verify_width("8", 1.15, 80, &times), 3);
+        assert_eq!(copy.verify_width("2", 1.15, 80, &times), 2);
+        assert!(copy.verify_width("auto", 1.15, 80, &times) <= 3);
+        assert_eq!(copy.verify_width("8", 1.15, 2, &times), 2);
     }
 
     #[test]

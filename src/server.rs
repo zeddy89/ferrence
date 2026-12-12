@@ -2550,14 +2550,10 @@ Connection: close
                     if cd.widened_m16 && allow_m16_copy && rem_now >= 16 && pos_now + 16 <= max_ctx {
                         return 16;
                     }
-                    let mut conf7 = [0.0f32; 7];
-                    let kk = cd.k.min(7);
-                    conf7[..kk].copy_from_slice(&cd.confs[..kk]);
-                    let cap_rem = rem_now.min(kk + 1);
                     if runtime_adaptive_tms {
-                        crate::dflash::choose_verify_m_with_table(&verify_m, adapt_gamma, &conf7, cap_rem, vt)
+                        cd.verify_width(&verify_m, adapt_gamma, rem_now, vt)
                     } else {
-                        crate::dflash::choose_verify_m(&verify_m, adapt_gamma, &conf7, cap_rem)
+                        cd.verify_width(&verify_m, adapt_gamma, rem_now, &crate::dflash::default_verify_t_ms())
                     }
                 };
                 let mut used_copy_draft = false;
