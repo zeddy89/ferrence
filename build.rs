@@ -16,6 +16,7 @@ fn main() {
     let use_hip = env::var("CARGO_FEATURE_HIP").is_ok();
     let use_hybrid = env::var("CARGO_FEATURE_HYBRID_RUNTIME").is_ok();
 
+    println!("cargo:rustc-check-cfg=cfg(strix_halo)");
     println!("cargo:rerun-if-env-changed=HIP_ARCH");
     println!("cargo:rerun-if-env-changed=HIP_HOT_ARCH");
     println!("cargo:rerun-if-env-changed=HIP_COLD_ARCH");
@@ -44,6 +45,11 @@ fn main() {
         } else {
             env::var("HIP_ARCH").unwrap_or_else(|_| "gfx1151".to_string())
         };
+        // Keep the gfx1151 Wave32 specializations out of hybrid and fat binaries.
+        let strix_halo = !use_hybrid && hip_arch.trim() == "gfx1151";
+        if strix_halo {
+            println!("cargo:rustc-cfg=strix_halo");
+        }
         let hip_files = [
             "hip/probe.hip",
             "hip/gemv.hip",
@@ -54,6 +60,7 @@ fn main() {
         println!("cargo:rerun-if-changed=hip/hip_compat.h");
         println!("cargo:rerun-if-changed=hip/quant_common.cuh");
         println!("cargo:rerun-if-changed=hip/attn_wmma.cuh");
+        println!("cargo:rerun-if-changed=hip/qsa_select.cuh");
         println!("cargo:rerun-if-changed=hip/prefill_wmma.cuh");
         let mut objs = Vec::new();
         for f in &hip_files {
@@ -69,6 +76,9 @@ fn main() {
                 "-Icuda".into(),
                 "-Ihip".into(),
             ];
+            if strix_halo {
+                args.push("-DFC_STRIX_HALO=1".into());
+            }
             push_hip_arch_args(&mut args, &hip_arch);
             args.extend(["-c".into(), (*f).into(), "-o".into(), obj.to_str().unwrap().into()]);
             let status = Command::new(&hipcc)

@@ -1,0 +1,110 @@
+// Check native HIP QSA selection against an independent CPU ordering of BF16 keys.
+// Also time score + selection, including the graph-compatible device-position path.
+#include "ferrence_cuda.h"
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <vector>
+
+static void check(int rc) {
+    if (rc) {
+        std::fprintf(stderr, "HIP error %d\n", rc);
+        std::exit(1);
+    }
+}
+
+int main() {
+    constexpr int stride = 262144, top = 512, max_m = 16;
+    hipStream_t stream;
+    check(hipStreamCreate(&stream));
+    uint16_t *q, *k;
+    float* scores;
+    int *selected, *pos;
+    check(hipMalloc(&q, max_m * 4 * 128 * sizeof(uint16_t)));
+    check(hipMalloc(&k, stride * 128 * sizeof(uint16_t)));
+    check(hipMalloc(&scores, max_m * stride * sizeof(float)));
+    check(hipMalloc(&selected, max_m * top * sizeof(int)));
+    check(hipMalloc(&pos, sizeof(int)));
+
+    // The first component alone controls the score. All heads read the
+    // same key, so every positive key must score exactly four times its value.
+    std::vector<uint16_t> queries(max_m * 4 * 128);
+    for (size_t i = 0; i < queries.size(); i += 128) queries[i] = 0x3f80;
+    check(hipMemcpy(q, queries.data(), queries.size() * 2, hipMemcpyHostToDevice));
+    std::vector<uint16_t> keys(stride * 128);
+    std::vector<int> ids(max_m * top), order(stride);
+    hipEvent_t begin, end;
+    check(hipEventCreate(&begin));
+    check(hipEventCreate(&end));
+    for (int pattern = 0; pattern < 3; ++pattern) {
+        for (unsigned i = 0; i < stride; ++i) {
+            const unsigned hash = (i * 2654435761u) >> 16;
+            keys[i * 128] = pattern == 0 ? 0 : pattern == 1 ? 0x3f80 + hash % 5
+                                                             : 0x100 + hash % 0x7d00;
+        }
+        check(hipMemcpy(k, keys.data(), keys.size() * 2, hipMemcpyHostToDevice));
+        for (int ctx : {2045, 2051, 3075, 17129, 65535, 262143, 1048560}) {
+            for (int m : {1, 3, 8, 16}) {
+                if ((ctx + m) / 4 <= top) continue;
+                check(hipMemcpy(pos, &ctx, sizeof(ctx), hipMemcpyHostToDevice));
+                for (bool dynamic : {false, true}) {
+                    auto launch = [&]() {
+                        check(fc_qsa_score_and_select(q, k, scores, selected, m,
+                              dynamic ? 0 : ctx, dynamic ? pos : nullptr, stride, 4, 128, top, stream));
+                    };
+                    check(hipMemsetAsync(selected, 0x80, ids.size() * 4, stream));
+                    launch();
+                    check(hipStreamSynchronize(stream));
+                    check(hipMemcpy(ids.data(), selected, m * top * 4, hipMemcpyDeviceToHost));
+                    for (int t = 0; t < m; ++t) {
+                        const int n = (ctx + t + 1) / 4;
+                        std::iota(order.begin(), order.begin() + n, 0);
+                        const int take = std::min(n, top);
+                        std::partial_sort(order.begin(), order.begin() + take, order.begin() + n,
+                            [&](int a, int b) {
+                                const auto x = keys[a * 128], y = keys[b * 128];
+                                return x == y ? a < b : x > y;
+                            });
+                        std::sort(order.begin(), order.begin() + take);
+                        for (int j = 0; j < top; ++j) {
+                            const int ref = j < take ? order[j] : -1;
+                            if (ids[t * top + j] != ref) {
+                                std::fprintf(stderr, "Mismatch pattern=%d ctx=%d m=%d device_pos=%d "
+                                    "query=%d j=%d expected=%d got=%d\n",
+                                    pattern, ctx, m, dynamic, t, j, ref, ids[t * top + j]);
+                                return 1;
+                            }
+                        }
+                    }
+                    if (pattern != 2 || !(dynamic ? m == 8 : m == 16)) continue;
+                    constexpr int reps = 15;
+                    std::vector<float> us;
+                    for (int i = 0; i < reps; ++i) {
+                        check(hipEventRecord(begin, stream));
+                        launch();
+                        check(hipEventRecord(end, stream));
+                        check(hipEventSynchronize(end));
+                        float ms;
+                        check(hipEventElapsedTime(&ms, begin, end));
+                        us.push_back(ms * 1000);
+                    }
+                    std::sort(us.begin(), us.end());
+                    std::printf("ctx=%d m=%d device_pos=%d median_us=%.2f\n",
+                                ctx, m, dynamic, us[reps / 2]);
+                }
+            }
+        }
+    }
+    check(hipEventDestroy(begin));
+    check(hipEventDestroy(end));
+    check(hipFree(q));
+    check(hipFree(k));
+    check(hipFree(scores));
+    check(hipFree(selected));
+    check(hipFree(pos));
+    check(hipStreamDestroy(stream));
+    std::puts("All QSA selections matched");
+}

@@ -11,6 +11,9 @@
 
 #include <float.h>
 #include <stdint.h>
+#if defined(FC_STRIX_HALO)
+#include "../hip/qsa_select.cuh"
+#endif
 
 static constexpr int FC_QSA_RING_SLOTS = 32; // >= 4 + max_verify_m (16) -> zero rollback copy needed!
 static constexpr int FC_QSA_Q_TILE = 16;     // 16 queries share one coalesced pass over idx_k_cache
@@ -335,6 +338,9 @@ __global__ void k_qsa_select_top512(
 
     const float* sc_row = scores_in + (size_t)qi * score_stride;
 
+#if defined(FC_STRIX_HALO)
+    fc_qsa_select_wave32(sc_row, dst, N, top_k_blocks);
+#else
     __shared__ uint32_t s_hist[256];
     __shared__ int s_scan[256];
     __shared__ int s_scan2[256];
@@ -428,6 +434,7 @@ __global__ void k_qsa_select_top512(
         }
         __syncthreads();
     }
+#endif
 }
 
 // ======================== 4. SPARSE TOP-K SPLIT-K / DIRECT GQA FLASHATTENTION ========================
