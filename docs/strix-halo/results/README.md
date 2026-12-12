@@ -265,6 +265,20 @@ The [matched Q5 HTTP run](eagnew.jsonl) kept graphs off for both revisions. Deco
 
 All eight requests decoded faster and matched exactly. Wall time fell from 61.52 to 60.70 seconds. Neither build completed the edit at this cap. A [separate test](../reproduce.md#autoregressive-decoding) checked 36 consecutive predictions after prompts of 6, 57, 513, 2,037, 4,081 and 8,552 tokens. For each prediction we saved the winning ID and all 248,320 FP32 logits. The two-graph path, the prior eager readback path and the joined graph with and without readback all gave SHA-256 `b95a8392bef0da09fe15f900fb04c0081c27c8d358df80139708fb5103daf5d1`. The same hash held after forcing KV spill at position 4,096. The DFlash2 Q5 replay remained byte-identical across 498 rows.
 
+### Expert tiles in shared memory
+
+The `pad1` build changes only the shared-memory layout of the gate, up and down projections on top of `perf`. Keep the two vector halves separate and pad each part of the tile, so that adjacent chunks start four banks apart. The layout keeps the dot products and reduction order intact. In a Q5 trace with a 512-token prefix, the 78 grouped gate/up launches took 89.91 → 84.68 ms in total. The profiler reported 10,240 → 10,752 bytes of local data share (LDS) per block and 88 → 48 bytes of scratch per thread. The grouped down launches took 44.77 → 44.32 ms.
+
+The matched HTTP test used a 256-token cap and a fixed timing table. There was one observation per case per quant, with Q8 in the other order. The numbers are prompt tokens/s. Q4 saved 475 ms on the 17,129-token prompt. The Q8 short coding prompt cost an extra 1.1 ms. The small differences need repeated measurements.
+
+| Result | Code | Chat | Edit | Long | Total wall, s |
+|---|---:|---:|---:|---:|---:|
+| [Q4](pad-q4.jsonl) | 297 → 299 | 642 → 687 | 1,455 → 1,545 | 1,478 → 1,542 | 22.27 → 21.75 |
+| [Q5](pad-q5.jsonl) | 303 → 304 | 626 → 641 | 1,465 → 1,493 | 1,502 → 1,528 | 23.06 → 22.86 |
+| [Q8](pad-q8.jsonl) | 264 → 260 | 559 → 572 | 1,388 → 1,412 | 1,507 → 1,520 | 23.96 → 23.85 |
+
+All twelve replies matched, as did the three warm-ups, width histograms, copy and commit counts. The edit was incomplete at this budget in both builds. The three 498-row replays also matched byte for byte. [Run this test](../reproduce.md#expert-tiles-in-shared-memory).
+
 ### Isolating the long QSA tile change
 
 The [506,597-token Q5 comparison](cap40long.jsonl) starts at `b997c63` with all production changes except the new score tile sizes in `d293e94`. It uses batch 1,536, capacity 524,288, static timings, automatic width and the default spill threshold of 262,144. [Commands](../reproduce.md#additional-controls).

@@ -504,6 +504,27 @@ do
 done
 ```
 
+### Expert tiles in shared memory
+
+The isolated `pad1` test used the change to `hip/prefill_strix.cuh` from `9c8baa7` on top of `perf`. For a reproduction with that revision directly, keep graphs and DFlash2 on so the changes to eager draft and autoregressive execution remain inactive.
+
+```bash
+build_variant pad1 9c8baa7
+for quant in Q4 Q8 Q5
+do
+    pair=(perf pad1)
+    if [[ $quant == Q8 ]]; then pair=(pad1 perf); fi
+    name="pad-$quant"
+    FERRENCE_STATIC_TMS=1 python3 scripts/bench_strix.py --model "${!quant}" --dflash "$DRAFT" \
+        --cases code,chat,edit,long --tokens 256 --reps 1 --rows 720 --prime-ple \
+        --replies "$out/$name-replies.jsonl" --output "$out/$name.jsonl" \
+        "$out/${pair[0]}" "$out/${pair[1]}"
+    python3 scripts/compare_strix.py --baseline perf --check-replies "$out/$name.jsonl"
+    STRIX_MODEL="${!quant}" STRIX_TRACE="$out/$quant-pad1.ref" run_test pad1 strix_replay::replay_logits
+    cmp "$out/$quant-perf.ref" "$out/$quant-pad1.ref"
+done
+```
+
 ### Prompt batch size
 
 The built-in prompt test uses a fixed repeating token sequence, a 256-token warm-up and three measurements with a state reset before each. These are synthetic target prefill numbers. Compare them with HTTP prefill separately.

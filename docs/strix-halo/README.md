@@ -97,6 +97,8 @@ A [follow-up for `--no-graphs`](results/README.md#matching-dflash2-with-graphs-d
 
 For [decoding without a drafter](results/README.md#autoregressive-decoding), a single HIP graph now covers both stages on this APU. It also supports callers that need the full logits. Q5 gained 2.3% across eight matched requests.
 
+[Changing the layout of expert tiles](results/README.md#expert-tiles-in-shared-memory) in shared memory gave a further 4.3% on Q4, 1.7% on Q5 and 0.9% on Q8 during prefill of the 17,129-token prompt. These are single-pair observations. All twelve responses and the three full logit replays matched the previous build.
+
 ## Single-user settings
 
 For mixed requests, start with the Q5 configuration below. It uses the same generation settings as the primary measurements. Set `Q5` to the first Q5_K_M shard and `DRAFT` to the [Q8_0 drafter](results/models.sha256). Adjust the GPU index if necessary. The probe should show only the 8060S.
