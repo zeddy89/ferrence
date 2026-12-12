@@ -31,6 +31,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn fc_strix_pf_generation(dev: c_int) -> u64;
     fn fc_strix_recover(
         layers: *const ReplayLayer,
         count: c_int,
@@ -40,6 +41,26 @@ extern "C" {
         stride: c_int,
         stream: *mut c_void,
     ) -> c_int;
+}
+
+// M=16 uses prefill scratch. The smaller graphs never reference it.
+pub(super) fn scratch_generations(weights: &ModelWeights) -> [u64; 2] {
+    [weights.stage0_dev, weights.stage1_dev].map(|dev| unsafe { fc_strix_pf_generation(dev) })
+}
+
+impl VerifyRollbackBufs {
+    pub(super) fn invalidate_stale_wide_graphs(&mut self, weights: &ModelWeights) {
+        if self.graphs_s0[16].is_null() || self.wide_generation == scratch_generations(weights) {
+            return;
+        }
+        for graph in [&mut self.graphs_s0[16], &mut self.graphs_s1[16]] {
+            cuda_check(
+                unsafe { fc_graph_exec_destroy(*graph) },
+                "release stale M=16 graph",
+            );
+            *graph = std::ptr::null_mut();
+        }
+    }
 }
 
 pub(super) struct Recovery {

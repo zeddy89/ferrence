@@ -26,7 +26,13 @@ fn replay_logits() -> Result<()> {
     )?);
     let hp = gguf::Qwen4HParams::from_gguf(&model)?;
     let tok = BpeTokenizer::from_gguf(&model)?;
-    let batch = 512;
+    // 3,072 exceeds the 35B drafter's 2,112-row ring. The longer run
+    // also crosses the hierarchical selector boundary at 32,768 tokens.
+    let long = env::var("STRIX_LONG_REPLAY").as_deref() == Ok("1");
+    let wide = env::var("STRIX_WIDE_REPLAY").as_deref() == Ok("1");
+    let graphs = env::var("STRIX_EAGER").as_deref() != Ok("1");
+    let full_taps = env::var("STRIX_FULL_TAPS").as_deref() == Ok("1");
+    let batch = if long || wide { 3072 } else { 512 };
     let ctx = 65536;
     let mut eng = Qwen4Engine::new(
         model.clone(),
@@ -34,7 +40,7 @@ fn replay_logits() -> Result<()> {
         20,
         ctx,
         batch,
-        true,
+        graphs,
         true,
         true,
         true,
@@ -56,12 +62,26 @@ fn replay_logits() -> Result<()> {
     let stream = eng.stage1_stream();
     df.capture_draft_graph(lm, dt, stream);
     // Include both decode-only inputs, an incomplete prefill tile and a ring wrap.
-    let prompts = [
-        tok.encode("def fibonacci(n):\n    "),
-        tok.encode("My favorite time of the day is"),
-        tok.encode(&"One two three four five six seven eight. ".repeat(124)),
-        SEED[1..].iter().copied().cycle().take(2533).collect(),
-    ];
+    let prompts = if wide || long {
+        // Capture the wide graph on a small prompt, then grow each
+        // prefill workspace across requests before reusing the graph.
+        let lengths = if wide {
+            [37, 257, 961, 2143, 4097, 37]
+        } else {
+            [37, 89, 225, 257, 3093, 36947]
+        };
+        lengths
+            .into_iter()
+            .map(|n| SEED.iter().copied().cycle().take(n).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    } else {
+        vec![
+            tok.encode("def fibonacci(n):\n    "),
+            tok.encode("My favorite time of the day is"),
+            tok.encode(&"One two three four five six seven eight. ".repeat(124)),
+            SEED[1..].iter().copied().cycle().take(2533).collect(),
+        ]
+    };
     let mut rows = 0;
     let mut bytes = vec![0; hp.n_vocab * 4];
     for (i, prompt) in prompts.iter().enumerate() {
@@ -70,7 +90,12 @@ fn replay_logits() -> Result<()> {
         eng.reset();
         for chunk in prompt.chunks(batch) {
             let start = eng.pos;
-            if start + chunk.len() == prompt.len() {
+            let remaining = prompt.len() - start - chunk.len();
+            if !full_taps && !df.needs_prefill_taps(remaining) {
+                eng.forward_prefill_only(chunk)?;
+                continue;
+            }
+            if remaining == 0 {
                 let next = eng.forward_dflash_step(chunk, false, false)?[0];
                 output.write_all(&next.to_le_bytes())?;
             } else {
@@ -83,8 +108,12 @@ fn replay_logits() -> Result<()> {
         while pos < 80 {
             let start = eng.pos;
             assert_eq!(start, prompt.len() + pos);
-            let m = 2 + (round * 5 + round / 7 * 3 + i * 5) % 7;
-            let mut block = [13; 8];
+            let m = if wide {
+                [16, 16, 8, 16][round % 4]
+            } else {
+                2 + (round * 5 + round / 7 * 3 + i * 5) % 7
+            };
+            let mut block = [13; 16];
             for (j, token) in block.iter_mut().take((80 - pos).min(m)).enumerate() {
                 let p = pos + j;
                 *token = SEED[(p + i) % 16] + ((p / 16 + i) % 4) as i32;
@@ -131,7 +160,16 @@ fn replay_logits() -> Result<()> {
         );
     }
     ffi::cuda_check(unsafe { ffi::fc_device_sync() }, "finish replay");
-    assert_eq!(rows, 498);
+    assert_eq!(
+        rows,
+        if wide {
+            768
+        } else if long {
+            756
+        } else {
+            498
+        }
+    );
     output.flush()?;
     Ok(())
 }

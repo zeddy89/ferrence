@@ -224,6 +224,8 @@ pub struct VerifyRollbackBufs {
     verify_argmax_host: PinnedHostBuf,   // [MAX_VERIFY_M] i32
     pub target_features: DevBuf,         // [max_batch, 5 * embd] on stage1
     tap_layers: Vec<usize>,
+    #[cfg(strix_halo)]
+    wide_generation: [u64; 2],
     graphs_s0: [*mut c_void; MAX_VERIFY_M + 1],
     graphs_s1: [*mut c_void; MAX_VERIFY_M + 1],
     #[cfg(feature = "hybrid_runtime")]
@@ -2134,6 +2136,8 @@ impl Qwen4Engine {
             recovery: None,
             gdn_snap_s0, gdn_snap_s1, spec_ssm_ptrs, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
             ple_snap, ple_saved_normed, verify_logits, verify_argmax, verify_argmax_host, target_features, tap_layers,
+            #[cfg(strix_halo)]
+            wide_generation: [0; 2],
             graphs_s0: [std::ptr::null_mut(); MAX_VERIFY_M + 1],
             graphs_s1: [std::ptr::null_mut(); MAX_VERIFY_M + 1],
             #[cfg(feature = "hybrid_runtime")]
@@ -2295,12 +2299,24 @@ impl Qwen4Engine {
             cuda_check(unsafe { fc_stream_end_capture(self.s1.stream, &mut g_s1) }, "v8 end s1");
         }
         let vb = self.verify.as_mut().unwrap();
+        #[cfg(strix_halo)]
+        if m == 16 {
+            vb.wide_generation = strix::scratch_generations(&self.weights);
+        }
         vb.graphs_s0[m] = g_s0;
         vb.graphs_s1[m] = g_s1;
     }
 
     pub fn can_verify_m16(&self) -> bool {
         if self.verify.is_none() || self.s0.max_batch < 16 {
+            return false;
+        }
+        // The native Strix device-position M=16 kernel is a QSA path.
+        // Leave dense-only models on their usual M=2..8 verifier.
+        #[cfg(strix_halo)]
+        if self.layer_states.iter().any(|st| matches!(
+            st, LayerState::FullAttn { idx_k_cache: None, .. }
+        )) {
             return false;
         }
         #[cfg(feature = "hybrid_runtime")]
@@ -2802,6 +2818,12 @@ impl Qwen4Engine {
             std::ptr::copy_nonoverlapping(tokens.as_ptr(), self.tok_host_buf.ptr as *mut i32, m);
         }
 
+        // A larger request can replace the prefill scratch used by M=16.
+        // Run the normal eager step and recapture once after a resize.
+        #[cfg(strix_halo)]
+        if m == 16 && snapshot_and_record && all_logits_argmax {
+            self.verify.as_mut().unwrap().invalidate_stale_wide_graphs(&self.weights);
+        }
         let vb = self.verify.as_ref().expect("call enable_dflash_verify first");
 
         // Fast path A: Dual-HIP Per-Layer Captured Verify Graphs (M=2..8, ~41 launches vs ~870 eager!)
@@ -2849,12 +2871,22 @@ impl Qwen4Engine {
             }
         }
 
+        // Use the same attention reduction on the eager M=16 step as on
+        // every graph replay. Host-position M=16 selects prefill instead.
+        let wide_pos = cfg!(strix_halo) && m == 16 && snapshot_and_record
+            && all_logits_argmax && self.can_verify_m16();
+
         // === Stage 0 ===
         cuda_check(unsafe { fc_set_device(self.weights.stage0_dev) }, "df s0");
         unsafe {
             if !self.hop_ev.is_null() {
                 cuda_check(fc_event_record(self.hop_ev, self.s1.stream), "df ev rec s1->s0");
                 cuda_check(fc_stream_wait_event(self.s0.stream, self.hop_ev), "df ev wait s1->s0");
+            }
+            if wide_pos {
+                *(self.pos_host_buf.ptr as *mut i32) = pos_start;
+                *(self.pos_host_buf.ptr as *mut i32).add(1) = self.rope_delta;
+                cuda_check(fc_memcpy_h2d_async(self.s0.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s0.stream), "M=16 position 0");
             }
             cuda_check(fc_memcpy_h2d_async(self.s0.tok_ids.ptr, self.tok_host_buf.ptr, m * 4, self.s0.stream), "df h2d tok");
             if self.hp.ple_layer.is_some() {
@@ -2884,7 +2916,7 @@ impl Qwen4Engine {
             let rope_ov = if self.rope_delta != 0 { Some((pos_start - self.rope_delta, std::ptr::null())) } else { None };
             Self::run_layer_inner_rope(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                self.ple_conv_state.as_ref(), m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
+                self.ple_conv_state.as_ref(), m_i, pos_start, wide_pos, rec, skip_in, next_w, rope_ov,
                 LayerEnd::Full,
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
@@ -2908,6 +2940,9 @@ impl Qwen4Engine {
                 cuda_check(fc_stream_sync(self.s0.stream), "df sync s0");
                 cuda_check(fc_set_device(self.weights.stage1_dev), "df set s1");
                 cuda_check(fc_memcpy_h2d_async(self.s1.res_hc.ptr, self.hop_buf.ptr, hop_bytes, self.s1.stream), "df hop h2d");
+            }
+            if wide_pos {
+                cuda_check(fc_memcpy_h2d_async(self.s1.d_pos.ptr, self.pos_host_buf.ptr, 8, self.s1.stream), "M=16 position 1");
             }
         }
 
@@ -2941,7 +2976,7 @@ impl Qwen4Engine {
             let rope_ov = if self.rope_delta != 0 { Some((pos_start - self.rope_delta, std::ptr::null())) } else { None };
             Self::run_layer_inner_rope(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
-                None, m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
+                None, m_i, pos_start, wide_pos, rec, skip_in, next_w, rope_ov,
                 LayerEnd::for_prefill(il + 1 == self.hp.n_layer, compute_logit || all_logits_argmax || snapshot_and_record, m),
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
@@ -3070,7 +3105,7 @@ impl Qwen4Engine {
 
     /// Rare exact fallback: read one full FP32 row `[n_vocab]` from `vb.verify_logits`.
     pub fn read_verify_logits_row(&self, row: usize) -> Vec<f32> {
-        assert!(row < 8);
+        assert!(row < MAX_VERIFY_M);
         let vb = self.verify.as_ref().expect("call enable_dflash_verify first");
         let mut out = vec![0.0f32; self.hp.n_vocab];
         unsafe {

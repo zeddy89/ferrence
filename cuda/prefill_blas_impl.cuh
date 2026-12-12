@@ -59,12 +59,29 @@ struct FcPrefillWs {
 
 static FcPrefillWs g_pf_ws[8];
 
+#if defined(FC_STRIX_HALO)
+// The optional M=16 verifier uses the prefill kernels. Its captured
+// pointers survive between requests, but these buffers may grow. Track
+// replacements even if hipMalloc happens to recycle a virtual address.
+// The single engine thread owns both the scratch and this counter.
+static uint64_t g_pf_generation[8];
+
+extern "C" uint64_t fc_strix_pf_generation(int dev) {
+    return g_pf_generation[dev];
+}
+#endif
+
 static inline FcPrefillWs& ensure_pf_ws(int dev, size_t need_w, size_t need_x, size_t need_tmp) {
     FcPrefillWs& ws = g_pf_ws[dev];
     #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     if (!ws.blas) {
         cudaSetDevice(dev);
         fc_blas_create(&ws.blas);
+    }
+#endif
+#if defined(FC_STRIX_HALO)
+    if (need_w > ws.w_f16_cap || need_x > ws.x_f16_cap || need_tmp > ws.tmp_f32_cap) {
+        ++g_pf_generation[dev];
     }
 #endif
     if (need_w > ws.w_f16_cap) {
@@ -94,6 +111,9 @@ static inline FcPrefillWs& ensure_pf_ws(int dev, size_t need_w, size_t need_x, s
 static inline FcBlockQ8_1* ensure_pf_qx(int dev, size_t need_blks) {
     FcPrefillWs& ws = g_pf_ws[dev];
     if (need_blks > ws.qx_dense_cap) {
+#if defined(FC_STRIX_HALO)
+        ++g_pf_generation[dev];
+#endif
         cudaSetDevice(dev);
         if (ws.qx_dense) cudaFree(ws.qx_dense);
         size_t cap = need_blks < (512ULL * 256ULL) ? (512ULL * 256ULL) : need_blks;
@@ -106,6 +126,9 @@ static inline FcBlockQ8_1* ensure_pf_qx(int dev, size_t need_blks) {
 static inline FcPrefillWs& ensure_pf_moe(int dev, int M, int top_k = 8, int inter = 512, int K = 2048) {
     FcPrefillWs& ws = g_pf_ws[dev];
     if (M > ws.moe_max_m || top_k > ws.moe_max_tk || inter > ws.moe_max_inter || K > ws.moe_max_k) {
+#if defined(FC_STRIX_HALO)
+        ++g_pf_generation[dev];
+#endif
         cudaSetDevice(dev);
         int cap = M < 256 ? 256 : M;
         if (cap < ws.moe_max_m) cap = ws.moe_max_m;
@@ -1996,6 +2019,9 @@ extern "C" int fc_release_prefill_scratch(int dev) {
     (void)hipDeviceSynchronize();
 #else
     (void)cudaDeviceSynchronize();
+#endif
+#if defined(FC_STRIX_HALO)
+    ++g_pf_generation[dev];
 #endif
     if (ws.w_f16) { cudaFree(ws.w_f16); ws.w_f16 = nullptr; ws.w_f16_cap = 0; }
     if (ws.x_f16) { cudaFree(ws.x_f16); ws.x_f16 = nullptr; ws.x_f16_cap = 0; }
