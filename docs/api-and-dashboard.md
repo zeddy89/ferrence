@@ -76,6 +76,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 *(Note: For security, Ferrence decodes `data:image/...;base64,...` data URIs and rejects remote `http://`/`https://` image URLs.)*
 
 ### Switching models & live tuning
+
+On native Linux gfx1151, setting [`FERRENCE_PREFETCH_PLE=1`](cli-and-tuning.md) before launch warms the embedding table during each model load, including automatic swaps. Allow for that work when measuring time to readiness. The per-layer rollback fallback (`FERRENCE_NO_BATCHED_RECOVERY=1`) also takes effect at model load. Both settings are process environment variables and leave the API unchanged.
 ```bash
 # Hot-swap to another catalog model and block until ready
 curl -X POST http://127.0.0.1:8080/api/models/load \

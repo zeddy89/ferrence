@@ -398,7 +398,11 @@ impl Qwen4Engine {
         reverse_stages: bool,
         kv_q8: bool,
     ) -> Result<Self> {
-        let weights = ModelWeights::load(&gguf, &hp, split_layer, reverse_stages)?;
+        let load = || ModelWeights::load(&gguf, &hp, split_layer, reverse_stages);
+        #[cfg(all(strix_halo, target_os = "linux"))]
+        let weights = ple::warm_while_loading(&gguf, load)?;
+        #[cfg(not(all(strix_halo, target_os = "linux")))]
+        let weights = load()?;
         Self::new_with_weights(
             gguf, hp, weights, split_layer, max_ctx, max_batch, use_graphs, use_l2_persist, kv_q8,
             #[cfg(feature = "hybrid_runtime")]

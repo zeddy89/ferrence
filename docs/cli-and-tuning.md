@@ -55,6 +55,7 @@ This page covers the root crate. For the standalone CUDA TP2 runtime, see [NVFP4
 | `FERRENCE_HYB_TOKE_VRAM=1` | `0` | Force `token_embd.weight` into hot GPU VRAM even in overflow hybrid mode |
 | `FERRENCE_RX_ZC=1` | `0` | Use zero-copy RX reads instead of coalesced DMA burst for cold MoE results |
 | `FERRENCE_WMMA_M` | `2` (`gfx12*`) / `16` (`gfx11*`) | Minimum `M` threshold for native small-M INT8 WMMA Q8_0 dense GEMM (`99` disables) |
+| `FERRENCE_PREFETCH_PLE=1` | `0` | On native Linux gfx1151, read the mapped per-layer embedding table during model load. The OS may reclaim these pages. Allow room for the table in addition to weights and KV. This can increase startup time and reduce disk stalls on early requests. |
 | `FERRENCE_NO_BATCHED_RECOVERY=1` | `0` | Fall back to per-layer speculative rollback on native gfx1151. Useful for numerical comparisons. |
 | `FERRENCE_NO_COPY_DRAFT=1` | `0` | Disable lossless suffix/copy drafter before DFlash2 |
 | `FERRENCE_NO_ASYNC_DRAFT=1` | `0` | Disable overlapping GPU DFlash2 draft launch with SSE emission |
