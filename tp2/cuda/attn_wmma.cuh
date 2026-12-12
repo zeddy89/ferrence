@@ -96,13 +96,14 @@ static __device__ __forceinline__ void fc_q8_i8x4_to_h2x2(uint32_t w, float sc, 
     fc_q8_i8x4_to_h2x2_h2(w, __float2half2_rn(sc), h01, h23);
 }
 
-template<bool KV_Q8>
+template<bool KV_Q8, bool TREE = false>
 static __device__ __forceinline__ void fc_wmma_load_kv32(
     __half* __restrict__ s_kv,
     const void* __restrict__ kv_cache,
     const void* __restrict__ kv_spill,
     int kv_vctx,
-    int t_base, int t_limit, int kv_h, int n_head_kv, int wid, int lane
+    int t_base, int t_limit, int kv_h, int n_head_kv, int wid, int lane,
+    int tree_start, int slots
 ) {
     const __half* f16_base = (const __half*)kv_cache;
     const __half* f16_sp   = (const __half*)kv_spill;
@@ -111,10 +112,14 @@ static __device__ __forceinline__ void fc_wmma_load_kv32(
 #pragma unroll
     for (int step = 0; step < 8; ++step) {
         const int r = wid * 8 + step;
-        const int t = t_base + r;
+        const int pos = t_base + r;
         const int dst_c = fc_wmma_swizzle(r, lane);
         uint4* dst = reinterpret_cast<uint4*>(s_kv + r * 256) + dst_c;
-        if (t < t_limit) {
+        if (pos < t_limit) {
+            int t = pos;
+            if constexpr (TREE) {
+                if (pos >= tree_start) t = tree_start + ((slots >> (3 * (pos - tree_start))) & 7);
+            }
             if constexpr (!KV_Q8) {
                 const uint4* src = reinterpret_cast<const uint4*>(fc_kv_row_const(f16_base, f16_sp, kv_vctx, t, n_head_kv, kv_h, 256));
                 *dst = src[lane];
@@ -133,7 +138,7 @@ static __device__ __forceinline__ void fc_wmma_load_kv32(
     }
 }
 
-template<bool DO_CAUSAL, bool KV_Q8>
+template<bool DO_CAUSAL, bool KV_Q8, bool TREE = false>
 static __device__ __forceinline__ void fc_wmma_kv_tile_step(
     const __half* __restrict__ s_q_warp,
     __half* __restrict__ s_kv,
@@ -144,12 +149,13 @@ static __device__ __forceinline__ void fc_wmma_kv_tile_step(
     int wid, int lane, bool warp_active,
     int causal_pos_r0, int causal_pos_r1,
     float& m0, float& l0, float& m1, float& l1,
-    float o_acc[32][4]
+    float o_acc[32][4],
+    int tree_start = 0, int slots = 0
 ) {
     const int tid = lane & 3;
 
     // 1. Load K[t_base .. t_base+31] into s_kv[32][256]
-    fc_wmma_load_kv32<KV_Q8>(s_kv, k_cache, sp.k_spill, sp.vram_ctx, t_base, t_limit, kv_h, n_head_kv, wid, lane);
+    fc_wmma_load_kv32<KV_Q8, TREE>(s_kv, k_cache, sp.k_spill, sp.vram_ctx, t_base, t_limit, kv_h, n_head_kv, wid, lane, tree_start, slots);
     __syncthreads();
 
     // 2. Compute S = Q @ K^T -> 4 tiles of [16, 8] in registers: s[nt][4]
@@ -187,7 +193,7 @@ static __device__ __forceinline__ void fc_wmma_kv_tile_step(
 
     // 3. Wait for all 4 warps to finish K reads, then load V into s_kv
     __syncthreads();
-    fc_wmma_load_kv32<KV_Q8>(s_kv, v_cache, sp.v_spill, sp.vram_ctx, t_base, t_limit, kv_h, n_head_kv, wid, lane);
+    fc_wmma_load_kv32<KV_Q8, TREE>(s_kv, v_cache, sp.v_spill, sp.vram_ctx, t_base, t_limit, kv_h, n_head_kv, wid, lane, tree_start, slots);
 
     // 4. Online softmax + conditional O_acc rescale + register P pack (overlapped with V load)
     uint32_t p_a[2][4];
@@ -492,7 +498,7 @@ __global__ void k_attn_gqa_wmma_prefill_p1(
 }
 
 // ======================== 2. DECODE / VERIFY (M=4..8) TENSOR-CORE SPLIT-K FLASHDECODING ========================
-template<int TM, bool USE_DPOS, bool KV_Q8>
+template<int TM, bool USE_DPOS, bool KV_Q8, bool TREE = false>
 __launch_bounds__(128, 2)
 __global__ void k_attn_gqa_wmma_decode_p1(
     const float* __restrict__ q,
@@ -505,25 +511,54 @@ __global__ void k_attn_gqa_wmma_decode_p1(
     int n_head, int n_head_kv, FcKvSpillArg sp
 ) {
     const int kv_h     = blockIdx.x;
-    const int split_id = blockIdx.y;
+    int split_id = blockIdx.y;
     const int lane     = threadIdx.x;
     const int wid      = threadIdx.y;
 
     const int pos_start = USE_DPOS ? d_pos[0] : pos_start_imm;
     const int total_k   = pos_start + TM;
-    const int n_splits  = fc_attn_choose_decode_splits(total_k);
+    // A verification token sees the same 32-key tiles at any block width.
+    // Round-robin assignment preserves the reduction order when a tile is
+    // added, including after all available split blocks are occupied.
+    constexpr bool fixed_tiles = USE_DPOS && KV_Q8;
+    const int n_splits = fixed_tiles ? fc_verify_splits(total_k) : fc_attn_choose_decode_splits(total_k);
+    int owners = 0xff;
+    int slots = 0;
+    int limit = total_k;
+    if constexpr (TREE) {
+        // Only the last one or two 32-key tiles can contain speculative
+        // rows. Each affected split gets a block per leaf so siblings
+        // cannot perturb the key order or the softmax reduction.
+        const int first = (pos_start / 32) % FC_ATTN_NS_MAX;
+        const int last = ((total_k - 1) / 32) % FC_ATTN_NS_MAX;
+        int leaf = 0;
+        if (split_id >= FC_ATTN_NS_MAX) {
+            const int extra = split_id - FC_ATTN_NS_MAX;
+            if ((extra & 1) && first == last) return;
+            split_id = (extra & 1) ? last : first;
+            leaf = 1 + extra / 2;
+        }
+        if (split_id == first || split_id == last) {
+            const int desc = d_pos[9 + leaf];
+            if (desc == 0) return;
+            owners = desc >> 8;
+            slots = d_pos[17 + leaf];
+            limit = pos_start + __popc(desc & 0xff);
+        }
+    }
     if (split_id >= n_splits) return;
 
     const int chunk   = (total_k + n_splits - 1) / n_splits;
-    const int t_begin = split_id * chunk;
-    const int t_end   = (t_begin + chunk < total_k) ? (t_begin + chunk) : total_k;
+    const int t_begin = split_id * (fixed_tiles ? 32 : chunk);
+    const int t_end = fixed_tiles ? limit : min(t_begin + chunk, total_k);
+    const int step = fixed_tiles ? 32 * n_splits : 32;
 
     __shared__ __align__(16) __half s_q[4][16 * 256];
     __shared__ __align__(16) __half s_kv[32 * 256];
 
     constexpr int TOTAL_ROWS = TM * 8;
     const int row_base = wid * 16;
-    const bool warp_active = (row_base < TOTAL_ROWS);
+    const bool warp_active = (row_base < TOTAL_ROWS) && (owners & (3 << (2 * wid)));
     const float scale = 0.0625f;
     __half* s_q_warp = s_q[wid];
 
@@ -567,10 +602,12 @@ __global__ void k_attn_gqa_wmma_decode_p1(
     const int qr1 = row_base + gid + 8;
     const int tm0 = qr0 >> 3;
     const int tm1 = qr1 >> 3;
-    const int cpos0 = (qr0 < TOTAL_ROWS) ? (pos_start + tm0) : -1;
-    const int cpos1 = (qr1 < TOTAL_ROWS) ? (pos_start + tm1) : -1;
+    const int d0 = TREE && tm0 < TM ? __popc(d_pos[1 + tm0]) - 1 : tm0;
+    const int d1 = TREE && tm1 < TM ? __popc(d_pos[1 + tm1]) - 1 : tm1;
+    const int cpos0 = (qr0 < TOTAL_ROWS) ? (pos_start + d0) : -1;
+    const int cpos1 = (qr1 < TOTAL_ROWS) ? (pos_start + d1) : -1;
 
-    for (int t_base = t_begin; t_base < t_end; t_base += 32) {
+    for (int t_base = t_begin; t_base < t_end; t_base += step) {
         const int t_lim = (t_base + 32 < t_end) ? (t_base + 32) : t_end;
         if (t_lim <= pos_start) {
             fc_wmma_kv_tile_step<false, KV_Q8>(
@@ -578,15 +615,15 @@ __global__ void k_attn_gqa_wmma_decode_p1(
                 wid, lane, warp_active, cpos0, cpos1, m0, l0, m1, l1, o_acc
             );
         } else {
-            fc_wmma_kv_tile_step<true, KV_Q8>(
+            fc_wmma_kv_tile_step<true, KV_Q8, TREE>(
                 s_q_warp, s_kv, k_cache, v_cache, sp, t_base, t_lim, kv_h, n_head_kv,
-                wid, lane, warp_active, cpos0, cpos1, m0, l0, m1, l1, o_acc
+                wid, lane, warp_active, cpos0, cpos1, m0, l0, m1, l1, o_acc, pos_start, slots
             );
         }
     }
 
     if (warp_active) {
-        if (qr0 < TOTAL_ROWS) {
+        if (qr0 < TOTAL_ROWS && (owners & (1 << tm0))) {
             const int h0 = kv_h * 8 + (qr0 & 7);
             const size_t slot0 = ((size_t)split_id * TM + tm0) * n_head + h0;
             if (tid == 0) {
@@ -599,7 +636,7 @@ __global__ void k_attn_gqa_wmma_decode_p1(
                 *reinterpret_cast<float2*>(po0 + dt * 8 + 2 * tid) = make_float2(o_acc[dt][0], o_acc[dt][1]);
             }
         }
-        if (qr1 < TOTAL_ROWS) {
+        if (qr1 < TOTAL_ROWS && (owners & (1 << tm1))) {
             const int h1 = kv_h * 8 + (qr1 & 7);
             const size_t slot1 = ((size_t)split_id * TM + tm1) * n_head + h1;
             if (tid == 0) {

@@ -215,6 +215,7 @@ pub struct Qwen4Engine<'a> {
     graph_s1: *mut c_void,
     pub use_graphs: bool,
     pub history_tokens: Vec<i32>,
+    pub(crate) live_kv: crate::kv_snapshot::LiveKv,
     pub pos: usize,
     pub max_ctx: usize,
     pub kv_q8: bool,
@@ -397,6 +398,7 @@ impl<'a> Qwen4Engine<'a> {
             graph_s1: std::ptr::null_mut(),
             use_graphs,
             history_tokens: Vec::with_capacity(max_ctx),
+            live_kv: crate::kv_snapshot::LiveKv::default(),
             pos: 0,
             max_ctx,
             kv_q8,
@@ -520,6 +522,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub fn reset(&mut self) {
+        self.live_kv.reset();
         // Sync non-blocking s0/s1 streams so any trailing async rollback finishes before cudaMemset!
         unsafe {
             cuda_check(fc_set_device(self.weights.stage0_dev), "rst dev0");
@@ -560,7 +563,7 @@ impl<'a> Qwen4Engine<'a> {
         total
     }
 
-    pub fn snapshot_prefix(&self) -> EnginePrefixState {
+    pub fn snapshot_prefix(&mut self) -> EnginePrefixState {
         unsafe {
             cuda_check(fc_set_device(self.weights.stage0_dev), "snap dev0");
             cuda_check(fc_stream_sync(self.s0.stream), "snap sync0");
@@ -614,6 +617,7 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
         let attn_kv = crate::kv_snapshot::LiveKv::default().extend(kv_bytes, |_| attn_kv);
+        self.live_kv.remember(&attn_kv);
         EnginePrefixState { tokens, gdn_pool_s0, gdn_pool_s1, gdn_convs, ple_conv, attn_kv }
     }
 
@@ -659,6 +663,7 @@ impl<'a> Qwen4Engine<'a> {
         self.pos = st.tokens.len();
         self.history_tokens.clear();
         self.history_tokens.extend_from_slice(&st.tokens);
+        self.live_kv.restore(&st.attn_kv, restore_kv);
     }
 
 

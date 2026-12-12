@@ -3,17 +3,7 @@
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #include "../hip/hip_compat.h"
 #include "../hip/quant_common.cuh"
-#include <hipblas/hipblas.h>
-typedef hipblasHandle_t    fc_blas_handle_t;
-#define FC_BLAS_OP_N       HIPBLAS_OP_N
-#define FC_BLAS_OP_T       HIPBLAS_OP_T
-#define FC_BLAS_R_16F      HIP_R_16F
-#define FC_BLAS_R_32F      HIP_R_32F
-#define FC_BLAS_COMP_32F   HIPBLAS_COMPUTE_32F
-#define FC_BLAS_ALGO_DEF   HIPBLAS_GEMM_DEFAULT
-#define fc_blas_create     hipblasCreate
-#define fc_blas_set_stream hipblasSetStream
-#define fc_blas_gemm_ex    hipblasGemmEx
+// The root HIP kernels use native WMMA and need no BLAS handle.
 #else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -37,7 +27,9 @@ typedef cublasHandle_t     fc_blas_handle_t;
 
 // ======================== PER-DEVICE BLAS + PREFILL MoE WORKSPACE ========================
 struct FcPrefillWs {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     fc_blas_handle_t blas = nullptr;
+#endif
     __half*      w_f16 = nullptr;       size_t w_f16_cap = 0;
     __half*      x_f16 = nullptr;       size_t x_f16_cap = 0;
     float*       tmp_f32 = nullptr;     size_t tmp_f32_cap = 0;
@@ -61,7 +53,7 @@ static FcPrefillWs g_pf_ws[8];
 
 static inline FcPrefillWs& ensure_pf_ws(int dev, size_t need_w, size_t need_x, size_t need_tmp) {
     FcPrefillWs& ws = g_pf_ws[dev];
-    #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     if (!ws.blas) {
         cudaSetDevice(dev);
         fc_blas_create(&ws.blas);

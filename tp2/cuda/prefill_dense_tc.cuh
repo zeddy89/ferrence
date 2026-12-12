@@ -17,7 +17,9 @@
 struct LtPlanEntry {
     int N, M, K, lda, dt_c; // dt_c: 0=F32, 1=BF16
     cublasLtMatmulAlgo_t algo;
-    bool valid;
+    cublasLtMatmulDescOpaque_t desc;
+    cublasLtMatrixLayoutOpaque_t a, b, c;
+    uint64_t last_use = 0;  // zero means unused or failed initialization
 };
 
 static constexpr int SCALE_HASH_CAP = 2048; // power of 2, holds 1000+ dense weight tensors with <25% load
@@ -40,7 +42,7 @@ struct FcDenseTcWs {
     size_t    scale_arena_used = 0;
     ScaleHashEntry scale_tab[SCALE_HASH_CAP];
     LtPlanEntry plans[64];
-    int n_plans = 0;
+    uint64_t tick = 0;
 };
 
 static FcDenseTcWs g_dense_tc_ws[8];
@@ -65,7 +67,6 @@ static inline FcDenseTcWs& ensure_dense_tc_ws(int dev, size_t need_xq8, size_t n
         cudaMalloc(&ws.scale_arena, ws.scale_arena_cap * sizeof(float));
         ws.scale_arena_used = 0;
         for (int i = 0; i < SCALE_HASH_CAP; ++i) { ws.scale_tab[i].w_ptr = nullptr; ws.scale_tab[i].scales = nullptr; }
-        ws.n_plans = 0;
     }
     if (need_xq8 > ws.x_q8_cap) {
         cudaSetDevice(dev);
@@ -378,61 +379,48 @@ static inline int fc_lt_fp8_gemm(
     const int dt_c = out_bf16 ? 1 : 0;
     const cudaDataType_t cuda_dt_c = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
 
-    cublasLtMatmulDesc_t desc;
-    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-
-    cublasLtMatrixLayout_t lA, lB, lC;
-    cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, N, lda);
-    cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, M_pad, K);
-    cublasLtMatrixLayoutCreate(&lC, cuda_dt_c, N, M_pad, N);
-
-    const cublasLtMatmulAlgo_t* algo_ptr = nullptr;
-    for (int i = 0; i < ws.n_plans; ++i) {
-        const LtPlanEntry& e = ws.plans[i];
-        if (e.valid && e.N == N && e.M == M_pad && e.K == K && e.lda == lda && e.dt_c == dt_c) {
-            algo_ptr = &e.algo;
+    // One engine thread owns each device workspace. Cache layouts with
+    // the algorithm, and keep admitting new sizes after the first 32 pairs.
+    LtPlanEntry* plan = nullptr;
+    LtPlanEntry* victim = &ws.plans[0];
+    for (auto& p : ws.plans) {
+        if (p.last_use && p.N == N && p.M == M_pad && p.K == K && p.lda == lda && p.dt_c == dt_c) {
+            plan = &p;
             break;
         }
+        if (p.last_use < victim->last_use) victim = &p;
     }
-    cublasLtMatmulHeuristicResult_t heur;
-    if (!algo_ptr) {
-        cublasLtMatmulPreference_t pref;
-        cublasLtMatmulPreferenceCreate(&pref);
-        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws.lt_ws_bytes, sizeof(ws.lt_ws_bytes));
-        int ret = 0;
-        cublasStatus_t st_h = cublasLtMatmulAlgoGetHeuristic(ws.lt, desc, lA, lB, lC, lC, pref, 1, &heur, &ret);
-        cublasLtMatmulPreferenceDestroy(pref);
-        if (st_h != CUBLAS_STATUS_SUCCESS || ret == 0) {
-            cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB); cublasLtMatrixLayoutDestroy(lC);
-            cublasLtMatmulDescDestroy(desc);
+    if (!plan) {
+        plan = victim;
+        plan->last_use = 0;
+        cublasOperation_t opT = CUBLAS_OP_T;
+        cublasLtMatmulPreferenceOpaque_t pref;
+        // Use the caller-owned Init forms. No heap descriptors to release
+        // when the least recently used shape gets replaced.
+        if (cublasLtMatmulDescInit(&plan->desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) ||
+            cublasLtMatmulDescSetAttribute(&plan->desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) ||
+            cublasLtMatrixLayoutInit(&plan->a, CUDA_R_8F_E4M3, K, N, lda) ||
+            cublasLtMatrixLayoutInit(&plan->b, CUDA_R_8F_E4M3, K, M_pad, K) ||
+            cublasLtMatrixLayoutInit(&plan->c, cuda_dt_c, N, M_pad, N) ||
+            cublasLtMatmulPreferenceInit(&pref) ||
+            cublasLtMatmulPreferenceSetAttribute(&pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                &ws.lt_ws_bytes, sizeof(ws.lt_ws_bytes))) {
             return -10;
         }
-        if (ws.n_plans < 64) {
-            LtPlanEntry& e = ws.plans[ws.n_plans++];
-            e.N = N; e.M = M_pad; e.K = K; e.lda = lda; e.dt_c = dt_c;
-            e.algo = heur.algo;
-            e.valid = true;
-            algo_ptr = &e.algo;
-        } else {
-            algo_ptr = &heur.algo;
-        }
+        cublasLtMatmulHeuristicResult_t heur;
+        int ret = 0;
+        const auto status = cublasLtMatmulAlgoGetHeuristic(
+            ws.lt, &plan->desc, &plan->a, &plan->b, &plan->c, &plan->c, &pref, 1, &heur, &ret);
+        if (status != CUBLAS_STATUS_SUCCESS || !ret || heur.state != CUBLAS_STATUS_SUCCESS) return -10;
+        plan->N = N; plan->M = M_pad; plan->K = K; plan->lda = lda; plan->dt_c = dt_c;
+        plan->algo = heur.algo;
     }
-
+    plan->last_use = ++ws.tick;
     const float fa = 1.0f, fb = 0.0f;
-    cublasStatus_t st = cublasLtMatmul(
-        ws.lt, desc, &fa,
-        W_fp8, lA,
-        x_fp8, lB,
-        &fb,
-        out, lC, out, lC,
-        algo_ptr, ws.lt_ws, ws.lt_ws_bytes, s
+    return (int)cublasLtMatmul(
+        ws.lt, &plan->desc, &fa, W_fp8, &plan->a, x_fp8, &plan->b, &fb,
+        out, &plan->c, out, &plan->c, &plan->algo, ws.lt_ws, ws.lt_ws_bytes, s
     );
-    cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB); cublasLtMatrixLayoutDestroy(lC);
-    cublasLtMatmulDescDestroy(desc);
-    return (int)st;
 }
 
 static __global__ void k_pf_hc_down_rescale_silu_to_fp8(

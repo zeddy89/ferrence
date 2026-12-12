@@ -6,7 +6,7 @@ use crate::telemetry::{
     format_hms, ActiveRequestInfo, HybridTimingSnapshot, ModelCatalogEntry, RecentRequest,
     TelemetryHandle, HEX_COUNT,
 };
-use crate::tp_engine::RunEngine;
+use crate::runtime::{RunEngine, VerifyOutput};
 
 const WEB_HTML: &str = include_str!("../web/index.html");
 const WEB_CSS: &str = include_str!("../web/app.css");
@@ -374,11 +374,16 @@ fn build_probs_from_topk(
     if cands.len() < k {
         return None;
     }
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Keep the same deterministic tie order, but only sort the winners.
+    let order = |a: &(i32, f32), b: &(i32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if k < cands.len() {
+        cands.select_nth_unstable_by(k, order);
+        cands.truncate(k);
+    }
+    cands.sort_unstable_by(order);
     if n_vocab > TOPK_CANDIDATES && cands[k - 1].1 <= floor_val {
         return None;
     }
-    cands.truncate(k);
     Some(normalize_top_candidates(&cands, temp, top_p, min_p))
 }
 
@@ -884,6 +889,30 @@ fn apply_stop_check(raw_gen: &mut String, piece: &str, stops: &[String]) -> (Str
         }
     }
     (piece.to_string(), false)
+}
+
+// A slot is smaller than the solo context. Admit the complete requested
+// generation budget, including tokens already emitted before promotion.
+fn fits_slot(prompt: usize, output: usize, capacity: usize) -> bool {
+    prompt.checked_add(output.max(1)).is_some_and(|n| n <= capacity)
+}
+
+impl QueuedJob {
+    fn fits_slot(&self, capacity: usize) -> bool {
+        fits_slot(self.prompt_ids.len(), self.req.max_tokens, capacity)
+    }
+}
+
+fn should_promote(slot: &ActiveSlot, queue: &VecDeque<QueuedJob>, capacity: usize) -> bool {
+    let Some(next) = queue.front() else { return false; };
+    let finish_short_utility = slot.prompt_len <= 1024
+        && slot.req.tool_schemas.is_empty()
+        && slot.gen_count < 192
+        && queue.len() == 1
+        && next.prompt_ids.len() >= 2048;
+    !finish_short_utility
+        && fits_slot(slot.prompt_len, slot.req.max_tokens, capacity)
+        && next.fits_slot(capacity)
 }
 
 fn find_free_slot(active: &[ActiveSlot], max_slots: usize) -> Option<usize> {
@@ -1518,9 +1547,7 @@ fn run_multi_slot_loop(
         drain_incoming(job_rx, tok, eng.max_ctx(), queue);
 
         while active.len() < max_slots {
-            let can_admit = queue
-                .front()
-                .map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap);
+            let can_admit = queue.front().is_some_and(|q| q.fits_slot(slot_ctx_cap));
             if !can_admit {
                 break;
             }
@@ -1798,7 +1825,7 @@ pub fn serve(
     let mode_str = if eng.is_tp2() {
         "TP=2 NVFP4".to_string()
     } else {
-        "CUDA".to_string()
+        crate::ffi::BACKEND.to_string()
     };
     let primary_id = served_models
         .first()
@@ -1914,7 +1941,7 @@ pub fn serve(
         if max_slots > 1
             && !is_tiny_util_pair
             && queue.len() >= 2
-            && queue.front().map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap)
+            && queue.iter().take(2).all(|q| q.fits_slot(slot_ctx_cap))
         {
             run_multi_slot_loop(
                 eng,
@@ -2179,17 +2206,7 @@ pub fn serve(
 
             while alive && slot.gen_count < slot.req.max_tokens && eng.pos() + 8 <= eng.max_ctx() {
                 drain_incoming(&job_rx, tok, eng.max_ctx(), &mut queue);
-                let defer_for_tiny_util = slot.prompt_len <= 1024
-                    && slot.req.tool_schemas.is_empty()
-                    && slot.gen_count < 192
-                    && queue.len() == 1
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() >= 2048);
-                if max_slots > 1
-                    && !defer_for_tiny_util
-                    && !queue.is_empty()
-                    && eng.pos() + 256 < slot_ctx_cap
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap)
-                {
+                if max_slots > 1 && should_promote(&slot, &queue, slot_ctx_cap) {
                     eng.sync_slot0_from_single();
                     slot.mode_tag = " Batch";
                     promoted = true;
@@ -2199,6 +2216,7 @@ pub fn serve(
                 let pos0 = eng.pos();
                 let rem = slot.req.max_tokens - slot.gen_count;
                 let t_round = Instant::now();
+                let mut tree = None;
                 let (drafts, m_use, draft_q, is_copy, draft_ms) = if let Some((sd, n_avail)) = suffix.lookup(sfx_min) {
                     let mu = (n_avail + 1).min(rem.max(1)).clamp(2, 8);
                     (sd, mu, None, true, 0.0)
@@ -2219,15 +2237,22 @@ pub fn serve(
                             s1_stream,
                         )
                     };
+                    if let Some(scores) = dflash.as_deref().unwrap().tree_scores() {
+                        // This decision is independent of the random draws in db.ids.
+                        tree = crate::draft_tree::plan(
+                            slot.pending_tok, &db.q_ids, scores, &slot.gen_counts,
+                            slot.req.penalties.presence * 0.6, rem,
+                        );
+                    }
                     let dr_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
-                    let mu = crate::dflash::choose_verify_m_sampled(
+                    let mu = tree.as_ref().map(|t| t.len).unwrap_or_else(|| crate::dflash::choose_verify_m_sampled(
                         verify_m,
                         adapt_gamma,
                         &db.confs,
                         rem,
                         eng.is_tp2_nvfp4(),
                         db.sampled,
-                    );
+                    ));
                     let q_opt = if db.sampled { Some((db.q_ids, db.q_probs)) } else { None };
                     (db.ids, mu, q_opt, false, dr_ms)
                 };
@@ -2236,32 +2261,21 @@ pub fn serve(
                 block[0] = slot.pending_tok;
                 block[1..8].copy_from_slice(&drafts);
                 let t_ver = Instant::now();
-                let target_next = match eng.forward_dflash_step(&block[..m_use], true, true) {
+                let result = match eng.verify_draft(&block[..m_use], tree.as_ref(), slot.need_logits) {
                     Ok(v) => v,
                     Err(_) => break,
                 };
                 let verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
-                let mut emitted: Vec<i32> = if slot.need_logits {
-                    let (vals, ids) = eng.extract_verify_topk(m_use);
-                    let n_vocab = eng.hp().n_vocab;
-                    let get_row_probs = |row: usize, emitted_in_round: &[i32]| {
-                        let off = row * TOPK_CANDIDATES;
-                        build_probs_from_topk(
-                            &vals[off..off + TOPK_CANDIDATES],
-                            &ids[off..off + TOPK_CANDIDATES],
-                            n_vocab,
-                            slot.req.temp,
-                            slot.req.top_k,
-                            slot.req.top_p,
-                            slot.req.min_p,
-                            slot.req.penalties,
-                            &slot.gen_counts,
-                            emitted_in_round,
-                        )
-                        .unwrap_or_else(|| {
-                            let full = eng.read_verify_logits_row(row);
-                            build_probs_from_full_logits(
-                                &full,
+                let mut visited = [0; 8];
+                let mut emitted = match result {
+                    VerifyOutput::Candidates(vals, ids) => {
+                        let n_vocab = eng.hp().n_vocab;
+                        let get_row_probs = |row: usize, emitted_in_round: &[i32]| {
+                            let off = row * TOPK_CANDIDATES;
+                            build_probs_from_topk(
+                                &vals[off..off + TOPK_CANDIDATES],
+                                &ids[off..off + TOPK_CANDIDATES],
+                                n_vocab,
                                 slot.req.temp,
                                 slot.req.top_k,
                                 slot.req.top_p,
@@ -2270,23 +2284,49 @@ pub fn serve(
                                 &slot.gen_counts,
                                 emitted_in_round,
                             )
-                        })
-                    };
-                    if let Some((ref q_ids, ref q_probs)) = draft_q {
-                        spec_verify_sample_pq(m_use, &drafts, q_ids, q_probs, &mut slot.rng_state, get_row_probs)
-                    } else {
-                        spec_verify_sample_with_provider(m_use, &drafts, &mut slot.rng_state, get_row_probs)
-                    }
-                } else {
-                    let mut n_match = 0usize;
-                    for i in 0..(m_use - 1) {
-                        if target_next[i] == drafts[i] {
-                            n_match += 1;
+                            .unwrap_or_else(|| {
+                                let full = eng.read_verify_logits_row(row);
+                                build_probs_from_full_logits(
+                                    &full,
+                                    slot.req.temp,
+                                    slot.req.top_k,
+                                    slot.req.top_p,
+                                    slot.req.min_p,
+                                    slot.req.penalties,
+                                    &slot.gen_counts,
+                                    emitted_in_round,
+                                )
+                            })
+                        };
+                        if let Some(t) = &tree {
+                            let (tokens, path) = t.verify(|row, prefix| {
+                                sample_from_probs(&get_row_probs(row, prefix), &mut slot.rng_state)
+                            });
+                            visited = path;
+                            tokens
+                        } else if let Some((ref q_ids, ref q_probs)) = draft_q {
+                            spec_verify_sample_pq(m_use, &drafts, q_ids, q_probs, &mut slot.rng_state, get_row_probs)
                         } else {
-                            break;
+                            spec_verify_sample_with_provider(m_use, &drafts, &mut slot.rng_state, get_row_probs)
                         }
                     }
-                    target_next[..n_match + 1].to_vec()
+                    VerifyOutput::Greedy(target_next) => {
+                        if let Some(t) = &tree {
+                            let (tokens, path) = t.verify(|row, _| target_next[row]);
+                            visited = path;
+                            tokens
+                        } else {
+                            let mut n_match = 0usize;
+                            for i in 0..(m_use - 1) {
+                                if target_next[i] == drafts[i] {
+                                    n_match += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            target_next[..n_match + 1].to_vec()
+                        }
+                    }
                 };
                 let max_rem = slot.req.max_tokens.saturating_sub(slot.gen_count);
                 if max_rem > 0 && emitted.len() > max_rem {
@@ -2307,7 +2347,7 @@ pub fn serve(
                 slot.df_rounds += 1;
                 slot.df_commits += n_commit;
                 if is_copy { slot.copy_hits += 1; }
-                eng.rollback_verify(m_use, n_commit);
+                eng.commit_verified(tree.as_ref(), &visited[..n_commit], m_use);
                 {
                     let df = dflash.as_deref_mut().unwrap();
                     df.inject_context(eng.target_features_ptr(), n_commit, pos0, s1_stream);
@@ -2365,17 +2405,7 @@ pub fn serve(
             let mut ema_dec_tps: f64 = 0.0;
             while alive && slot.gen_count < slot.req.max_tokens && eng.pos() + 1 < eng.max_ctx() {
                 drain_incoming(&job_rx, tok, eng.max_ctx(), &mut queue);
-                let defer_for_tiny_util = slot.prompt_len <= 1024
-                    && slot.req.tool_schemas.is_empty()
-                    && slot.gen_count < 192
-                    && queue.len() == 1
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() >= 2048);
-                if max_slots > 1
-                    && !defer_for_tiny_util
-                    && !queue.is_empty()
-                    && eng.pos() + 256 < slot_ctx_cap
-                    && queue.front().map_or(false, |q| q.prompt_ids.len() + 64 < slot_ctx_cap)
-                {
+                if max_slots > 1 && should_promote(&slot, &queue, slot_ctx_cap) {
                     eng.sync_slot0_from_single();
                     slot.mode_tag = " Batch";
                     promoted = true;
@@ -2461,6 +2491,16 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batching_reserves_the_entire_output() {
+        assert!(!fits_slot(32_000, 2048, 32_768));
+        assert!(fits_slot(32_000, 768, 32_768));
+        assert!(!fits_slot(32_000, 769, 32_768));
+        assert!(fits_slot(32_767, 1, 32_768));
+        assert!(!fits_slot(32_768, 0, 32_768));
+        assert!(!fits_slot(64, usize::MAX, 32_768));
+    }
 
     #[test]
     fn test_leviathan_speculative_sampling_exact_distribution() {

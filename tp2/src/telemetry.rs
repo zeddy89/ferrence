@@ -782,7 +782,7 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                     let util_pct: f64 = cols[6].parse().unwrap_or(0.0);
                     let gen = cols[7];
                     let width = cols[8];
-                    let driver = format!("NVIDIA {} · CUDA 13.5", cols[9]);
+                    let driver = format!("NVIDIA {}", cols[9]);
                     let link = if gen == "4" && width == "4" {
                         "TB5 · Gen4 x4".into()
                     } else {
@@ -876,7 +876,7 @@ fn sample_hardware(hyb: &HybridTimingSnapshot, mode: &str, cpu_pct_opt: Option<f
                 }
             }
 
-            let is_apu = pci_id == "0x1586" || (vram_t > 0 && vram_t <= 8 * 1024 * 1024 * 1024 && gtt_t >= 32 * 1024 * 1024 * 1024);
+            let is_apu = matches!(pci_id.as_str(), "0x1586" | "0x164e") || (vram_t > 0 && vram_t <= 8 * 1024 * 1024 * 1024 && gtt_t >= 32 * 1024 * 1024 * 1024);
             let (name, short_name, arch, link, default_cap) = match pci_id.as_str() {
                 "0x1586" => ("Radeon 8060S (gfx1151)".into(), "8060S".into(), "RDNA 3.5", "Unified LPDDR5X · 233 GB/s".into(), 120.0),
                 "0x7551" => ("Radeon AI PRO R9700 (gfx1201)".into(), "R9700".into(), "RDNA 4", "GDDR6 · 576 GB/s".into(), 300.0),

@@ -6,6 +6,7 @@ import json
 import time
 from urllib.request import Request, urlopen
 
+from dflash_prompts import CODING, CONVERSATION, PROSE
 
 FIELDS = ("name", "city", "state", "country", "email", "phone", "team", "role", "office")
 SOURCE = "".join(
@@ -82,12 +83,60 @@ CHAT = {
     "draft": "Draft a friendly email inviting new members to a community garden and explaining the weekly chores.",
     "format": "Return a JSON array of ten imaginary planets, each with a name, climate, moon count and short description.",
 }
+
+
+def ledger(size):
+    return "".join(
+        f"Row {i}: apples {i*47 % 200}, oranges {i*31 % 300}, pears {i*7 % 70}.\n"
+        for i in range(size)
+    )
+
+
+# These have distinct prefixes. Record the cache hit length even on a fresh
+# run, since repeated requests can reuse most of their input.
+LONG = {
+    "inventory": (
+        "Inventory report 0.\n" + ledger(720)
+        + "\nWrite an analysis of the inventory and a Python validation script.\n\n"
+    ),
+    "audit": (
+        "Weekly produce audit.\n" + ledger(2048)
+        + "\nWrite SQL for finding anomalous values in this table and explain how "
+          "you would detect data entry mistakes.\n\n```sql\n"
+    ),
+    "retrieve": (
+        "Read this inventory.\n" + ledger(162)
+        + "The warehouse tracking code is LARK-87345.\n" + ledger(1440)
+        + "\nStart with the warehouse tracking code. Then explain in detail how "
+          "to prevent duplicate records when importing this data.\n\nThe tracking code is "
+    ),
+}
 SUITES = {
     "main": (CASES, (0.0, 0.6)),
     "holdout": (HOLDOUT, (0.0, 0.6)),
     "greedy": ({**CASES, **HOLDOUT}, (0.0,)),
     "chat": (CHAT, (0.7,)),
+    "chat_no_pp": (CHAT, (0.7,)),
+    "chat_greedy": (CHAT, (0.0,)),
+    "chat_standard": (CHAT, (0.6,)),
+    "long": (LONG, (0.0, 0.6)),
+    "prose": (PROSE, (0.0, 0.6)),
+    "unseen": ({**CODING, **CONVERSATION}, (0.7,)),
 }
+
+
+def check_branches(text):
+    try:
+        items = json.loads(text)
+        return (
+            isinstance(items, list)
+            and len(items) == 5
+            and len({r["city"] for r in items}) == 5
+            and all(set(r) == {"id", "city", "open"} and type(r["open"]) is bool
+                    and type(r["id"]) is int and r["id"] == i + 1 for i, r in enumerate(items))
+        )
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def repeat_8gram(text):
@@ -117,13 +166,14 @@ def measure(args, case, prompt, temp, rep, tokens, expected):
 
     payload = dict(model="Qwen4-35B-A3B-NVFP4", prompt=prompt, temperature=temp,
                    top_k=20, top_p=0.95, max_tokens=tokens, stream=False)
-    if args.suite == "chat" and case != "warmup":
+    if (args.suite.startswith("chat") or args.suite == "unseen") and case != "warmup":
         # Match render_qwen4_chat with thinking disabled using the same completions endpoint.
         payload["prompt"] = (
             "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
             f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>"
         )
-        payload.update(top_p=0.80, presence_penalty=1.5)
+        payload.update(top_p=0.95 if args.suite == "chat_standard" else 0.80,
+                       presence_penalty=1.5 if args.suite in ("chat", "unseen") else 0.0)
     start = time.perf_counter()
     response = call(args.url + "/v1/completions", payload)
     wall = time.perf_counter() - start
@@ -137,6 +187,9 @@ def measure(args, case, prompt, temp, rep, tokens, expected):
     usage, timing = response["usage"], response["timings"]
     row = dict(
         case=case, rep=rep, label=args.label, temp=temp,
+        top_p=payload["top_p"], top_k=payload["top_k"], presence=payload.get("presence_penalty", 0.0),
+        max_tokens=tokens, prompt_ms=timing["prompt_ms"],
+        prompt_hash=hashlib.sha256(payload["prompt"].encode()).hexdigest(),
         decode=timing["predicted_per_second"], wall_s=wall,
         prompt=usage["prompt_tokens"], cached=timing["cached_tokens"],
         output=usage["completion_tokens"], finish=choice["finish_reason"],
@@ -149,6 +202,16 @@ def measure(args, case, prompt, temp, rep, tokens, expected):
     )
     if "copy_commits" in new:
         row["copy_commits"] = new["copy_commits"] - old["copy_commits"]
+    if case == "retrieve":
+        row["retrieved"] = "LARK-87345" in choice["text"][:64]
+    if args.suite == "unseen" and rep:
+        text = choice["text"]
+        row["group"] = "coding" if case in CODING else "chat"
+        row["valid_text"] = bool(text.strip()) and "\ufffd" not in text
+        if case == "jsoncheck":
+            row["correct"] = check_branches(text)
+        elif case == "numbers":
+            row["correct"] = text.lstrip("#* \n").startswith("980")
     return row, served + 1
 
 

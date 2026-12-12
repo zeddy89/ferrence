@@ -341,6 +341,7 @@ __global__ void k_topk16_stage1(
     const float* __restrict__ logits,
     int32_t* __restrict__ part_ids, // [M, 32, 16]
     float* __restrict__ part_vals,  // [M, 32, 16]
+    const int32_t* __restrict__ vocab_remap,
     int n_vocab
 ) {
     const int blk = blockIdx.x; // 0..31
@@ -395,7 +396,7 @@ __global__ void k_topk16_stage1(
             if (lane == 0) {
                 s_win_i = wi;
                 s_picked[k] = wi;
-                part_ids[((size_t)row * 32 + blk) * 16 + k] = wi;
+                part_ids[((size_t)row * 32 + blk) * 16 + k] = (vocab_remap && wi >= 0) ? vocab_remap[wi] : wi;
                 part_vals[((size_t)row * 32 + blk) * 16 + k] = wv;
             }
         }
@@ -714,60 +715,8 @@ __global__ void k_dflash_gqa_attn_128_dmeta(
     }
 }
 
-__global__ void k_dflash2_selector_walk_dmeta(
-    const uint8_t* __restrict__ sel_prev_q8,
-    const uint8_t* __restrict__ sel_next_q8,
-    const float* __restrict__ gate,
-    const int32_t* __restrict__ cand_ids,
-    const float* __restrict__ cand_vals,
-    const int32_t* __restrict__ d_meta,
-    int32_t* __restrict__ draft_out,
-    int n_draft, int top_k, int rank
-) {
-    const int k = threadIdx.y;
-    const int lane = threadIdx.x;
-    const size_t rb = (size_t)(rank / 32) * 34;
-    __shared__ float s_prev_row[256];
-    __shared__ float s_scores[16];
-    __shared__ int32_t s_prev;
-    if (k == 0 && lane == 0) s_prev = d_meta[2];
-    __syncthreads();
-    for (int step = 0; step < n_draft; ++step) {
-        const uint8_t* prow = sel_prev_q8 + (size_t)s_prev * rb;
-        const float* g_row = gate + (size_t)step * rank;
-        if (k < 8) {
-            const uint8_t* blk = prow + k * 34;
-            const float sc = fc_load_f16_unaligned(blk);
-            s_prev_row[k * 32 + lane] = sc * (float)((int8_t)blk[2 + lane]) * g_row[k * 32 + lane];
-        }
-        __syncthreads();
-        if (k < top_k) {
-            const int32_t cid = cand_ids[step * top_k + k];
-            const uint8_t* nrow = sel_next_q8 + (size_t)cid * rb;
-            float acc = 0.0f;
-            for (int b = 0; b < 8; ++b) {
-                const uint8_t* blk = nrow + b * 34;
-                const float sc = fc_load_f16_unaligned(blk);
-                acc += sc * (float)((int8_t)blk[2 + lane]) * s_prev_row[b * 32 + lane];
-            }
-            const float dot = fc_warp_sum(acc);
-            if (lane == 0) s_scores[k] = cand_vals[step * top_k + k] + dot;
-        }
-        __syncthreads();
-        if (k == 0 && lane == 0) {
-            int best_k = 0; float best_s = s_scores[0];
-            for (int j = 1; j < top_k; ++j) if (s_scores[j] > best_s) { best_s = s_scores[j]; best_k = j; }
-            const int32_t chosen = cand_ids[step * top_k + best_k];
-            float denom = 0.0f;
-            for (int j = 0; j < top_k; ++j) denom += expf(s_scores[j] - best_s);
-            draft_out[step] = chosen;
-            ((float*)draft_out)[n_draft + step] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-            s_prev = chosen;
-        }
-        __syncthreads();
-    }
-}
-
+#include "../common/dflash_sampling.cuh"
+#include "../common/dflash_selector.cuh"
 
 // HIP_V5B: Fused RMSNorm + Q8_1 quant (register-cached r[8] for D=2048!)
 __global__ void k_rms_norm_q8_1_f32(
@@ -1073,7 +1022,7 @@ int fc_dflash2_select_draft(
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     dim3 g1(32, n_draft);
-    k_topk16_stage1<<<g1, 256, 0, s>>>(logits_draft, part_ids, part_vals, n_vocab);
+    k_topk16_stage1<<<g1, 256, 0, s>>>(logits_draft, part_ids, part_vals, nullptr, n_vocab);
     k_topk16_stage2<<<n_draft, 256, 0, s>>>(part_ids, part_vals, cand_ids, cand_vals);
     dim3 block_w(32, 16);
     k_dflash2_selector_walk<<<1, block_w, 0, s>>>(
@@ -1135,7 +1084,7 @@ int fc_dflash2_select_draft_dmeta(
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     dim3 g1(32, n_draft);
-    k_topk16_stage1<<<g1, 256, 0, s>>>(logits_draft, part_ids, part_vals, n_vocab);
+    k_topk16_stage1<<<g1, 256, 0, s>>>(logits_draft, part_ids, part_vals, nullptr, n_vocab);
     k_topk16_stage2<<<n_draft, 256, 0, s>>>(part_ids, part_vals, cand_ids, cand_vals);
     dim3 block_w(32, 16);
     k_dflash2_selector_walk_dmeta<<<1, block_w, 0, s>>>(
