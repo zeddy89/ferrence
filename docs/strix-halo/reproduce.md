@@ -267,6 +267,41 @@ STRIX_MODEL="$Q5" STRIX_TRACE="$out/new-graphs.ref" run_test eag1 strix_replay::
 cmp "$out/new-graphs.ref" "$out/Q5-perf.ref"
 ```
 
+### Autoregressive decoding
+
+Leave DFlash2 off. Run both orders. `ar1` was timed on the `perf` source with the joined decode graph in `de34bd0`. That revision also includes the eager drafter change, which is inactive here. Its graph path uses the existing full-row readback helper when a caller requests logits.
+
+```bash
+build_variant ar1 de34bd0
+for name in arjoined arjoined-b
+do
+    pair=(perf ar1)
+    if [[ $name == arjoined-b ]]; then pair=(ar1 perf); fi
+    python3 scripts/bench_strix.py --model "$Q5" --cases code,chat,edit,long \
+        --tokens 256 --rows 720 --prime-ple --reps 1 \
+        --output "$out/$name.jsonl" --replies "$out/$name-replies.jsonl" \
+        "$out/${pair[0]}" "$out/${pair[1]}"
+done
+python3 scripts/compare_strix.py --baseline perf --check-replies --details \
+    "$out/arjoined.jsonl" "$out/arjoined-b.jsonl"
+for build in perf ar1
+do
+    src="$out/$build.src/src"
+    mkdir -p "$src/engine"
+    cp scripts/strix_decode.rs "$src/engine/"
+    printf '\n#[cfg(test)]\nmod strix_decode;\n' >> "$src/engine.rs"
+    for logits in 0 1
+    do
+        STRIX_MODEL="$Q5" STRIX_AR_LOGITS=$logits STRIX_TRACE="$out/$build-$logits.ar" \
+            run_test "$build" engine::strix_decode::decode_rows
+        cmp "$out/perf-0.ar" "$out/$build-$logits.ar"
+    done
+done
+FERRENCE_KV_VRAM_CTX=4096 STRIX_MODEL="$Q5" STRIX_AR_LOGITS=1 STRIX_TRACE="$out/spill.ar" \
+    run_test ar1 engine::strix_decode::decode_rows
+cmp "$out/perf-0.ar" "$out/spill.ar"
+```
+
 ### Replaying the adaptive decisions
 
 For a comparison at identical decode work, record one sequence on the candidate and replay it on both builds. This test uses actual drafter and target inference and the fixed timing table to choose M. It uses the same five workloads in every pass, with a 384-token limit and no prompt copying. The second pass checks that the ordered control reproduces the candidate's target and draft predictions. The last four passes measure performance in both orders. Use the numerical control builds and `run_test` above.
@@ -405,6 +440,31 @@ do
     python3 scripts/compare_strix_scores.py --replay "$out/$quant-perf.ref" "$out/$quant-a.ref"
     python3 scripts/compare_strix_scores.py --replay "$out/$quant-perf.ref" "$out/$quant-b.ref"
 done
+```
+
+### Isolating prefill
+
+For a second ordered comparison start with `testbase`. Bring in only the native build switch and prefill files from `0d12f5b` plus the routing workspace synchronization from `ec1ef1d`. This keeps the original drafter, ring, verifier, recovery, attention and dispatch code. As in the self-comparison, record all prefill taps.
+
+```bash
+dest="$out/strict.src"
+mkdir "$dest"
+git archive 3f36fa9 | tar -xf - -C "$dest"
+git archive 0d12f5b build.rs cuda/prefill_blas_impl.cuh hip/prefill_strix.cuh hip/prefill_wmma.cuh |
+    tar -xf - -C "$dest"
+git diff -U2 ec1ef1d^ ec1ef1d -- cuda/prefill_blas_impl.cuh |
+    (cd "$dest" && patch -p1 -F0)
+cp "$out/testbase.src/src/strix_replay.rs" "$dest/src/"
+printf '\n#[cfg(test)]\nmod strix_replay;\n' >> "$dest/src/main.rs"
+for quant in Q4 Q5 Q8
+do
+    STRIX_MODEL="${!quant}" STRIX_FULL_TAPS=1 STRIX_TRACE="$out/$quant-strict.ref" \
+        run_test strict strix_replay::replay_logits
+    cmp "$out/$quant-perf.ref" "$out/$quant-strict.ref"
+done
+STRIX_MODEL="$Q5" STRIX_FULL_TAPS=1 STRIX_LONG_REPLAY=1 STRIX_TRACE="$out/long-strict.ref" \
+    run_test strict strix_replay::replay_logits
+cmp "$out/long-perf.ref" "$out/long-strict.ref"
 ```
 
 ### Prompt batch size
@@ -554,5 +614,29 @@ For a synthetic hybrid test on the APU alone, keep only the 8060S visible and co
     cd "$out/matrix"
     export HIP_HOT_ARCH=gfx1151 HIP_COLD_ARCH=gfx1151 HIP_ARCH=gfx1151
     cargo test --locked --release --no-default-features --features hip-hybrid -- --test-threads=1
+)
+```
+
+For the physical R9700 and 8060S check, use both devices only if idle and with enough memory available. The synthetic tests normally hardcode the hot GPU at zero, which is the integrated GPU on this host. The following changes the two rebalance fixtures in a disposable archive to use the production device selector. It also checks the placements before allocating the test data.
+
+```bash
+mkdir "$out/dual"
+git archive 4d61b66 | tar -xf - -C "$out/dual"
+(
+    cd "$out/dual"
+    export ROCR_VISIBLE_DEVICES=0,1 HIP_HOT_ARCH=gfx1201 HIP_COLD_ARCH=gfx1151
+    unset HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES FERRENCE_HOT_GPU FERRENCE_COLD_GPU
+    python3 - <<'PY'
+from pathlib import Path
+p=Path("src/hybrid.rs")
+s=p.read_text()
+assert s.count("let cuda_dev: c_int = 0;")>=2
+s=s.replace("let cuda_dev: c_int = 0;",'''let (cuda_dev, cold, hot_name, cold_name) = super::select_hybrid_devices().unwrap();
+        assert_ne!(cuda_dev, cold);
+        assert!(cold_name.contains("8060S") && hot_name.contains("9700"));''',2)
+p.write_text(s)
+PY
+    cargo test --locked --release --no-default-features --features hip-hybrid -- \
+        hybrid::tests::test_rebalance_ --test-threads=1 --nocapture
 )
 ```

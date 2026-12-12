@@ -83,6 +83,10 @@ For every round with at least eight generated tokens left on its actual trajecto
 
 On this tape, verifying every proposal could recover just 261 additional tokens across 4,968 starts, before paying for larger batches. Of 2,093 first misses absent from the candidate set, 1,885 were **inside** the shortlist. Extending the shortlist alone would still leave those tokens competing for a top-16 slot. Improving prediction and ranking early in a round looks more promising. Changing a decision in live serving can move the next starting point and change the text. These counts use hindsight and cannot predict a live speedup.
 
+### Indexing prompt copies on the host
+
+I also tried backward links between matching bigrams and a flat hash table with an explicit collision chain. On the CPU, all three versions produced identical proposals over 2,048 updates for each of four token patterns at three lengths. At 1,034,617 tokens of repeated reference text, the original index took 24.2 ms to construct and 5.3 ms to drop. Backward links cut these to 14.9 and 0.4 ms, and the flat table to 8.8 and 0.3 ms. Looking up a proposal every three tokens took 0.66, 1.13 and 0.95 ms in total, respectively. Uniform pseudo-random tokens exaggerated the allocation cost (126 ms to construct the original index). These were standalone CPU tests. Against a 968-second million-token request, neither alternative justified changing the lookup code.
+
 ## Unified memory and runtime
 
 Cold PLE tests used the same executable, static timing table and fresh XFS reflinks of the two GGUF shards for each process. Each run included one warm-up, Python, dialogue and a 9,100-token request with a 384-token output limit. All 12 paired output hashes and verification histograms matched including warm-ups. Each quant had one pair, with prefetch first for Q4 and second for Q5 and Q8.

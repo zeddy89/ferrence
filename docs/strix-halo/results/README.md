@@ -239,6 +239,20 @@ At `d293e94`, eager drafting used a different kernel sequence from the captured 
 
 The [matched Q5 HTTP run](eagnew.jsonl) kept graphs off for both revisions. Decode rose from 89.50 to 90.79 tok/s (+1.4%) and elapsed time fell from 23.23 to 23.11 seconds. Three of four responses matched the previous eager path. The conversation changed from 137 to 132 rounds. The edit reached the 256-token cap before completing on both sides. All four new replies, stop reasons, lengths, width histograms, commits and copy counts matched the separate graph-enabled Q8 KV controls on their uncached requests. This is primarily a consistency fix. One four-prompt sample cannot establish a general speedup.
 
+### Autoregressive decoding
+
+[Forward](arjoined.jsonl) and [reverse](arjoined-b.jsonl) Q5 runs compared the original two-graph path in `perf` with a single capture on the second stream. Both used greedy decoding, no drafter, warmed PLE pages and a 256-token cap. The joined capture avoids the extra launch, activation copy and a position upload. It still waits for work on the first stream. A split across devices keeps the original transfers.
+
+| Request | Previous tok/s | Joined tok/s |
+|---|---:|---:|
+| Python | 54.26 | 55.50 |
+| Chat | 54.14 | 55.38 |
+| Edit | 54.09 | 55.33 |
+| Long, 17,129 tokens | 53.34 | 54.57 |
+| Pooled | 53.95 | 55.19 |
+
+All eight requests decoded faster and matched exactly. Wall time fell from 61.52 to 60.70 seconds. Neither build completed the edit at this cap. A [separate test](../reproduce.md#autoregressive-decoding) checked 36 consecutive predictions after prompts of 6, 57, 513, 2,037, 4,081 and 8,552 tokens. For each prediction we saved the winning ID and all 248,320 FP32 logits. The two-graph path, the prior eager readback path and the joined graph with and without readback all gave SHA-256 `b95a8392bef0da09fe15f900fb04c0081c27c8d358df80139708fb5103daf5d1`. The same hash held after forcing KV spill at position 4,096. The DFlash2 Q5 replay remained byte-identical across 498 rows.
+
 ### Isolating the long QSA tile change
 
 The [506,597-token Q5 comparison](cap40long.jsonl) starts at `b997c63` with all production changes except the new score tile sizes in `d293e94`. It uses batch 1,536, capacity 524,288, static timings, automatic width and the default spill threshold of 262,144. [Commands](../reproduce.md#additional-controls).

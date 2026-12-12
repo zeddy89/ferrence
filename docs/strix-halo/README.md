@@ -92,6 +92,8 @@ AMD lists [the Radeon 8060S as RDNA 3.5 with 32 MiB of Infinity Cache and 2 MiB 
 
 A [follow-up for `--no-graphs`](results/README.md#matching-dflash2-with-graphs-disabled) puts the drafter on the same fused kernels as graph capture. All three eager replays now match the original graph-enabled traces, including the draft confidences. The four-request Q5 check gained 1.4% versus the previous eager implementation.
 
+For [decoding without a drafter](results/README.md#autoregressive-decoding), a single HIP graph now covers both stages on this APU. It also supports callers that need the full logits. Q5 gained 2.3% across eight matched requests.
+
 ## Single-user settings
 
 For mixed requests, start with the Q5 configuration below. It uses the same generation settings as the primary measurements. Set `Q5` to the first Q5_K_M shard and `DRAFT` to the [Q8_0 drafter](results/models.sha256). Adjust the GPU index if necessary. The probe should show only the 8060S.
@@ -131,6 +133,8 @@ All five release builds and test binaries linked on the same Linux host. These a
 | Dual HIP, gfx1201 + gfx1151 | 17 CPU tests and one hybrid placement test passed. The dependency check found HIP and no CUDA runtime. |
 | Dual HIP, gfx1151 for both stages | All 30 tests passed on the 8060S, including synthetic expert, routing, rebalance and DMA checks. This setup cannot measure inter-device transfers. |
 | HIP, gfx1151 and gfx1201 in one binary | 17 CPU tests passed. The probe found the 8060S. The Strix specializations stay off in this build. |
+
+In a [separate dual-device check](reproduce.md#other-backends), the R9700 handled hot experts and the 8060S handled cold experts. Three synthetic rebalance tests passed. They covered routing and weight movement at 256 and 512 experts, plus verification and prefill after swapping experts. Only the test fixtures changed to select the two physical devices. We did not benchmark hybrid serving.
 
 A Q5 two-client smoke test added a request during decode and repeated the experiment with the 64- and 160-token limits swapped. Admission to the shared path was checked in the server log. With fixed width four and prompt copying disabled, the two concurrent pairs and their eight solo controls matched across builds. One of the four concurrent responses differed from its solo equivalent on both builds. All solo responses returned to their earlier hashes after each pair.
 

@@ -103,4 +103,6 @@ Restoring a fixed addition order and synchronizing the workspace clears made it 
 | Spill Q5 | 756 | `58c519812c7ad3ee2e0f0276dabb13607997498aeb5edf0a225d2872cc7867a6` |
 | Wide Q5 | 768 | `d3541c030f293ec3b0177398f9ec53074adf3ea4295f5eacd12101db7191dbef` |
 
+A [second control](reproduce.md#isolating-prefill) kept the original drafter, ring and attention code and backported just the prefill path and its build switch onto the testable baseline. Q4, Q5, Q8 and long Q5 all matched the hashes above. This narrows the source of the differences with unmodified master. Both controls share the ordered prefill implementation.
+
 The spill run keeps the first 262,144 KV positions on the device and maps the rest of a 327,680-token context in host RAM. Both logs confirmed this split. Of the 756 rows, 123 follow a 267,457-token prompt, so these check verification, rollback and continued decoding after both prefill and the KV boundary. The first 633 follow the same five shorter prompts as the long run, at a different batch size. The two 750,931,128-byte spill traces matched in full.
