@@ -651,7 +651,7 @@ impl TelemetryHandle {
         };
         let warn_count = g.logs.iter().filter(|l| l.level == "warn").count();
         TelemetrySnapshot {
-            version: "Ferrence 0.2.0".into(),
+            version: concat!("Ferrence ", env!("CARGO_PKG_VERSION")).into(),
             host: g.host.clone(),
             mode: g.mode.clone(),
             model_name: g.model_name.clone(),

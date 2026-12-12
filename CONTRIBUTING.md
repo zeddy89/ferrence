@@ -82,6 +82,17 @@ a status but cannot approve or merge. If the task is offline, updates wait for i
 
 ---
 
+## Publishing a source release
+
+1. Run `python3 scripts/prepare_release.py 0.2.1` with the next stable version. It updates the Ferrence package in both Cargo manifests and lockfiles. Add user-facing notes and build instructions in `docs/releases/v0.2.1.md` using the same version.
+2. Run `python3 scripts/prepare_release.py --check 0.2.1` and submit the changes by pull request. Verify relevant GPU behavior separately. Hosted builds compile the GPU tests without executing them.
+3. After merge, wait for the dashboard and all six native builds on the exact `master` commit. Review the notes and the merged changes since the last release.
+4. To approve publication, the repository owner runs **Actions → Publish Ferrence → Run workflow** on `master` with the version (without `v`) and the full 40-character commit SHA. The equivalent CLI command is `gh workflow run release.yml --ref master -f version=0.2.1 -f commit=FULL_SHA`.
+
+The workflow checks the versions and successful push jobs, rejects a moved branch or existing tag, then creates a GitHub source release for that SHA. GitHub appends the changes since the previous stable release. Verify the release page and source download before notifying reporters. If publication fails, inspect the run, release and tag before retrying. Never move a published tag.
+
+---
+
 ## License
 
 By contributing to Ferrence, you agree that your contributions will be licensed under the [Apache License 2.0](LICENSE).
