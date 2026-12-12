@@ -2,7 +2,7 @@
 
 See [the results](README.md) and [experiment log](experiments.md).
 
-Use a Linux host with a single idle Radeon 8060S visible to ROCm. These commands create disposable source trees and use separate Cargo output directories. They leave other checkouts, serving ports and clock settings alone. Run from the candidate checkout with the PR history available. Use a filesystem with space for four release builds and at least 10 GB for traces. Keep the environment in a single Bash session. Set `Q4`, `Q5` and `Q8` to the absolute paths of the first GGUF shards and `DRAFT` to the absolute path of the Q8_0 drafter.
+Use a Linux host with a single idle Radeon 8060S visible to ROCm. These commands create disposable source trees and use separate Cargo output directories. They leave other checkouts, serving ports and clock settings alone. Run from the candidate checkout with the PR history available. Use a filesystem with space for five release builds and at least 10 GB for traces. Keep the environment in a single Bash session. Set `Q4`, `Q5` and `Q8` to the absolute paths of the first GGUF shards and `DRAFT` to the absolute path of the Q8_0 drafter.
 
 ```bash
 set -euo pipefail
@@ -10,7 +10,7 @@ export HIP_ARCH=gfx1151 ROCR_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1
 unset FERRENCE_STATIC_TMS FERRENCE_COPY_M16 FERRENCE_NO_COPY_DRAFT
 unset FERRENCE_KV_VRAM_CTX FERRENCE_PREFETCH_PLE FERRENCE_NO_BATCHED_RECOVERY
 unset FERRENCE_NO_ASYNC_DRAFT FERRENCE_WMMA_M FERRENCE_NO_QSA
-unset STRIX_LONG_REPLAY STRIX_WIDE_REPLAY STRIX_FULL_TAPS STRIX_EAGER
+unset STRIX_LONG_REPLAY STRIX_WIDE_REPLAY STRIX_FULL_TAPS STRIX_EAGER STRIX_CHECKPOINT_REPLAY
 export PATH=/opt/rocm/bin:$PATH
 export LD_LIBRARY_PATH=/opt/rocm/lib
 root=$PWD
@@ -18,7 +18,7 @@ out=$(mktemp -d)
 echo "$out"
 unset CARGO_TARGET_DIR
 flags=(--locked --release --no-default-features --features hip)
-for entry in base=4de697f testbase=3f36fa9 ordered=0d12f5b perf=HEAD
+for entry in base=4de697f testbase=3f36fa9 ordered=0d12f5b preperf=b997c63 perf=HEAD
 do
     dest="$out/${entry%=*}.src"
     mkdir "$dest"
@@ -35,7 +35,7 @@ done
 (cd "$out/perf.src" && bash scripts/test_strix.sh)
 ```
 
-Check the probe for the 8060S before proceeding. The single-device HIP path uses both pipeline stages on this APU. Stock ROCm is the primary runtime. Record any environment overrides and check that the same runtime actually loaded for each pair. For a new run use an empty output directory. Benchmark logs and reply files are created exclusively.
+Check the probe for the 8060S before proceeding. The [model hashes](results/models.sha256) use basenames so they can be checked with `sha256sum -c` in a directory containing the two shards per target and the drafter. The single-device HIP path uses both pipeline stages on this APU. Stock ROCm is the primary runtime. Record any environment overrides and check that the same runtime actually loaded for each pair. For a new run use an empty output directory. Benchmark logs and reply files are created exclusively.
 
 ## Matched HTTP requests
 
@@ -75,10 +75,26 @@ q5_run() {
         "$@" "$out/$left" "$out/$right"
 }
 focus=(--dflash "$DRAFT" --tokens 256 --rows 720 --cases code,chat,edit,long)
-FERRENCE_STATIC_TMS=1 FERRENCE_NO_COPY_DRAFT=1 q5_run fixed ordered perf \
+for quant in Q5 Q4 Q8
+do
+    # Same token grouping, no copies, same ordered prefill arithmetic.
+    stem="$out/fixed-$quant"
+    FERRENCE_STATIC_TMS=1 FERRENCE_NO_COPY_DRAFT=1 python3 scripts/bench_strix.py \
+        --model "${!quant}" --dflash "$DRAFT" --verify 8 --tokens 384 --rows 720 \
+        --prime-ple --reps 1 --cases code,rust,chat,brief,fix,invoice,patch,edit,revision,long \
+        --output "$stem.jsonl" "$out/ordered" "$out/perf"
+    python3 scripts/compare_strix.py --baseline ordered "$stem.jsonl"
+
+    # Short prompts bypass the grouped prefill path on both releases.
+    stem="$out/short-$quant"
+    FERRENCE_STATIC_TMS=1 FERRENCE_NO_COPY_DRAFT=1 python3 scripts/bench_strix.py \
+        --model "${!quant}" --dflash "$DRAFT" --verify 8 --tokens 320 --prime-ple --reps 2 \
+        --cases tiny,query,hello,story --output "$stem.jsonl" "$out/base" "$out/perf"
+    python3 scripts/compare_strix.py --allow-drift "$stem.jsonl"
+done
+FERRENCE_STATIC_TMS=1 FERRENCE_NO_COPY_DRAFT=1 q5_run fixed-base base perf \
     --dflash "$DRAFT" --verify 8 --tokens 384 --rows 720 \
     --cases code,rust,chat,brief,fix,invoice,patch,edit,revision,long
-python3 scripts/compare_strix.py --baseline ordered "$out/fixed.jsonl"
 
 FERRENCE_STATIC_TMS=1 q5_run eager base perf "${focus[@]}" --no-graphs
 FERRENCE_STATIC_TMS=1 q5_run cached base perf "${focus[@]}" --cache-mb 4096
@@ -98,13 +114,28 @@ do
         --cases code,chat,edit,patch,revision,long --output "$out/wide-$wide.jsonl" "$out/perf"
 done
 
+FERRENCE_STATIC_TMS=1 q5_run cap40long preperf perf --dflash "$DRAFT" \
+    --ctx 524288 --batch 1536 --cases long --tokens 256 --rows 20000
 FERRENCE_STATIC_TMS=1 q5_run million base perf --dflash "$DRAFT" \
     --ctx 1048576 --batch 1536 --cases long --tokens 256 --rows 40400
 ```
 
+The first loop compares the ordered control with the candidate, then master with the candidate on four very short prompts. The latter still has a longer warm-up. Check the per-case counts to distinguish the warm-up from the measured replies. `preperf` is the control immediately before the final tile size change. Use `python3 scripts/compare_strix.py --baseline preperf "$out/cap40long.jsonl"` for that pair.
+
 The last test needs room for the extra KV and takes considerably longer than the short suite. The ordinary KV placement uses the engine's default spill threshold. A single retrieval is a functional check. Look at the actual prompt count and passphrase as well as throughput. The full-vocabulary run keeps the Q8_0 drafter. The sampling control uses temperature 0.6 only for the first case and the usual greedy setting for the others. The two wide runs intentionally change the setting on a single executable, so inspect their per-request records separately. Prefix restore has a separate `restore_ms` field. A cached token never counts as a new prefill token.
 
-For the boundary regression, run a single candidate with `--model "$Q5" --dflash "$DRAFT" --ctx 2048 --verify 8 --cases boundary --reps 10 --tokens 10`. Check the output counts 1 through 10, a length stop and a prompt plus generation total of 2,048. Earlier builds can stop after one token.
+For the boundary regression, run a single candidate with `--model "$Q5" --dflash "$DRAFT" --ctx 2048 --verify 8 --cases boundary --reps 10 --tokens 10`. Check the output counts 1 through 10, a length stop and a prompt plus generation total of 2,048. Earlier builds can stop after one token. The CLI equivalent requests twelve tokens with seven positions left. Test both with and without a drafter.
+
+```bash
+ids=$(python3 -c 'print(",".join(["760"]*2041))')
+for mode in ar df
+do
+    extra=()
+    if [[ $mode == df ]]; then extra=(--dflash "$DRAFT"); fi
+    "$out/perf" --model "$Q5" "${extra[@]}" --kv-quant q8 --max-ctx 2048 --max-batch 512 \
+        --draft-vocab 98304 --verify-m 8 --adapt-gamma 1.15 --max-tokens 12 --token-ids "$ids"
+done
+```
 
 ## Numerical controls
 
@@ -242,6 +273,9 @@ do
         cmp -n 235411004 "$out/$quant-$pass.ref" "$out/$quant-perf.ref"
     done
     sha256sum "$out/$quant-"{a,b,ordered,perf}.ref
+    python3 scripts/compare_strix_scores.py --replay "$out/$quant-b.ref" "$out/$quant-a.ref"
+    python3 scripts/compare_strix_scores.py --replay "$out/$quant-perf.ref" "$out/$quant-a.ref"
+    python3 scripts/compare_strix_scores.py --replay "$out/$quant-perf.ref" "$out/$quant-b.ref"
 done
 ```
 
@@ -273,11 +307,19 @@ done
 
 ```bash
 export FERRENCE_REPLAY_M8_ONLY=1
+for quant in Q5 Q4 Q8
+do
+    for build in base perf
+    do
+        "$out/$build" --model "${!quant}" --kv-quant q8 --max-ctx 65536 --max-batch 512 \
+            --draft-vocab 98304 --verify-m auto --adapt-gamma 1.15 \
+            --bench-replay --replay-ctx 512 --replay-rounds 320
+    done
+done
 replay=(--model "$Q5" --kv-quant q8 --max-ctx 65536 --max-batch 512
-        --bench-replay --replay-ctx 512)
+        --draft-vocab 98304 --verify-m auto --adapt-gamma 1.15 --bench-replay --replay-ctx 512)
 for build in base perf
 do
-    "$out/$build" "${replay[@]}" --replay-rounds 320
     rocprofv3 --kernel-trace --memory-copy-trace --stats -f csv \
         -d "$out/time-$build" -- "$out/$build" "${replay[@]}" --replay-rounds 16
     python3 scripts/profile_strix.py "$out/time-$build"/*/*kernel_trace.csv
@@ -301,3 +343,43 @@ For the copy reference, compile the repository microbenchmark against the clean 
 ```
 
 Use separate invocations for timings and hardware counters. The latter serialize work here. Replay commits four of eight inputs per round without a drafter. Time between successive embedding kernels includes the preceding recovery and any host, transfer or scheduling gaps. Summing kernel times can double-count overlap between streams. The profile script also reports time outside the union of all kernel intervals. The timing command skips four warm-up rounds and uses 15 complete intervals from the remaining 16. The counter command includes four warm-ups and six measured rounds when reporting traffic per step. It sums the read and write requests of the same named projection kernels on both builds. When profiling a different model or context, check its kernel names and the round count before interpreting these totals. The built-in rollback timer measures asynchronous submission, so use whole intervals when judging a recovery change.
+
+### Optional runtime comparison
+
+If the alternate HIP runtime is already installed, set `HRX` to the directory containing its `libamdhip64.so`. This changes the search path for just the measured process. The stock Q5 controls use the same 512-token budget and the six cases from the wide comparison. The JSONL records include the SHA-256 of loaded runtime libraries.
+
+```bash
+FERRENCE_STATIC_TMS=1 LD_LIBRARY_PATH="$HRX:/opt/rocm/lib" \
+    q5_run althrx base perf --dflash "$DRAFT" \
+        --cases code,chat,edit,patch,revision,long --tokens 512
+STRIX_MODEL="$Q5" STRIX_TRACE="$out/alternate.ref" LD_LIBRARY_PATH="$HRX:/opt/rocm/lib" \
+    run_test perf strix_replay::replay_logits
+cmp "$out/Q5-perf.ref" "$out/alternate.ref"
+```
+
+### Other backends
+
+Use a separate archive for the compatibility builds. The host must have both toolchains for the full matrix. This checks release and test linkage, CPU-only tests and the placement algorithm in both hybrid builds. GPU-specific tests for NVIDIA require a separate machine with an NVIDIA device.
+
+```bash
+mkdir "$out/matrix"
+git archive HEAD | tar -xf - -C "$out/matrix"
+(
+    cd "$out/matrix"
+    export PATH=/usr/local/cuda/bin:$PATH
+    export LD_LIBRARY_PATH=/usr/local/cuda/lib64:/opt/rocm/lib
+    export HIP_HOT_ARCH=gfx1201 HIP_COLD_ARCH=gfx1151 HIP_ARCH=gfx1151,gfx1201
+    for feature in cuda hybrid hip-hybrid hip
+    do
+        args=(--locked --release --no-default-features --features "$feature")
+        cargo build "${args[@]}"
+        cargo test "${args[@]}" --no-run
+        cargo test "${args[@]}" -- --skip engine::qsa_tests --skip engine::hip_moe_tests \
+            --skip engine::strix::tests --skip hybrid::tests --test-threads=1
+        if [[ $feature == *hybrid ]]
+        then
+            cargo test "${args[@]}" -- --exact hybrid::tests::test_variable_layer_nhot_equalizes_and_respects_budget
+        fi
+    done
+)
+```

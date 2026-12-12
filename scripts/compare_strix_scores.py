@@ -3,6 +3,7 @@
 The first file is a single candidate pass. Each baseline file may contain
 one or more complete passes. Always compare the same tokenizer and prompts.
 Use --assistant with two files of per-conversation QUALITY rows instead.
+Use --replay for two ordinary fixed-input binary traces.
 """
 
 import argparse
@@ -110,15 +111,65 @@ def assistant(candidate, baseline):
               f"[{cuts[0]:+.6f}, {cuts[-1]:+.6f}]")
 
 
+def replay_widths(i):
+    # The normal 80-token schedule in src/strix_replay.rs. Only the
+    # committed prefix advances the input, including the last short round.
+    pos = step = 0
+    while pos < 80:
+        width = 2 + (step * 5 + step // 7 * 3 + i * 5) % 7
+        yield width
+        pos += width if step % 3 == 2 else 1 + (step // 3 + step * 3) % (width - 1)
+        step += 1
+
+
+def replay(candidate, baseline, vocab=248320):
+    """Diagnose drift in an ordinary Qwen4 replay. Use cmp for strict parity."""
+    import struct
+
+    prompts = (6, 7, 1117, 2533)
+    sizes = [list(replay_widths(i)) for i in range(len(prompts))]
+    size = 4 * sum(1 + 14 * len(group) + (vocab + 1) * sum(group) for group in sizes)
+    if any(p.stat().st_size != size for p in (candidate, baseline)):
+        raise ValueError(f"Expected {size} bytes for each regular replay")
+    logits = struct.Struct(f"<{vocab}f")
+    proposal = struct.Struct("<14I")  # preserve the exact bits of confidences
+    with candidate.open("rb") as a, baseline.open("rb") as b:
+        for prompt, widths in zip(prompts, sizes):
+            first = a.read(4) != b.read(4)
+            draft = confidence = top = different = 0
+            peak = 0.0
+            for m in widths:
+                x, y = (proposal.unpack(f.read(proposal.size)) for f in (a, b))
+                draft += sum(i != j for i, j in zip(x[:7], y[:7]))
+                confidence += sum(i != j for i, j in zip(x[7:], y[7:]))
+                for _ in range(m):
+                    top += a.read(4) != b.read(4)
+                    left, right = a.read(logits.size), b.read(logits.size)
+                    if left == right:
+                        continue
+                    different += 1
+                    for u, v in zip(logits.unpack(left), logits.unpack(right)):
+                        delta = abs(u - v)
+                        if not math.isfinite(delta):
+                            raise ValueError("Non-finite logit difference")
+                        if delta > peak:
+                            peak = delta
+            print(f"prompt={prompt} first_diff={int(first)} target_diff={top}/{sum(widths)} "
+                  f"draft_diff={draft}/{7*len(widths)} conf_diff={confidence} "
+                  f"unequal_rows={different} max_abs={peak:.9g}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--assistant", action="store_true", help="Compare BF16 assistant reference results")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replay", action="store_true", help="Summarize logit differences by prompt")
+    mode.add_argument("--assistant", action="store_true", help="Compare BF16 assistant reference results")
     parser.add_argument("candidate", type=Path)
     parser.add_argument("baseline", nargs="+", type=Path)
     args = parser.parse_args()
-    if args.assistant:
+    if args.assistant or args.replay:
         if len(args.baseline) != 1:
-            parser.error("--assistant requires one candidate and one baseline")
-        assistant(args.candidate, args.baseline[0])
+            parser.error("These comparisons require one candidate and one baseline")
+        (assistant if args.assistant else replay)(args.candidate, args.baseline[0])
     else:
         compare(args.candidate, args.baseline)

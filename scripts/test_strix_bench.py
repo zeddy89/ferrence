@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from bench_strix import manifest, prime_ple, quality, requests_for
 from profile_strix import counters, trace
-from compare_strix_scores import assistant, compare as compare_scores
+from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
 from compare_strix import main as compare, matches, pairs, rates
 
 
@@ -35,6 +35,31 @@ class BenchmarkTests(unittest.TestCase):
     def read(self):
         self.path.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
         return list(pairs(self.path, "base"))
+
+    def test_logit_replay_differences(self):
+        import struct
+
+        trace = bytearray()
+        for i in range(4):
+            trace.extend(bytes(4))
+            for width in replay_widths(i):
+                trace.extend(bytes(4 * (14 + width * 5)))
+        self.assertEqual([sum(replay_widths(i)) for i in range(4)], [118, 119, 134, 127])
+        self.path.write_bytes(trace)
+        other = self.path.with_name("updated.ref")
+        # Change the first token, one draft, a confidence, one argmax and one logit.
+        for index in (0, 1, 8, 15, 17):
+            struct.pack_into("<f", trace, 4 * index, -0.75)
+        other.write_bytes(trace)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            replay(other, self.path, vocab=4)
+        rows = output.getvalue().splitlines()
+        self.assertIn("first_diff=1 target_diff=1/118 draft_diff=1/", rows[0])
+        self.assertIn("conf_diff=1 unequal_rows=1 max_abs=0.75", rows[0])
+        self.assertTrue(all("unequal_rows=0 max_abs=0" in r for r in rows[1:]))
+        other.write_bytes(trace[:-1])
+        with self.assertRaisesRegex(ValueError, "regular replay"):
+            replay(other, self.path, vocab=4)
 
     def test_assistant_reference(self):
         base = self.path.with_name("before.txt")
