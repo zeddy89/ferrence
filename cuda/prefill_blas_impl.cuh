@@ -1346,6 +1346,11 @@ int fc_blas_gemm(
     if (ggml_type == FC_TYPE_Q8_0 && (K & 31) == 0) {
         const int nb_k = K >> 5;
         FcBlockQ8_1* qx = ensure_pf_qx(dev, (size_t)M * nb_k);
+#if defined(FC_STRIX_HALO)
+        if (M >= 32 && N >= 64 && (K & 127) == 0 && ((uintptr_t)x & 15) == 0) {
+            return fc_strix_q8_gemm(W, x, y, qx, M, N, nb_k, s);
+        }
+#endif
         k_pf_quantize_q8_1<<<dim3((nb_k + 3) / 4, M), dim3(32, 4), 0, s>>>(x, qx, nb_k);
         if (N <= 512 || M <= 16) {
             dim3 g_sn = pf_gfx12_safe_grid(dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4));

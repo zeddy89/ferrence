@@ -115,3 +115,167 @@ static inline int fc_strix_q6_gemm(
         (const uint4*)ws.w_f16, (const uint4*)ws.x_f16, out, m, n, k);
     return (int)cudaGetLastError();
 }
+
+// One group of sixteen rows per strip, with a compact final strip.
+// Keep the existing 36 B/block scratch allocation. Put all quant bytes
+// first for aligned 128-bit loads, then the FP16 scale in a separate word.
+static __device__ __forceinline__ int strix_block(int t, int b, int m, int nb) {
+    const int start = t & ~15;
+    return start * nb + b * min(16, m - start) + (t & 15);
+}
+
+static __global__ void k_strix_pack_q8(
+    const float4* __restrict__ x, uint32_t* __restrict__ dst, int m, int nb
+) {
+    const int lane = threadIdx.x & 7;
+    const int t = blockIdx.y * 4 + (threadIdx.x >> 3);
+    const int b = blockIdx.x * 4 + threadIdx.y;
+    float4 v = {};
+    if (t < m) v = x[((size_t)t * nb + b) * 8 + lane];
+    float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int i = 4; i; i >>= 1) a = fmaxf(a, __shfl_xor(a, i, 8));
+    if (t >= m) return;
+
+    // Match the scalar gfx1151 quantizer under -ffast-math. Factoring
+    // 127 / a across the four inputs can change a tie by one integer.
+    const float inv = a > 0.f ? 1.f / a : 0.f;
+    const int idx = strix_block(t, b, m, nb);
+    {
+#pragma clang fp reassociate(off)
+        dst[(size_t)idx * 8 + lane] =
+            (uint8_t)__float2int_rn((v.x * 127.f) * inv) |
+            ((uint32_t)(uint8_t)__float2int_rn((v.y * 127.f) * inv) << 8) |
+            ((uint32_t)(uint8_t)__float2int_rn((v.z * 127.f) * inv) << 16) |
+            ((uint32_t)(uint8_t)__float2int_rn((v.w * 127.f) * inv) << 24);
+    }
+    if (lane == 0) {
+        const __half scale = __float2half(a / 127.f);
+        uint16_t bits;
+        __builtin_memcpy(&bits, &scale, sizeof(bits));
+        dst[(size_t)m * nb * 8 + idx] = bits;
+    }
+}
+
+// Each wave keeps four WMMA tiles in registers. Narrow projections
+// retain the original four-way split along K and reduction order.
+template<bool Split>
+static __global__ void __launch_bounds__(128) k_strix_gemm_q8(
+    const uint8_t* __restrict__ w, const uint32_t* __restrict__ x,
+    float* __restrict__ out, int m, int n, int nb
+) {
+    const int lane = threadIdx.x;
+    const int wave = threadIdx.y;
+    const int r = lane & 15;
+    const int side = lane >> 4;
+    const uint32_t* scales = x + (size_t)m * nb * 8;
+    int bm, bn;
+    if constexpr (Split) {
+        bm = blockIdx.y * 32;
+        bn = blockIdx.x * 32;
+    } else if (nb <= 16) {
+        bm = (blockIdx.y * 2 + wave / 2) * 32;
+        bn = (blockIdx.x * 2 + wave % 2) * 32;
+    } else {
+        bm = (blockIdx.x * 4 + wave) * 32;
+        bn = blockIdx.y * 32;
+    }
+    // Non-split waves are independent. Skip complete tiles beyond a
+    // partial final group before accessing either operand.
+    if constexpr (!Split) {
+        if (bm >= m || bn >= n) return;
+    }
+    float acc[2][2][8] = {};
+#pragma unroll 1
+    for (int b = Split ? wave : 0; b < nb; b += Split ? 4 : 1) {
+        fc_i32x4 x0[2], x1[2];
+        float d[2][8];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int row = min(m - 1, bm + i * 16 + r);
+            const int idx = strix_block(row, b, m, nb);
+            const auto* q = (const fc_i32x4*)(x + (size_t)8 * idx);
+            x0[i] = q[0];
+            x1[i] = q[1];
+            const float scale = __half2float(fc_ushort_as_half((uint16_t)scales[idx]));
+#pragma unroll
+            for (int l = 0; l < 8; ++l) d[i][l] = __shfl(scale, 2 * l + side, 32);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int col = min(n - 1, bn + j * 16 + r);
+            const auto* q = w + ((size_t)col * nb + b) * 34;
+            const float dw = fc_load_f16_unaligned(q);
+            const auto w0 = fc_wmma_load_i32x4(q + 2);
+            const auto w1 = fc_wmma_load_i32x4(q + 18);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                fc_i32x8 dot = {};
+                dot = fc_wmma_iu8(x0[i], w0, dot, side);
+                dot = fc_wmma_iu8(x1[i], w1, dot, side);
+#pragma unroll
+                for (int l = 0; l < 8; ++l) acc[i][j][l] += (float)dot[l] * (dw * d[i][l]);
+            }
+        }
+    }
+    if constexpr (Split) {
+        __shared__ float part[4][2][2][16][16];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) part[wave][i][j][2 * l + side][r] = acc[i][j][l];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    const int y = 2 * wave + side + 8 * l;
+                    const int row = bm + 16 * i + y, col = bn + 16 * j + r;
+                    if (row < m && col < n) {
+                        out[(size_t)row * n + col] =
+                            part[0][i][j][y][r] + part[1][i][j][y][r] +
+                            part[2][i][j][y][r] + part[3][i][j][y][r];
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int row = bm + i * 16 + 2 * l + side, col = bn + j * 16 + r;
+                    if (row < m && col < n) out[(size_t)row * n + col] = acc[i][j][l];
+                }
+            }
+        }
+    }
+}
+
+static inline int fc_strix_q8_gemm(
+    const void* w, const float* x, float* out, FcBlockQ8_1* scratch,
+    int m, int n, int nb, cudaStream_t s
+) {
+    if (!scratch) return (int)hipErrorOutOfMemory;
+    auto* packed = reinterpret_cast<uint32_t*>(scratch);
+    const dim3 block(32, 4);
+    k_strix_pack_q8<<<dim3(nb / 4, (m + 3) / 4), block, 0, s>>>(
+        (const float4*)x, packed, m, nb);
+    if (n <= 512) {
+        const dim3 grid((n + 31) / 32, (m + 31) / 32);
+        k_strix_gemm_q8<true><<<grid, block, 0, s>>>((const uint8_t*)w, packed, out, m, n, nb);
+    } else {
+        const dim3 grid = nb <= 16 ? dim3((n + 63) / 64, (m + 63) / 64)
+                                   : dim3((m + 127) / 128, (n + 31) / 32);
+        k_strix_gemm_q8<false><<<grid, block, 0, s>>>((const uint8_t*)w, packed, out, m, n, nb);
+    }
+    return (int)cudaGetLastError();
+}

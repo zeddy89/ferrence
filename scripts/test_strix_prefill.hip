@@ -44,7 +44,8 @@ static float time_ms(F fn) {
 }
 
 static void test(int m, int n, int k, int type) {
-    const size_t bytes = (size_t)n * (k / 256) * 210;
+    const bool q8 = type == FC_TYPE_Q8_0;
+    const size_t bytes = (size_t)n * (q8 ? (k / 32) * 34 : (k / 256) * 210);
     std::mt19937 rng(131);
     std::vector<uint8_t> weights(bytes);
     for (auto& byte : weights) byte = (uint8_t)rng();
@@ -53,8 +54,9 @@ static void test(int m, int n, int k, int type) {
     // Include all-zero activation groups and values exactly halfway to a half.
     std::fill_n(input.begin(), 32, 0.f);
     input.back() = 1.00048828125f;
-    for (size_t b = 0; b < bytes; b += 210) {
-        weights[b + 209] = 0x08 + (rng() & 3);
+    const int stride = q8 ? 34 : 210;
+    for (size_t b = 0; b < bytes; b += stride) {
+        weights[b + (q8 ? 1 : 209)] = (q8 ? 0x18 : 0x08) + (rng() & 3);
     }
 
     auto* w = allocate<uint8_t>(bytes);
@@ -65,6 +67,18 @@ static void test(int m, int n, int k, int type) {
     check(hipMemset(y, 0x51, ((size_t)m * n + 128) * 4));
 
     auto reference = [&]() {
+        if (q8) {
+            auto* qx = ensure_pf_qx(0, (size_t)m * (k / 32));
+            k_pf_quantize_q8_1<<<dim3(k / 128, m), dim3(32, 4)>>>(x, qx, k / 32);
+            if (n <= 512) {
+                const dim3 grid((n + 15) / 16, (m + 15) / 16);
+                k_hip_wmma_dense_q8_0_smalln<<<grid, dim3(32, 4)>>>(w, qx, y, m, n, k);
+            } else {
+                const dim3 grid((m + 63) / 64, (n + 63) / 64);
+                k_hip_wmma_dense_q8_0<<<grid, dim3(32, 4)>>>(w, qx, y, m, n, k);
+            }
+            return;
+        }
         auto& ws = ensure_pf_ws(0, (size_t)n * k, (size_t)m * k, 0);
         k_pf_dequant_q6_k_f16<<<n * k / 1024, dim3(32, 4)>>>(w, ws.w_f16, n * k / 256);
         k_pf_f32_to_f16<<<m * k / 1024, 256>>>(x, ws.x_f16, m * k);
@@ -94,9 +108,100 @@ static void test(int m, int n, int k, int type) {
     check(hipFree(y));
 }
 
+// Include duplicated experts, invalid routes, partial tiles and counts above
+// 32. Compare the actual down projection with its original atomic scatter.
+template<int Type>
+static void test_routes() {
+    constexpr int m = 97, n = 2048, k = 512, top = 8, routes = m * top;
+    constexpr int stride = Type == FC_TYPE_Q6_K ? 210 : Type == FC_TYPE_Q5_K ? 176 : 34;
+    constexpr int row_bytes = Type == FC_TYPE_Q8_0 ? stride * 16 : stride * 2;
+    std::vector<uint8_t> weights((size_t)row_bytes * n * 8);
+    std::mt19937 rng(214);
+    for (auto& byte : weights) byte = (uint8_t)rng();
+    for (size_t b = 0; b < weights.size(); b += stride) {
+        if (Type == FC_TYPE_Q6_K) weights[b + 209] = 0x08;
+        if (Type == FC_TYPE_Q5_K) weights[b + 1] = weights[b + 3] = 0x08;
+        if (Type == FC_TYPE_Q8_0) weights[b + 1] = 0x14;
+    }
+    std::vector<int> ids(routes);
+    std::vector<float> prob(routes), activations(routes * k);
+    for (int i = 0; i < routes; ++i) {
+        ids[i] = i < top || i % 11 == 0 ? -1 : i % 13 == 0 ? 512 : int(rng() % 8);
+        prob[i] = float(rng() % 256) / 1024;
+    }
+    for (auto& v : activations) v = (int(rng() & 65535) - 32768) * 1e-5f;
+
+    auto* w = allocate<uint8_t>(weights.size());
+    auto* x = allocate<float>(activations.size());
+    auto* experts = allocate<int>(routes);
+    auto* scores = allocate<float>(routes);
+    auto* y = allocate<float>(m * n);
+    check(hipMemcpy(w, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(x, activations.data(), activations.size() * 4, hipMemcpyHostToDevice));
+    check(hipMemcpy(experts, ids.data(), routes * 4, hipMemcpyHostToDevice));
+    check(hipMemcpy(scores, prob.data(), routes * 4, hipMemcpyHostToDevice));
+    auto& ws = ensure_pf_moe(0, m + 2, top, k, n);
+    ensure_pf_ws(0, 0, 0, routes * n);
+    auto* indices = reinterpret_cast<int32_t*>(ws.xsum16_sorted);
+    k_pf_moe_build_csr<<<1, 256>>>(experts, scores, ws.exp_cnt, ws.exp_off, ws.sorted_tok,
+                                  ws.sorted_wt, m, top, indices);
+    std::vector<int> positions(routes), tokens(routes);
+    check(hipMemcpy(positions.data(), indices, routes * 4, hipMemcpyDeviceToHost));
+    check(hipMemcpy(tokens.data(), ws.sorted_tok, routes * 4, hipMemcpyDeviceToHost));
+    for (int i = 0; i < routes; ++i) {
+        const int pos = positions[i];
+        const bool missing = ids[i] < 0 || ids[i] >= 512;
+        if (missing ? pos != -1 : (pos < 0 || pos >= routes || tokens[pos] != i / top)) {
+            std::fprintf(stderr, "Invalid CSR position %d for route %d\n", pos, i);
+            std::exit(1);
+        }
+    }
+    const dim3 block(32, 4);
+    k_pf_quantize_q8_1<<<dim3(k / 128, routes), block>>>(x, ws.qh_sorted, k / 32);
+    std::vector<float> ref(m * n), got(m * n);
+    check(hipMemset(y, 0, ref.size() * 4));
+    k_hip_moe_wmma_dn<Type><<<dim3(n / 64, 512), block>>>(
+        w, row_bytes, ws.qh_sorted, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, y, n, k);
+    check(hipMemcpy(ref.data(), y, ref.size() * 4, hipMemcpyDeviceToHost));
+    check(hipMemset(y, 0xff, ref.size() * 4));
+    fc_strix_down<Type>(w, row_bytes, ws, n, k, nullptr);
+    k_strix_sum_routes<<<dim3(n / 256, m), 256>>>(ws.tmp_f32, indices, y, n);
+    check(hipMemcpy(got.data(), y, got.size() * 4, hipMemcpyDeviceToHost));
+    float peak = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        // Inspect the exponent explicitly because this test uses -ffast-math.
+        uint32_t bits;
+        const float abs_diff = fabsf(got[i] - ref[i]);
+        std::memcpy(&bits, &abs_diff, 4);
+        if (bits >= 0x7f800000u || abs_diff >= 1e-3f || (i < n && got[i] != 0)) {
+            std::fprintf(stderr, "type=%d route offset=%zu abs_diff=%.8g\n", Type, i, abs_diff);
+            std::exit(1);
+        }
+        peak = std::max(peak, abs_diff);
+    }
+    std::printf("type=%d route reduction max_abs=%.8g\n", Type, peak);
+    check(hipFree(w));
+    check(hipFree(x));
+    check(hipFree(experts));
+    check(hipFree(scores));
+    check(hipFree(y));
+}
+
 int main() {
+    test_routes<FC_TYPE_Q5_K>();
+    test_routes<FC_TYPE_Q6_K>();
+    test_routes<FC_TYPE_Q8_0>();
     for (int m : {32, 89, 127, 128, 129, 512, 1024, 1536}) {
         test(m, 12288, 2048, FC_TYPE_Q6_K);
     }
+    for (int m : {32, 89, 127, 128, 129, 512, 1024, 1536}) {
+        test(m, 260, 8192, FC_TYPE_Q8_0);
+        test(m, 512, 2048, FC_TYPE_Q8_0);
+        test(m, 8192, 256, FC_TYPE_Q8_0);
+        test(m, 2048, 4096, FC_TYPE_Q8_0);
+        test(m, 12288, 2048, FC_TYPE_Q8_0);
+    }
+    test(47, 65, 128, FC_TYPE_Q8_0);
+    test(143, 517, 384, FC_TYPE_Q8_0);
     std::puts("All prefill outputs matched bitwise");
 }
