@@ -1,0 +1,25 @@
+name: Dashboard telemetry
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install browser driver
+        run: npm install --prefix "$RUNNER_TEMP/dashboard" --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.65.2
+      - name: Validate HIP, dual-HIP, hybrid, and TP2 displays
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/dashboard/node_modules"
+          export CHROME="$(command -v google-chrome)"
+          node scripts/test_dashboard.cjs
