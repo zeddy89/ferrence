@@ -2,7 +2,8 @@
 """Summarize a rocprofv3 CSV from the single-user HIP replay benchmark.
 
 Pass one kernel trace with FERRENCE_REPLAY_M8_ONLY=1, or a counter collection
-from a separate run. Counter collection serializes launches on this platform.
+from a separate run. Use --draft for the two-repeat adaptive CLI trace.
+Counter collection serializes launches on this platform.
 """
 
 import argparse
@@ -85,6 +86,58 @@ def trace(rows, batches, rounds):
             print(f"{ns/scale:7.3f} ms  {k}")
 
 
+def draft_trace(rows):
+    """Last CLI repetition, from each drafter embedding to the next."""
+    rows.sort(key=timestamps)
+    widths = {}
+    for i, r in enumerate(rows):
+        if name(r) == "k_argmax_p2":
+            blocks, remainder = divmod(int(r["Grid_Size_X"]), int(r["Workgroup_Size_X"]))
+            if remainder or not 1 <= blocks <= 8:
+                raise ValueError("Unexpected verifier grid")
+            widths[i] = blocks
+    # In this workload only the initial target prefill samples one token.
+    prompts = [i for i, width in widths.items() if width == 1]
+    if len(prompts) != 2:
+        raise ValueError("Expected two single-batch CLI repetitions")
+    marks = [i for i, r in enumerate(rows)
+             if i > prompts[-1] and name(r) == "k_embed_lookup_plain"]
+    if len(marks) < 2:
+        raise ValueError("No complete DFlash2 intervals")
+    sequence = []
+    totals = Counter()
+    for lo, hi in zip(marks, marks[1:]):
+        verify = [i for i in range(lo, hi) if name(rows[i]) == "k_embed_lookup_hc"]
+        sample = [i for i in range(lo, hi) if i in widths]
+        if len(verify) != 1 or len(sample) != 1 or verify[0] >= sample[0]:
+            raise ValueError("Need one target verification per draft")
+        sequence.append(widths[sample[0]])
+        cursor = timestamps(rows[lo])[0]
+        stop = timestamps(rows[hi])[0]
+        totals["elapsed"] += stop - cursor
+        for i in range(lo, hi):
+            start, end = timestamps(rows[i])
+            if end < start:
+                raise ValueError("Invalid dispatch interval")
+            # Assign overlap to the first dispatch. Clip to this step.
+            ns = max(0, min(end, stop) - max(cursor, start))
+            cursor = max(cursor, end)
+            if i < verify[0]:
+                totals["draft"] += ns
+                if any(part in name(rows[i]) for part in ("top16", "topk16", "selector_walk")):
+                    totals["selector"] += ns
+            elif i <= sample[0]:
+                totals["target"] += ns
+            else:
+                totals["after_target"] += ns
+    totals["no_kernel"] = totals["elapsed"] - sum(totals[k] for k in ("draft", "target", "after_target"))
+    count = len(sequence)
+    print("Verification widths", *sequence)
+    print(f"n={count} launches={(marks[-1]-marks[0])/count:.2f}",
+          *(f"{k}={totals[k]/(count*1e6):.4f}" for k in
+            ("elapsed", "draft", "selector", "target", "after_target", "no_kernel")), "ms per step")
+
+
 def collect(rows, keys):
     dispatch = defaultdict(dict)
     for r in rows:
@@ -159,12 +212,18 @@ def main():
     parser.add_argument("--rounds", type=int,
                         help="Measured M8 rounds (default 16 for traces, required for bytes per step)")
     parser.add_argument("--batches", type=int, default=1, help="Number of prompt batches")
+    parser.add_argument("--draft", action="store_true",
+                        help="Profile the second CLI repetition with DFlash2, M=2 to 8")
     args = parser.parse_args()
     with args.file.open() as file:
         rows = list(csv.DictReader(file))
     if not rows or args.batches < 1 or (args.rounds is not None and args.rounds < 1):
         parser.error("Need a nonempty trace and at least one prompt batch")
-    if "Counter_Name" in rows[0]:
+    if args.draft:
+        if "Counter_Name" in rows[0] or args.rounds is not None or args.batches != 1:
+            parser.error("Use --draft with a two-repeat CLI kernel trace and one prompt batch")
+        draft_trace(rows)
+    elif "Counter_Name" in rows[0]:
         if any(r["Counter_Name"] == "MemUnitBusy" for r in rows):
             utilization(rows)
         else:

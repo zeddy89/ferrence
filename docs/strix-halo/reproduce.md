@@ -389,6 +389,36 @@ For the copy reference, compile the repository microbenchmark against the clean 
 
 Use separate invocations for timings and hardware counters. The latter serialize work here. Replay commits four of eight inputs per round without a drafter. Time between successive embedding kernels includes the preceding recovery and any host, transfer or scheduling gaps. Summing kernel times can double-count overlap between streams. The profile script also reports time outside the union of all kernel intervals. The timing command skips four warm-up rounds and uses 15 complete intervals from the remaining 16. The counter command includes four warm-ups and six measured rounds when reporting traffic per step. It sums the read and write requests of the same named projection kernels on both builds. When profiling a different model or context, check its kernel names and the round count before interpreting these totals. The built-in rollback timer measures asynchronous submission, so use whole intervals when judging a recovery change.
 
+### Adaptive decode trace
+
+Keep the drafter enabled for a separate profile with two CLI repetitions. The prompt is six tokens with this tokenizer. Keep the four spaces after the newline.
+
+```bash
+unset FERRENCE_REPLAY_M8_ONLY
+for build in base perf
+do
+    PYTHONPATH=scripts python3 - "$out" "$build" "$Q5" "$DRAFT" <<'PY'
+import subprocess
+import sys
+from bench_strix import prime_ple
+
+out, build, model, draft = sys.argv[1:]
+with prime_ple(model):
+    subprocess.run([
+        "rocprofv3", "--kernel-trace", "--memory-copy-trace", "--stats",
+        "-f", "csv", "-d", f"{out}/adaptive-{build}", "--", f"{out}/{build}",
+        "--model", model, "--dflash", draft, "--max-ctx", "65536", "--max-batch", "512",
+        "--kv-quant", "q8", "--draft-vocab", "98304", "--adapt-gamma", "1.15",
+        "--verify-m", "auto", "--max-tokens", "192", "--reps", "2",
+        "--prompt", "def fibonacci(n):\n    ",
+    ], check=True)
+PY
+    python3 scripts/profile_strix.py --draft "$out/adaptive-$build"/*/*kernel_trace.csv
+done
+```
+
+Check that the width lists match before treating this as a cost comparison on the same sequence of shapes. The script uses one workgroup per row in `k_argmax_p2` to infer verification width. It requires one target verification for each complete draft interval in the last repetition and treats single-row samples as prompt boundaries. Use it only on this two-repeat CLI workload.
+
 ### Optional runtime comparison
 
 If the alternate HIP runtime is already installed, set `HRX` to the directory containing its `libamdhip64.so`. This changes the search path for just the measured process. The stock Q5 controls use the same 512-token budget and the six cases from the wide comparison. The JSONL records include the SHA-256 of loaded runtime libraries.

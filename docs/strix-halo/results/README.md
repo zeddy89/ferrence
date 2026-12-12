@@ -239,6 +239,23 @@ Comparing **master to the candidate within libhrx** gave 98.97 → 104.02 decode
 
 The candidate's Rust answer hit the limit during its tests. Master's answer finished, but its tests contained errors. For example, appending a single Japanese character should give a distance of one, and its test expected two. In each answer I reviewed and extracted just the generic edit-distance routine and its Unicode scalar wrapper. Both compiled with Rust 1.100.0 and agreed with a full-matrix Python implementation on 25,600 ordered input pairs. The 160 strings were every string of length zero through three over `a`, `e`, `é`, U+0301 and 🦀, plus `日本語`, `日本語語`, `👨‍👩‍👧` and `👨‍👩‍👧‍👦`. This checks the two scalar functions only. It says nothing about grapheme segmentation or the quality of arbitrary generated code.
 
+### Additional prompts on Q5
+
+The [second set of prompts](../reproduce.md#additional-prompts) used one repetition in [each](other-q5-ab.jsonl) [order](other-q5-ba.jsonl), live adaptation, an 896-token limit and no prompt cache. Both builds produced visible text on all 16 requests. Only the two document answers matched exactly. There were no major page faults.
+
+| Requests | Pairs | Decode tok/s | Elapsed seconds, sum | Finished before cap |
+|---|---:|---:|---:|---:|
+| Python, Go, Rust and SQL | 8 | 84.08 → 90.69 | 64.6 → 61.7 | 4 → 4 |
+| Travel, book and French | 6 | 62.06 → 63.44 | 56.6 → 51.0 | 5 → 6 |
+| 44,484-token document | 2 | 69.81 → 65.33 | 100.9 → 62.9 | 2 → 2 |
+| All | 16 | 73.78 → 78.28 | 222.0 → 175.6 | 11 → 12 |
+
+Both builds returned the three requested codes exactly, in the requested order. Prefill rose from 887.84 to 1,430.88 tok/s on the document. The short answer decoded 6.4% slower.
+
+Interpret the pooled **+6.1%** decode change cautiously. Both raw completions, Rust debugging and SQL, always ran to the limit. In one baseline Rust response, 73% of the eight-word spans repeated. One candidate SQL response reached 64%. SQL alone went from 74.34 to 102.82 tok/s. Dropping SQL drops the total gain to **+0.2%**. Dropping both raw completions leaves **+4.0%**. The five short chat-formatted tasks alone gained 4.1%. On those prompts the total output length barely changed, 5,151 → 5,144 tokens.
+
+All four extracted Python answers parsed with Python's `ast.parse`. All four Go answers failed `go/parser` syntax checks around `else`. These are limited checks, and parsing does not establish functional correctness. Higher throughput on malformed or repetitive output is a poor measure of useful work.
+
 ## Synthetic prefill by batch size
 
 Use the [CLI prompt test](../reproduce.md#prompt-batch-size) for target-only throughput without the drafter, with Q8 KV and a context limit of 65,536. Each rate is the CLI's rounded tokens per second at the median of three elapsed times following a 256-token warm-up. The prompt repeats the same tokens. Each percentage uses the median durations in milliseconds. A is master, B is the candidate. The arrows always point from A to B. The order column shows which ran first.
@@ -280,6 +297,22 @@ Each trace has one prompt batch and 15 complete replay intervals, measured betwe
 In Q5 prefill, the grouped expert kernels fell from 189.05 to 134.68 ms. The FP16 dense matrix kernel went from 97.23 to 21.94 ms, with conversion work accounted for separately. The optimized build still spent 11.65 ms packing Q8 activations. The time with no kernel running during prefill increased from 8.43 to 11.37 ms even as the total fell. These gaps include the cost of tracing.
 
 With M=8, the optimized projections still occupied 58.7%, 70.7% and 67.9% of the interval on Q4, Q5 and Q8. The separate Q5 counter pass measured 5.105 GB per step and 210.4 GB/s for these kernels, close to the baseline's 5.118 GB and 208.5 GB/s. The change reduces time elsewhere while leaving the main weight traffic nearly unchanged.
+
+### Adaptive verification with a drafter
+
+One [short Q5 profile](../reproduce.md#adaptive-decode-trace) followed the full speculative loop on a Python function. Each second CLI repetition generated 191 decode tokens across 55 rounds. The 54 intervals with a following draft started with the same sequence of verifier widths on both builds. The counts for widths 3 through 8 were 10, 2, 7, 13, 9 and 13. Acceptance was 51.1% on each build. Tracing adds overhead.
+
+| Mean per complete round | Master | Candidate |
+|---|---:|---:|
+| Kernel launches | 1,114.56 | 1,068.70 |
+| Draft kernels, ms | 2.891 | 2.750 |
+| Of which top-16 and selection, ms | 0.209 | 0.055 |
+| Target kernels through argmax, ms | 26.894 | 26.633 |
+| Kernels after argmax, ms | 0.973 | 0.837 |
+| No active kernel, ms | 2.953 | 2.499 |
+| Total elapsed, ms | 33.711 | 32.720 |
+
+Each interval starts at a drafter embedding. The target phase starts at the next target embedding. Work after argmax includes recovery and injection. Overlap goes to the first launch, counting each nanosecond once. The selector row is part of drafting. The 0.454 ms reduction in time without an active kernel accounts for 46% of the elapsed saving here. That time can include copies, scheduling, host work and profiling overhead. The target still takes 81% of the candidate's elapsed time.
 
 ### Memory activity
 

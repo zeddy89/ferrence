@@ -124,4 +124,6 @@ All five release builds and test binaries linked on the same Linux host. These a
 | Dual HIP, gfx1151 for both stages | All 30 tests passed on the 8060S, including synthetic expert, routing, rebalance and DMA checks. This setup cannot measure inter-device transfers. |
 | HIP, gfx1151 and gfx1201 in one binary | 17 CPU tests passed. The probe found the 8060S. The Strix specializations stay off in this build. |
 
+A Q5 two-client smoke test added a request during decode and repeated the experiment with the 64- and 160-token limits swapped. Admission to the shared path was checked in the server log. With fixed width four and prompt copying disabled, the two concurrent pairs and their eight solo controls matched across builds. One of the four concurrent responses differed from its solo equivalent on both builds. All solo responses returned to their earlier hashes after each pair.
+
 On the native Q5 server, requests with one through ten tokens of space left each generated exactly that many tokens and returned a length stop. The CLI received 2,041 prompt tokens at a 2,048-token limit. Asking for 12 more tokens yielded seven IDs with and without DFlash2. These checks exercise the final speculative window and the first token from prefill.

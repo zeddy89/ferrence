@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from bench_strix import RENAMES, digest, manifest, prime_ple, quality, rename_input, requests_for
-from profile_strix import counters, trace, utilization
+from profile_strix import counters, draft_trace, trace, utilization
 from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
 from compare_strix import check_replies, edit_format, main as compare, matches, pairs, rates, repeat_matches
 
@@ -132,6 +132,25 @@ class BenchmarkTests(unittest.TestCase):
                       output.getvalue())
         with self.assertRaises(ValueError):
             trace(rows, 1, 3)
+
+    def test_adaptive_trace_uses_last_repeat_and_handles_overlap(self):
+        def kernel(name, start, end, m=1):
+            return dict(Kernel_Name=name, Start_Timestamp=start * 10**6, End_Timestamp=end * 10**6,
+                        Grid_Size_X=m * 64, Workgroup_Size_X=64)
+
+        rows = [kernel("k_argmax_p2", 0, 1), kernel("k_embed_lookup_plain", 1, 2),
+                kernel("k_argmax_p2", 3, 4, 5), kernel("k_argmax_p2", 10, 11),
+                kernel("k_embed_lookup_plain", 12, 13), kernel("k_topk16_stage2", 13, 15),
+                kernel("k_embed_lookup_hc", 14, 18), kernel("k_argmax_p2", 18, 19, 3),
+                kernel("recovery", 20, 22), kernel("k_embed_lookup_plain", 21, 22)]
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            draft_trace(rows[::-1])
+        self.assertIn("Verification widths 3\nn=1 launches=5.00 elapsed=9.0000 draft=3.0000 "
+                      "selector=2.0000 target=4.0000 after_target=1.0000 no_kernel=1.0000",
+                      output.getvalue())
+        for missing in (0, 4, 6, 7, 9):
+            with self.assertRaises(ValueError):
+                draft_trace(rows[:missing] + rows[missing+1:])
 
     def test_profile_counter_pairing(self):
         rows = [dict(Kernel_Name="copy(float*)", Agent_Id="0", Dispatch_Id="1",
