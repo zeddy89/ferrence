@@ -54,13 +54,15 @@ do
             --output "$result.jsonl" --replies "$result-replies.jsonl" \
             "$out/${pair[0]}" "$out/${pair[1]}"
     done
-    python3 scripts/compare_strix.py --allow-drift "$out/$quant-ab.jsonl" "$out/$quant-ba.jsonl"
+    python3 scripts/compare_strix.py --check-replies --allow-drift "$out/$quant-ab.jsonl" "$out/$quant-ba.jsonl"
 done
 ```
 
 Each server gets one 1,121-token warm-up before measured requests. The harness starts a fresh server on loopback port 18064 and checks the device, health, request count, cache and DFlash counters. `--prime-ple` touches pages in the second shard before the warm-up to reduce first-touch disk stalls. Check `major_faults` to see whether any were still evicted. It is specific to these two-shard models. For a cold run replace that option with `--cold-reflink DIR`, where DIR is on the same copy-on-write filesystem as the GGUFs. The latter uses private inodes and leaves the system page cache in place. Avoid combining the two options when measuring initial disk faults. Use `--cache-mb 4096` to add a prefix extension, an unrelated request and a full restore. Omit `--dflash` to run the autoregressive control.
 
 The prompt hash includes the full request. Only the inventory changes between repetitions, with a matching report number for each pair. `chat` uses the default reasoning behavior and `brief` disables thinking on the same dialogue. Compare each pair of executables and each configuration separately. By default the comparator requires identical reply hashes, lengths and stop reasons, including warm-ups. `--allow-drift` reports live differences while still checking the inputs, configuration, retrieval, counters and run completeness.
+
+The optional `--check-replies` reads each `<stem>-replies.jsonl` alongside its metrics, verifies the hashes, recalculates all task checks and counts edit formats. It classifies each visible edit after stripping boundary newlines as plain, contained in one Markdown code block, accompanied by extra text, or incomplete. Keep reply files private. The published metrics contain digests and checks, so omit this option when using only those files.
 
 For clock and temperature sampling, set `GPU` to the sysfs device directory of the measured card (for example `/sys/class/drm/card1/device`). Check the card assignment locally. In the loop above, prefix each benchmark command with `python3 scripts/strix_telemetry.py "$GPU" "$result.csv"`. Keep the CSV next to its corresponding JSONL with the same stem. Use these readings to check for changes in temperature, power or clock distribution. The wrapper reads the system state and leaves the performance policy alone.
 

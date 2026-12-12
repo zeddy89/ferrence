@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from bench_strix import RENAMES, manifest, prime_ple, quality, rename_input, requests_for
+from bench_strix import RENAMES, digest, manifest, prime_ple, quality, rename_input, requests_for
 from profile_strix import counters, trace
 from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
-from compare_strix import main as compare, matches, pairs, rates, repeat_matches
+from compare_strix import check_replies, edit_format, main as compare, matches, pairs, rates, repeat_matches
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -275,6 +275,31 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(reversed_codes["ordered_codes"])
         self.assertEqual(reversed_codes["retrieved"], 3)
         self.assertEqual(quality("lookup", "CLOVER-8674 CLOVER-8674")["retrieved"], 1)
+
+    def test_complete_edit_with_extra_text(self):
+        expected = "    x\n    y"
+        self.assertEqual(edit_format(expected, expected + "\n"), "plain")
+        self.assertEqual(edit_format(expected, {"content": "```py\n" + expected + "\n```"}), "fenced")
+        self.assertEqual(edit_format(expected, expected + "\n    x"), "extra")
+        self.assertEqual(edit_format(expected, expected.lstrip()), "incomplete")
+
+    def test_verify_private_replies(self):
+        reply = {"content": "a", "reasoning": "b"}
+        row = dict(case="code", rep=0, run=1)
+        record = dict(row, sha256=digest(reply), **quality("code", reply))
+        self.path.write_text(json.dumps(record) + "\n")
+        path = self.path.with_name("result-replies.jsonl")
+        item = json.dumps(dict(row, reply=reply)) + "\n"
+        path.write_text(item)
+        self.assertEqual(check_replies(self.path), {})
+        for text in ("", item * 2, item.replace('"b"', '"c"')):
+            path.write_text(text)
+            with self.assertRaises(ValueError):
+                check_replies(self.path)
+        path.write_text(item)
+        self.path.write_text(json.dumps(dict(record, nonempty=False)) + "\n")
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            check_replies(self.path)
 
     def test_direct_replies(self):
         args = SimpleNamespace(cases=["chat", "brief", "invoice", "fix"], tokens=64)

@@ -10,10 +10,11 @@ import argparse
 import collections
 import json
 import math
+import re
 from pathlib import Path
 import statistics
 
-from bench_strix import RENAMES
+from bench_strix import RENAMES, digest, edited_text, quality, visible_text
 
 
 SETTINGS = ("draft", "vocab", "ctx", "batch", "cache_mb", "verify", "gamma",
@@ -143,19 +144,61 @@ def details(model, group):
                 print(f"  {label} n={len(subset)} {a:.2f} to {b:.2f} tok/s ({100 * (b / a - 1):+.1f}%)")
 
 
+def edit_format(expected, reply):
+    # Ignore boundary newlines only. Leading indentation is part of the edit.
+    text = visible_text(reply).strip("\r\n")
+    if text == expected:
+        return "plain"
+    block = re.fullmatch(r"```[a-zA-Z0-9_+#.-]*\r?\n(.*?)\r?\n```", text, re.S)
+    if block and block[1] == expected:
+        return "fenced"
+    return "extra" if expected in text else "incomplete"
+
+
+def check_replies(path):
+    """Verify private reply files without printing any generated text."""
+    saved = path.with_name(path.stem + "-replies.jsonl")
+    formats = collections.defaultdict(collections.Counter)
+    with path.open() as metrics, saved.open() as source:
+        for i, line in enumerate(metrics, 1):
+            row = json.loads(line)
+            item = json.loads(next(source, "null"))
+            if not item or any(row[k] != item[k] for k in ("case", "rep", "run")):
+                raise ValueError(f"{saved} line {i} missing or out of order")
+            reply = item["reply"]
+            if row["sha256"] != digest(reply):
+                raise ValueError(f"{saved} line {i} reply hash mismatch")
+            for k, v in quality(row["case"], reply).items():
+                if row[k] != v:
+                    raise ValueError(f"{saved} line {i} mismatch in {k}")
+            expected = edited_text(row["case"])
+            if expected is not None:
+                group = row["model"], row["binary"], row["case"]
+                formats[group][edit_format(expected, reply)] += 1
+        if next(source, None) is not None:
+            raise ValueError(f"{saved} has extra replies")
+    return formats
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", type=Path, nargs="+")
     parser.add_argument("--baseline", default="base", help="Filename of baseline executable")
     parser.add_argument("--allow-drift", action="store_true")
     parser.add_argument("--details", action="store_true", help="Report total time, repeatability and decode subsets")
+    parser.add_argument("--check-replies", action="store_true",
+                        help="Read <stem>-replies.jsonl for each file, verify response hashes and report edit formatting")
     args = parser.parse_args()
+    formats = collections.defaultdict(collections.Counter)
     measured = collections.defaultdict(list)
     cases = collections.defaultdict(list)
     builds, settings, workloads = set(), set(), set()
     drift = total = 0
     for path in args.paths:
         matched = list(pairs(path, args.baseline))
+        if args.check_replies:
+            for key, counts in check_replies(path).items():
+                formats[key].update(counts)
         workloads.add(tuple((a["case"], a["rep"], a["request"], a["limit"])
                             for a, _ in matched))
         for a, b in matched:
@@ -186,6 +229,10 @@ def main():
         for model, group in sorted(measured.items()):
             details(model, group)
     print(f"{total-drift}/{total} exact replies, lengths and finish reasons including warmups")
+    if args.check_replies:
+        print(f"Verified {2 * total} saved replies including warmups")
+        for key, counts in sorted(formats.items()):
+            print(*key, "format", *[f"{k}={n}" for k, n in sorted(counts.items())])
     if drift and not args.allow_drift:
         raise SystemExit("Output drift detected")
 

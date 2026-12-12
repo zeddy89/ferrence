@@ -104,8 +104,26 @@ def ledger(rows, rep):
             "that order. Write just the three codes separated by spaces.")
 
 
+def edited_text(name):
+    if name in RENAMES:
+        old, new, _ = RENAMES[name]
+        return rename_input(name).replace(old, new)
+    if name == "edit":
+        lines = [f"def transform_{i:02}(x): return x * {97 if i == 11 else 2*i+1} + {i}"
+                 for i in range(1, 24)]
+    elif name == "revision":
+        lines = [f"struct Tile{i} {{ int size; string colour; float weight; }};" for i in range(24)]
+    else:
+        return None
+    return "\n".join(lines)
+
+
+def visible_text(reply):
+    return reply if isinstance(reply, str) else reply.get("content") or ""
+
+
 def quality(name, reply):
-    text = reply if isinstance(reply, str) else reply.get("content") or ""
+    text = visible_text(reply)
     words = text.split()
     count = max(0, len(words) - 7)
     distinct = len({tuple(words[i:i + 8]) for i in range(count)})
@@ -113,12 +131,6 @@ def quality(name, reply):
                   repeated_8grams=1 - distinct / count if count else 0.0)
     if name in ("long", "restore"):
         checks["recall"] = "JUNIPER-4176" in text
-    if name in RENAMES:
-        old, new, _ = RENAMES[name]
-        expected = rename_input(name).replace(old, new)
-        checks["whole_edit"] = expected in text
-        returned = set(text.splitlines())
-        checks["exact_lines"] = sum(line in returned for line in expected.splitlines())
     if name == "lookup":
         codes = [DISPATCH[i][1] for i in (2, 0, 1)]
         checks["retrieved"] = sum(code in text for code in codes)
@@ -134,16 +146,11 @@ def quality(name, reply):
         before = '[tasks.aggregate]\ncommand = "make aggregate"\ntimeout_sec = 120'
         expected = manifest().replace(before, before.replace("120", "360"))
         checks["patch_ok"] = text.strip() == expected.strip()
-    if name == "edit":
-        lines = [f"def transform_{i:02}(x): return x * {97 if i == 11 else 2*i+1} + {i}"
-                 for i in range(1, 24)]
-    elif name == "revision":
-        lines = [f"struct Tile{i} {{ int size; string colour; float weight; }};" for i in range(24)]
-    else:
-        return checks
-    returned = set(text.splitlines())
-    checks["exact_lines"] = sum(line in returned for line in lines)
-    checks["whole_edit"] = "\n".join(lines) in text
+    expected = edited_text(name)
+    if expected is not None:
+        returned = set(text.splitlines())
+        checks["exact_lines"] = sum(line in returned for line in expected.splitlines())
+        checks["whole_edit"] = expected in text
     return checks
 
 

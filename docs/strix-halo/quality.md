@@ -4,6 +4,17 @@
 
 The throughput comparison uses the original master executable. The numerical tests need a test binary, so the baseline here adds the native HIP test-linkage fix. The candidate replaces atomic addition in expert prefill with a sum in router order. Floating-point addition depends on order. This affects some predictions even with the same input tokens. The tests below measure how often that happens and whether the supplied continuations become less likely.
 
+## Edit formatting
+
+The [saved reply check](reproduce.md#matched-http-requests) verified 252 hashes and task checks, including warm-ups. Each edit appeared 12 times per build. The benchmark's `whole_edit` test checks for the entire edited passage as a substring. An exact file check is stricter. Here the comparator ignores only newlines at the edges of the visible answer.
+
+| Request | Complete passage, master → candidate | Exact file | One code fence only | Additional text |
+|---|---:|---:|---:|---:|
+| Change one multiplier in 23 lines of Python | 12 → 12 | 1 → 4 | 11 → 8 | 0 → 0 |
+| Correct 24 struct definitions | 12 → 12 | 0 → 0 | 0 → 0 | 12 → 12 |
+
+All Python file edits stopped within budget. Every struct revision used the full 512 tokens. The extra output included explanations and repeated code. Across revisions, the median fraction of repeated eight-word sequences was 15.7% on master and 13.6% on the candidate. For the separate TOML task, the check strips surrounding whitespace and requires the entire file to match. All 24 answers passed.
+
 ## Scoring the same continuations
 
 The [small set](../../scripts/strix-quality.jsonl) contains 16 synthetic examples with 1,164 target tokens in total. The [larger set](../../scripts/strix_source_examples.py) uses 42 excerpts from the same 21 files of master, split into 3,577 Rust tokens and 2,029 documentation tokens. Neither is a representative sample of user requests. The runner feeds the supplied tokens back to the model. This prevents a different choice early in a reply from changing the rest of the test.
