@@ -39,6 +39,41 @@ use std::collections::{HashMap, HashSet};
 
 pub const DF_DRAFT_OUT_WORDS: usize = 34; // 2 (id, conf) + 16 (q_ids) + 16 (q_probs) per draft step
 
+// These dimensions are baked into the GPU selector and host output buffers.
+// A longer-block checkpoint cannot be supported by resizing just one buffer.
+fn check_selector(
+    block: usize, candidates: usize, rank: usize, draft_vocab: usize, max_batch: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        (block, candidates, rank) == (8, 16, 256),
+        "DFlash2 requires block_size=8, selector_top_k=16 and selector_rank=256, got {block}/{candidates}/{rank}"
+    );
+    anyhow::ensure!(draft_vocab == 0 || draft_vocab >= candidates,
+        "--draft-vocab must be 0 (full vocabulary) or at least {candidates}");
+    anyhow::ensure!(max_batch >= block, "--max-batch must be at least {block} with DFlash2");
+    Ok(())
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::check_selector;
+
+    #[test]
+    fn rejects_unsupported_shapes_before_using_the_cuda_selector() {
+        assert!(check_selector(8, 16, 256, 98304, 512).is_ok());
+        assert!(check_selector(8, 16, 256, 0, 8).is_ok());
+        for (block, k, rank, vocab, batch) in [
+            (16, 32, 256, 98304, 512),
+            (8, 32, 256, 98304, 512),
+            (8, 16, 128, 98304, 512),
+            (8, 16, 256, 8, 512),
+            (8, 16, 256, 0, 4),
+        ] {
+            assert!(check_selector(block, k, rank, vocab, batch).is_err());
+        }
+    }
+}
+
 pub struct DraftBlock {
     pub ids: [i32; 7],
     pub confs: [f32; 7],
@@ -354,6 +389,14 @@ impl DFlash2Drafter {
         let conv_group = g.kv_u32("dflash.conv_group_size")? as usize;
         let sel_rank = g.kv_u32("dflash.selector_rank")? as usize;
         let sel_top_k = g.kv_u32("dflash.selector_top_k")? as usize;
+        check_selector(block_size, sel_top_k, sel_rank, draft_vocab, max_batch)?;
+        let (prev, _) = g.tensor_bytes("selector_predecessor.weight")?;
+        let (next, _) = g.tensor_bytes("selector_successor.weight")?;
+        anyhow::ensure!(
+            prev.dtype == next.dtype && matches!(prev.dtype, GgmlType::Q8_0 | GgmlType::Bf16)
+                && prev.dims == [sel_rank, n_vocab] && next.dims == prev.dims,
+            "DFlash2 requires two matching Q8_0 or BF16 selector tables of shape [{sel_rank}, {n_vocab}]"
+        );
         let swa_window = g.kv_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
         let causal = match g.kv.get("dflash.attention.causal") {
             Some(crate::gguf::GgufValue::Bool(b)) => *b,
@@ -513,6 +556,7 @@ impl DFlash2Drafter {
         let conv_group = dfm["conv_group"].as_u64().unwrap_or(16) as usize;
         let sel_rank = dfm["rank"].as_u64().unwrap_or(256) as usize;
         let sel_top_k = dfm["top_k"].as_u64().unwrap_or(16) as usize;
+        check_selector(block_size, sel_top_k, sel_rank, draft_vocab, max_batch)?;
         let swa_window = dfm["window"].as_u64().unwrap_or(2048) as usize;
         let causal = dfm["causal"].as_bool().unwrap_or(true);
         let conv_kern = tmap["layers.0.attention_conv.base_kernel"]["shape"][1].as_u64().unwrap_or(2) as usize;
