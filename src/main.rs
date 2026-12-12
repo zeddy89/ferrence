@@ -9,6 +9,8 @@ mod models;
 mod ple;
 mod server;
 #[cfg(all(test, strix_halo))]
+mod strix_quality;
+#[cfg(all(test, strix_halo))]
 mod strix_replay;
 mod telemetry;
 mod tokenizer;
