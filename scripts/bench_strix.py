@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Run one request at a time on an isolated, single-8060S HIP server.
+
+Each binary gets a fresh process. Prompts and replies are hashed locally.
+Run scripts/compare_strix.py on the resulting JSONL to check paired results.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+from urllib.request import Request, urlopen
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def call(base, path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = Request(base + path, data=data, headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=900) as response:
+        return json.load(response)
+
+
+def chat(*turns):
+    return {"messages": [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": content}
+        for i, content in enumerate(turns)
+    ]}
+
+
+def requests_for(args, rep):
+    code = "Write a complete Python implementation of a red-black tree with insertion, deletion and unit tests.\n\n```python\n"
+    cases = {
+        "code": {"prompt": code},
+        "rust": chat("Implement Levenshtein distance for Unicode strings in Rust. Include unit tests and explain the space complexity."),
+        "chat": chat("I want to start a small balcony garden. What should I think about?",
+                     "Which direction does your balcony face, and what would you like to grow?",
+                     "It faces east in Chicago. I cook a lot of Thai food. Can we plan my first month on a tight budget?"),
+        "math": {"prompt": "Solve the following with detailed steps and verify the answer. Find all integers x, y such that x^2 + 3*y^2 = 2028.\n\nSolution:\n"},
+        "edit": chat("Return only the following code with the multiplier on line 11 changed to 97. Preserve every other line exactly.\n\n" +
+                     "".join(f"def transform_{i:02}(x): return x * {2*i+1} + {i}\n" for i in range(1, 24))),
+        "sample": {"prompt": code},
+    }
+    for name in args.cases:
+        if name == "long":
+            rows = [f"Row {j}: apples {(j*47)%200}, oranges {(j*31)%300}, pears {(j*7)%70}.\n"
+                    for j in range(args.rows)]
+            rows.insert(args.rows // 3, "The audit passphrase is JUNIPER-4176.\n")
+            prompt = (f"Inventory report {rep}.\n" + "".join(rows) +
+                      "\nRepeat the audit passphrase first, then write a Python validation script for the inventory.\n\nAudit passphrase: ")
+            yield name, {"prompt": prompt}, args.tokens, 0
+            if args.cache_mb:
+                # Fixed input on both sides even if a previous generation differs.
+                yield "extend", {"prompt": prompt + "JUNIPER-4176.\nNow check the first three rows in detail.\n"}, 48, 0
+                yield "switch", {"prompt": "Give one synonym for 'glad'.\n"}, 8, 0
+                yield "restore", {"prompt": prompt}, 48, 0
+        else:
+            yield name, cases[name], args.tokens, 0.6 if name == "sample" else 0
+
+
+def measure(base, config, old, name, body, n, temp, rep):
+    payload = dict(body, model="strix", temperature=temp, top_k=20, top_p=0.95,
+                   max_tokens=n, stream=False)
+    path = "/v1/chat/completions" if "messages" in body else "/v1/completions"
+    start = time.perf_counter()
+    resp = call(base, path, payload)
+    wall = time.perf_counter() - start
+    now = call(base, "/api/metrics")
+    if now["requests_served"] != old["requests_served"] + 1:
+        raise RuntimeError("Unexpected traffic on the benchmark server")
+    last = now["recent_requests"][0]
+    choice, timing, usage = resp["choices"][0], resp["timings"], resp["usage"]
+    reply = choice.get("text", choice.get("message"))
+    prompt, output = usage["prompt_tokens"], usage["completion_tokens"]
+    cached = timing["cached_tokens"]
+    if (prompt, cached, output) != (last["prompt_tokens"], last["cached_tokens"], last["output_tokens"]):
+        raise RuntimeError("Unmatched telemetry")
+    if prompt + n > config["ctx"] or output < 1 or reply is None:
+        raise RuntimeError(f"Invalid completion for {name}, check context and server log")
+    mode = next((k for k in ("hits_live", "hits_ckpt_fast", "hits_ckpt_full", "misses")
+                 if now["prefix_cache"][k] > old["prefix_cache"][k]), "unknown")
+    df, prev = now["dflash"], old["dflash"]
+    hist = [x - y for x, y in zip(df["m_hist"][2:], prev["m_hist"][2:])]
+    rounds = df["total_rounds"] - prev["total_rounds"]
+    commits = df["total_commits"] - prev["total_commits"]
+    pre_ms = timing["prompt_ms"]
+    rec = dict(config, case=name, rep=rep, temp=temp, request=digest(payload), sha256=digest(reply),
+               finish=choice["finish_reason"], prompt=prompt, output=output, cached=cached, mode=mode,
+               wall_s=wall, prompt_ms=pre_ms, restore_ms=timing["cache_restore_ms"],
+               prefill=1000 * (prompt - cached) / pre_ms if pre_ms else 0,
+               decode=timing["predicted_per_second"], rounds=rounds, commits=commits,
+               accept=last["dflash_accept"], copies=last["copy_hits"], m2_to_8=hist)
+    if name in ("long", "restore"):
+        rec["recall"] = "JUNIPER-4176" in reply
+    return now, rec
+
+
+def run(args, exe, run_id, output):
+    exe = Path(exe).resolve()
+    probe = subprocess.check_output([exe, "--probe"], text=True)
+    if probe.count("  GPU ") != 1 or "8060S" not in probe:
+        raise RuntimeError(f"Expose only the 8060S with ROCR_VISIBLE_DEVICES. Probe returned\n{probe}")
+    addr = f"127.0.0.1:{args.port}"
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", args.port))
+    base = "http://" + addr
+    cmd = [exe, "--model", args.model, "--draft-vocab", str(args.vocab),
+           "--kv-quant", "q8", "--max-ctx", str(args.ctx), "--max-batch", str(args.batch),
+           "--verify-m", args.verify, "--adapt-gamma", str(args.gamma),
+           "--prefix-cache-mb", str(args.cache_mb), "--served-model-name", "strix", "--serve", addr]
+    if args.dflash:
+        cmd += ["--dflash", args.dflash]
+    if args.no_graphs:
+        cmd.append("--no-graphs")
+    config = dict(run=run_id, binary=exe.name, build=hashlib.sha256(exe.read_bytes()).hexdigest(),
+                  model=Path(args.model).name, draft=Path(args.dflash).name if args.dflash else None,
+                  vocab=args.vocab, ctx=args.ctx, batch=args.batch, cache_mb=args.cache_mb,
+                  verify=args.verify, gamma=args.gamma, graphs=not args.no_graphs,
+                  static=os.getenv("FERRENCE_STATIC_TMS") == "1",
+                  copy=os.getenv("FERRENCE_NO_COPY_DRAFT") != "1")
+    log_path = f"{args.output}.{run_id}.log"
+    with open(log_path, "x") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Server exited, see {log_path}")
+                try:
+                    health = call(base, "/health")
+                    if health["status"] == "ok":
+                        if health["mode"] != "HIP" or health["dflash2"] != bool(args.dflash):
+                            raise RuntimeError(f"Unexpected backend or drafter: {health}")
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.2)
+            else:
+                raise RuntimeError(f"Startup timed out, see {log_path}")
+            old = call(base, "/api/metrics")
+            for rep in range(-1, args.reps):
+                cases = requests_for(args, rep) if rep >= 0 else [
+                    ("warmup", {"prompt": "A short example of Python code. " * 160}, 48, 0)]
+                for case in cases:
+                    old, rec = measure(base, config, old, *case, rep)
+                    print(json.dumps(rec, sort_keys=True), file=output, flush=True)
+                    print(f"{exe.name} {rep:2d} {rec['case']:8} {rec['prompt']:6} "
+                          f"{rec['mode']:14} {rec['prefill']:6.1f} pp {rec['decode']:6.2f} tg "
+                          f"{rec['accept']:.2f} commits/round {rec['sha256'][:12]}", flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", nargs="+")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--dflash", help="Omit for autoregressive decoding")
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--port", type=int, default=18064)
+    parser.add_argument("--ctx", type=int, default=65536)
+    parser.add_argument("--rows", type=int, default=720)
+    parser.add_argument("--cases", type=lambda s: s.split(","), default="code,chat,edit,long")
+    parser.add_argument("--cache-mb", type=int, default=0)
+    parser.add_argument("--batch", type=int, default=512)
+    parser.add_argument("--tokens", type=int, default=192)
+    parser.add_argument("--reps", type=int, default=3)
+    parser.add_argument("--verify", default="auto")
+    parser.add_argument("--gamma", type=float, default=1.15)
+    parser.add_argument("--vocab", type=int, default=98304)
+    parser.add_argument("--no-graphs", action="store_true")
+    args = parser.parse_args()
+    with open(args.output, "x") as out:
+        for run_id, exe in enumerate(args.binary):
+            run(args, exe, run_id, out)
+
+
+if __name__ == "__main__":
+    main()
