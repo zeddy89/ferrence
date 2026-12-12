@@ -1,5 +1,6 @@
 """CPU-only regression tests for the isolated live benchmark and comparator."""
 
+import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -140,6 +141,21 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(quality("chat", {"content": ""})["nonempty"])
         self.assertTrue(quality("chat", {"content": "oops\ufffd"})["invalid_utf8"])
         self.assertGreater(quality("code", "some text " * 40)["repeated_8grams"], 0.9)
+
+    def test_all_pools_measured_tokens_only(self):
+        for r in self.rows:
+            r["cases"] = ["code", "chat"]
+            if r["rep"] == -1:
+                r["decode"] = 1000
+        for r in self.rows[1::2]:
+            self.rows.append(dict(r, case="chat", request="chat", decode=25))
+        self.read()
+        with patch("sys.argv", ["compare_strix.py", str(self.path)]):
+            with patch("sys.stdout", new_callable=io.StringIO) as text:
+                compare()
+        pooled = next(s for s in text.getvalue().splitlines() if s.startswith("q5 all "))
+        self.assertEqual(pooled.split("|")[0].split(), ["q5", "all", "2", "2"])
+        self.assertEqual(pooled.split("|")[1].split()[1], "33.33")
 
     def test_pooled_time_excludes_first_tokens(self):
         row = self.rows[1]

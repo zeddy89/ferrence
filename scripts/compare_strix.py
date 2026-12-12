@@ -121,6 +121,8 @@ def main():
             settings.add(json.dumps([a.get(k) for k in (*SETTINGS, *CACHE_SETTINGS)], sort_keys=True))
             if a["case"] != "warmup":
                 cases[(a["model"], a["case"])].append((a, b))
+                if len(a.get("cases", [])) > 1:
+                    cases[(a["model"], "all")].append((a, b))
     if len(builds) != 1:
         raise ValueError("Compare a single pair of builds per invocation")
     if len(workloads) != 1:
