@@ -14,7 +14,7 @@ This page covers the root crate. For the standalone CUDA TP2 runtime, see [NVFP4
 | `--no-autoload` | `false` | Don't load `default_model` on startup; wait for first request or `/api/models/load` |
 | `--model <PATH>` | *(none)* | Single-model mode: path to shard 1 GGUF (auto-discovers sibling shards) |
 | `--served-model-name <NAME>` | `qwen4-35b-a3b` | Model ID reported by `GET /v1/models` in single-model mode (repeatable) |
-| `--dflash <PATH>` | *(none)* | Path to DFlash2 draft GGUF for speculative decoding |
+| `--dflash <PATH>` | *(none)* | Path to DFlash2 draft GGUF for speculative decoding. The gfx1151 selector uses eight rows, top-k 16 and rank 256. Use a matching feature projection, a batch of at least eight and either the full vocabulary or a shortlist of at least 16. |
 | `--draft-vocab <N>` | `0` | Lossless DFlash2 draft vocab shortlist (`98304` for 35B, `65536` for 177B, `0` = full 248K) |
 | `--ple <PATH>` | *(none)* | Optional separate PLE Engram GGUF |
 

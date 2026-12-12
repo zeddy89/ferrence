@@ -5,6 +5,29 @@ use std::os::raw::{c_int, c_void};
 use std::path::Path;
 use std::time::Instant;
 
+// The captured selector reads eight Q8_0 blocks per candidate, and
+// the host consumes exactly seven IDs followed by seven confidences.
+#[cfg(strix_halo)]
+fn check_strix_selector(
+    block: usize,
+    candidates: usize,
+    rank: usize,
+    max_batch: usize,
+    vocab: usize,
+    shortlist: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        (block, candidates, rank) == (8, 16, 256),
+        "Strix DFlash2 expects block size 8, top-k 16 and rank 256, got {block}/{candidates}/{rank}"
+    );
+    anyhow::ensure!(max_batch >= block, "DFlash2 needs --max-batch >= {block}");
+    anyhow::ensure!(
+        vocab >= candidates && (shortlist == 0 || shortlist >= candidates),
+        "DFlash2 needs at least {candidates} entries in both the vocabulary and shortlist"
+    );
+    Ok(())
+}
+
 struct DfTensor {
     buf: DevBuf,
     dtype: GgmlType,
@@ -163,10 +186,14 @@ impl DFlash2Drafter {
         let sel_rank = g.kv_u32("dflash.selector_rank")? as usize;
         let sel_top_k = g.kv_u32("dflash.selector_top_k")? as usize;
         #[cfg(strix_halo)]
-        anyhow::ensure!(
-            sel_top_k == 16 && n_vocab >= 16 && (draft_vocab == 0 || draft_vocab >= 16),
-            "Strix DFlash2 requires a top-16 selector and at least 16 vocabulary entries"
-        );
+        check_strix_selector(
+            block_size,
+            sel_top_k,
+            sel_rank,
+            max_batch,
+            n_vocab,
+            draft_vocab,
+        )?;
         let swa_window = g.kv_u32("dflash.attention.sliding_window").unwrap_or(2048) as usize;
         let causal = match g.kv.get("dflash.attention.causal") {
             Some(crate::gguf::GgufValue::Bool(b)) => *b,
@@ -181,6 +208,23 @@ impl DFlash2Drafter {
             .into_iter()
             .map(|x| x as usize)
             .collect();
+
+        #[cfg(strix_halo)]
+        {
+            let hp = crate::gguf::Qwen4HParams::from_gguf(target_gguf)?;
+            let projection = g.tensor_bytes("fc.weight")?.0;
+            // Tap offsets use the draft stride. Each feature must be written
+            // by a distinct layer before we take a suffix of the taps.
+            anyhow::ensure!(
+                embd == hp.n_embd
+                    && !target_layers.is_empty()
+                    && projection.dims == [target_layers.len() * embd, embd]
+                    && target_layers.iter().enumerate().all(|(i, &layer)| {
+                        layer < hp.n_layer && !target_layers[..i].contains(&layer)
+                    }),
+                "DFlash2 taps {target_layers:?} do not match the target and feature projection"
+            );
+        }
 
         // Borrow target's token_embd.weight when on same GPU (saves 286 MiB VRAM!), else copy to Stage 1 GPU
         let (_tok_embd_owned, tok_embd_ptr, tok_embd_dtype) = if let Some((ptr, dt)) = shared_tok_embd {
@@ -229,6 +273,9 @@ impl DFlash2Drafter {
 
         let f = |n: usize| DevBuf::alloc(dev, n * 4);
         let n_draft = block_size - 1;
+        let qx_cols = n_ff.max(5 * embd);
+        #[cfg(strix_halo)]
+        let qx_cols = qx_cols.max(target_layers.len() * embd);
         println!(
             "Loaded DFlash2 drafter on GPU {} in {:.2}s: {} layers, B={}, mask={}, taps={:?}, top_k={}, rank={}",
             dev, t0.elapsed().as_secs_f64(), n_layer, block_size, mask_token_id, target_layers, sel_top_k, sel_rank
@@ -260,7 +307,7 @@ impl DFlash2Drafter {
             ffn_h: f(block_size * n_ff),
             ffn_out: f(block_size * embd),
             embd_out: f(block_size * embd),
-            qx_tmp: DevBuf::alloc(dev, max_batch.max(block_size) * (n_ff.max(5 * embd) / 32) * 36),
+            qx_tmp: DevBuf::alloc(dev, max_batch.max(block_size) * (qx_cols / 32) * 36),
             logits_7: f(n_draft * n_vocab),
             sel_gate: f(n_draft * sel_rank),
             part_ids: f(n_draft * 512),
@@ -1309,8 +1356,27 @@ mod copy_draft_tests {
 }
 
 #[cfg(test)]
-mod ring_tests {
+mod draft_layout_tests {
     use super::needs_draft_rows;
+
+    #[cfg(strix_halo)]
+    #[test]
+    fn selector_fits_the_captured_kernel_and_verify_buffers() {
+        use super::check_strix_selector as check;
+        assert!(check(8, 16, 256, 8, 248320, 0).is_ok());
+        assert!(check(8, 16, 256, 512, 248320, 98304).is_ok());
+        for (block, k, rank, batch, vocab, shortlist) in [
+            (7, 16, 256, 8, 32, 16),
+            (9, 16, 256, 16, 32, 16),
+            (8, 32, 256, 8, 32, 16),
+            (8, 16, 128, 8, 32, 16),
+            (8, 16, 256, 7, 32, 16),
+            (8, 16, 256, 8, 15, 16),
+            (8, 16, 256, 8, 32, 15),
+        ] {
+            assert!(check(block, k, rank, batch, vocab, shortlist).is_err());
+        }
+    }
 
     #[test]
     fn retained_rows_cover_every_slot_at_each_checkpoint() {
