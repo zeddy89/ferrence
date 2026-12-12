@@ -16,6 +16,14 @@ def name(row):
     return row["Kernel_Name"].split("(", 1)[0].removeprefix("void ")
 
 
+def projection(kernel):
+    # A common subset of high-traffic verifier kernels in all three
+    # weight formats. Exclude WMMA prefill and split-K reductions.
+    return kernel.startswith(("k_moe_gate_up_grouped", "k_moe_down_grouped",
+                              "k_gemm_dp4a_tile<8,", "k_gemm_dp4a_tile_splitk<8,",
+                              "k_q6k_direct_xsum_tpl<8>"))
+
+
 def timestamps(row):
     return int(row["Start_Timestamp"]), int(row["End_Timestamp"])
 
@@ -44,11 +52,15 @@ def trace(rows, batches, rounds):
         print(f"{label} n={count} launches={(hi-lo)/count:.1f} elapsed={(stop-begin)/scale:.3f} "
               f"kernel_sum={sum(costs.values())/scale:.3f} "
               f"no_kernel={(stop-begin-covered)/scale:.3f} ms per step")
+        if label == "M8":
+            elapsed = sum(ns for k, ns in costs.items() if projection(k))
+            print(f"Selected projections {elapsed/scale:.3f} ms per step, "
+                  f"{100*elapsed/(stop-begin):.1f}% of elapsed time")
         for k, ns in costs.most_common(12):
             print(f"{ns/scale:7.3f} ms  {k}")
 
 
-def counters(rows):
+def counters(rows, rounds=None):
     # Empirical request units on gfx1151, calibrated with a 256 MiB copy.
     # This measures requests at the counter, including effects of caching.
     keys = ("GCEA_RDRAM_SIZE_REQ_sum", "GCEA_WDRAM_SIZE_REQ_sum")
@@ -60,10 +72,20 @@ def counters(rows):
     if not dispatch or any(len(v) != 2 for v in dispatch.values()):
         raise ValueError(f"Need both counters per dispatch, {keys}")
     rates = defaultdict(list)
+    requested = duration = 0
     for (_, _, kernel, start, end), counts in dispatch.items():
         if end <= start:
             raise ValueError("Invalid kernel duration")
-        rates[kernel].append(32 * sum(counts.values()) / (end - start))
+        size = 32 * sum(counts.values())
+        rates[kernel].append(size / (end - start))
+        if projection(kernel):
+            requested += size
+            duration += end - start
+    if duration and rounds:
+        # Unlike the time trace, this includes all four warm-ups and
+        # the last round. Count both reads and writes in decimal GB.
+        print(f"Selected projections {requested / (1e9 * (rounds + 4)):.3f} GB per step, "
+              f"{requested / duration:.1f} GB/s")
     for kernel, vals in sorted(rates.items()):
         print(f"{median(vals):7.1f} GB/s  n={len(vals):5d}  {kernel}")
 
@@ -71,17 +93,18 @@ def counters(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
-    parser.add_argument("--rounds", type=int, default=16)
+    parser.add_argument("--rounds", type=int,
+                        help="Measured M8 rounds (default 16 for traces, required for bytes per step)")
     parser.add_argument("--batches", type=int, default=1, help="Number of prompt batches")
     args = parser.parse_args()
     with args.file.open() as file:
         rows = list(csv.DictReader(file))
-    if not rows or args.batches < 1:
+    if not rows or args.batches < 1 or (args.rounds is not None and args.rounds < 1):
         parser.error("Need a nonempty trace and at least one prompt batch")
     if "Counter_Name" in rows[0]:
-        counters(rows)
+        counters(rows, args.rounds)
     else:
-        trace(rows, args.batches, args.rounds)
+        trace(rows, args.batches, args.rounds or 16)
 
 
 if __name__ == "__main__":

@@ -89,6 +89,11 @@ class BenchmarkTests(unittest.TestCase):
         with patch("sys.stdout", new_callable=io.StringIO) as output:
             counters(rows)
         self.assertIn("200.0 GB/s", output.getvalue())
+        for r in rows:
+            r.update(Kernel_Name="k_moe_gate_up_grouped_dp4a<13>()", Counter_Value=156250000)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            counters(rows, 6)
+        self.assertIn("1.000 GB per step", output.getvalue())
         rows[1]["Dispatch_Id"] = "2"
         with self.assertRaises(ValueError):
             counters(rows)
