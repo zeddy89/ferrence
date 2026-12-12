@@ -1,5 +1,5 @@
 use crate::ffi::{
-    fc_device_count, fc_device_info, FerrenceDeviceInfo,
+    alloc_page_aligned_zeroed, fc_device_count, fc_device_info, FerrenceDeviceInfo,
     cuda_check, fc_event_create, fc_event_destroy, fc_memcpy_d2h, fc_memcpy_d2h_async,
     fc_memcpy_h2d, fc_memcpy_h2d_async, fc_set_device, fc_stream_sync, DevBuf, PinnedHostBuf,
 };
@@ -8,10 +8,10 @@ use crate::weights::GpuTensor;
 use anyhow::Result;
 use std::os::raw::{c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 extern "C" {
-    fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
     fn free(ptr: *mut c_void);
 
     // CUDA hybrid helpers (cuda/qwen4_ops.cu, cuda/gemv.cu, cuda/prefill_blas_impl.cuh)
@@ -169,7 +169,7 @@ pub fn hip_check(code: c_int, what: &str) {
 
 #[inline]
 pub fn align64(x: usize) -> usize {
-    (x + 63) & !63
+    x.checked_next_multiple_of(64).expect("hybrid alignment overflow")
 }
 
 /// Auto-detect (hot_dev, cold_dev) for Hybrid mode and configure `fhc_set_device(cold_dev)`.
@@ -349,11 +349,11 @@ impl HybridLayerCold {
 /// Shared zero-copy dual-vendor (NVIDIA CUDA <-> AMD HIP) ring buffer + scratch on RTX 4080.
 pub struct HybridBridge {
     pub cuda_dev: c_int,
-    pub tx_host: *mut c_void,
+    tx_host: NonNull<u8>,
     pub tx_cuda_dev: *mut c_void,
     pub tx_hip_dev: *mut c_void,
     pub tx_bytes: usize,
-    pub rx_host: *mut c_void,
+    rx_host: NonNull<u8>,
     pub rx_cuda_dev: *mut c_void,
     pub rx_hip_dev: *mut c_void,
     pub rx_bytes: usize,
@@ -408,22 +408,31 @@ impl RebalanceState {
 
 impl HybridBridge {
     pub fn new(cuda_dev: c_int, max_batch: usize, embd: usize, inter: usize, top_k: usize) -> Self {
+        // Keep the 64-byte TX header and the RX sequence cache line inside
+        // their allocations even when model dimensions would overflow usize.
+        let (_, _, off_qx) = Self::tx_offsets(max_batch, top_k);
+        let tx_bytes = max_batch.checked_mul(embd / 32)
+            .and_then(|blocks| blocks.checked_mul(36))
+            .and_then(|bytes| off_qx.checked_add(bytes))
+            .and_then(|bytes| bytes.checked_next_multiple_of(4096))
+            .expect("hybrid TX size overflow");
+        let out_bytes = max_batch.checked_mul(embd).and_then(|n| n.checked_mul(4))
+            .expect("hybrid output size overflow");
+        let off_rx_seq = align64(out_bytes);
+        let rx_bytes = off_rx_seq.checked_add(64)
+            .and_then(|bytes| bytes.checked_next_multiple_of(4096))
+            .expect("hybrid RX size overflow");
+
         hip_check(
             unsafe { fhc_init(max_batch as c_int, embd as c_int, inter as c_int, top_k as c_int) },
             "fhc_init",
         );
 
-        let total_slots = max_batch * top_k;
-        let off_cids = 64usize;
-        let off_cwts = off_cids + align64(total_slots * 4);
-        let off_qx = off_cwts + align64(total_slots * 4);
-        let qx_bytes = max_batch * (embd / 32) * 36;
-        let tx_bytes = ((off_qx + qx_bytes) + 4095) & !4095;
-        let off_rx_seq = align64(max_batch * embd * 4);
-        let rx_bytes = ((off_rx_seq + 64) + 4095) & !4095;
-
-        let mut tx_host: *mut c_void = std::ptr::null_mut();
-        let mut rx_host: *mut c_void = std::ptr::null_mut();
+        // Both GPUs map the same page-aligned, zeroed host rings until Drop.
+        let tx_host = alloc_page_aligned_zeroed(tx_bytes);
+        let rx_host = alloc_page_aligned_zeroed(rx_bytes);
+        let tx_ptr = tx_host.as_ptr().cast();
+        let rx_ptr = rx_host.as_ptr().cast();
         let mut tx_cuda_dev: *mut c_void = std::ptr::null_mut();
         let mut rx_cuda_dev: *mut c_void = std::ptr::null_mut();
         let mut tx_hip_dev: *mut c_void = std::ptr::null_mut();
@@ -432,29 +441,21 @@ impl HybridBridge {
         let rx_use_dma = std::env::var("FERRENCE_RX_ZC").map_or(default_rx_dma, |v| v != "1");
         let rx_use_spin = std::env::var("FERRENCE_RX_SPIN").map_or(true, |v| v != "0");
 
-        {
-            // Unified 4 KiB-aligned zero-copy shared ring buffer: works identically across
-            // CUDA+HIP, Dual-HIP on ROCm (global KFD mapping), and Dual-HIP on libhrx (per-device import).
-            unsafe {
-                assert_eq!(posix_memalign(&mut tx_host, 4096, tx_bytes), 0, "posix_memalign tx");
-                assert_eq!(posix_memalign(&mut rx_host, 4096, rx_bytes), 0, "posix_memalign rx");
-                std::ptr::write_bytes(tx_host as *mut u8, 0, tx_bytes);
-                std::ptr::write_bytes(rx_host as *mut u8, 0, rx_bytes);
-            }
-            cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid set_dev");
-            cuda_check(unsafe { fc_host_register_mapped(tx_host, tx_bytes) }, "hostRegister tx");
-            cuda_check(unsafe { fc_host_register_mapped(rx_host, rx_bytes) }, "hostRegister rx");
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut tx_cuda_dev, tx_host) }, "hostGetDevPtr tx");
-            cuda_check(unsafe { fc_host_get_device_pointer(&mut rx_cuda_dev, rx_host) }, "hostGetDevPtr rx");
-            hip_check(unsafe { fhc_register_shared(tx_host, tx_bytes, &mut tx_hip_dev) }, "cold hipHostRegister tx");
-            hip_check(unsafe { fhc_register_shared(rx_host, rx_bytes, &mut rx_hip_dev) }, "cold hipHostRegister rx");
-            cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid restore hot_dev");
-        }
+        cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid set_dev");
+        cuda_check(unsafe { fc_host_register_mapped(tx_ptr, tx_bytes) }, "hostRegister tx");
+        cuda_check(unsafe { fc_host_register_mapped(rx_ptr, rx_bytes) }, "hostRegister rx");
+        cuda_check(unsafe { fc_host_get_device_pointer(&mut tx_cuda_dev, tx_ptr) }, "hostGetDevPtr tx");
+        cuda_check(unsafe { fc_host_get_device_pointer(&mut rx_cuda_dev, rx_ptr) }, "hostGetDevPtr rx");
+        hip_check(unsafe { fhc_register_shared(tx_ptr, tx_bytes, &mut tx_hip_dev) }, "cold hipHostRegister tx");
+        hip_check(unsafe { fhc_register_shared(rx_ptr, rx_bytes, &mut rx_hip_dev) }, "cold hipHostRegister rx");
+        cuda_check(unsafe { fc_set_device(cuda_dev) }, "hybrid restore hot_dev");
+        assert!(!tx_cuda_dev.is_null() && !rx_cuda_dev.is_null(), "null hot GPU ring mapping");
+        assert!(!tx_hip_dev.is_null() && !rx_hip_dev.is_null(), "null cold GPU ring mapping");
 
-        let hot_ids_dev = DevBuf::alloc_zero(cuda_dev, total_slots * 4);
+        let hot_ids_dev = DevBuf::alloc_zero(cuda_dev, max_batch * top_k * 4);
         let tx_seq_dev = DevBuf::alloc_zero(cuda_dev, 8);
         let tx_dev = DevBuf::alloc_zero(cuda_dev, tx_bytes);
-        let cold_out_dev = DevBuf::alloc_zero(cuda_dev, max_batch * embd * 4);
+        let cold_out_dev = DevBuf::alloc_zero(cuda_dev, out_bytes);
         let mut ev_tx: *mut c_void = std::ptr::null_mut();
         cuda_check(unsafe { fc_event_create(&mut ev_tx) }, "hybrid ev_tx");
 
@@ -479,8 +480,8 @@ impl HybridBridge {
             tx_seq: AtomicU64::new(0),
             tx_seq_dev,
             rx_seq: AtomicU64::new(0),
-            rx_seq_host: unsafe { (rx_host as *mut u8).add(off_rx_seq) as *mut u64 },
-            rx_seq_hip: unsafe { (rx_hip_dev as *mut u8).add(off_rx_seq) as *mut u64 },
+            rx_seq_host: unsafe { rx_host.as_ptr().add(off_rx_seq).cast() },
+            rx_seq_hip: rx_hip_dev.cast::<u8>().wrapping_add(off_rx_seq).cast(),
             rx_use_spin,
             rx_use_dma,
             hot_ids_dev,
@@ -503,17 +504,42 @@ impl HybridBridge {
     }
 
     pub fn tx_offsets(m: usize, top_k: usize) -> (usize, usize, usize) {
-        let total_slots = m * top_k;
+        let slot_bytes = m.checked_mul(top_k).and_then(|n| n.checked_mul(4))
+            .expect("hybrid slot size overflow");
+        let stride = align64(slot_bytes);
         let off_cids = 64usize;
-        let off_cwts = off_cids + align64(total_slots * 4);
-        let off_qx = off_cwts + align64(total_slots * 4);
+        let off_cwts = off_cids.checked_add(stride).expect("hybrid weight offset overflow");
+        let off_qx = off_cwts.checked_add(stride).expect("hybrid QX offset overflow");
         (off_cids, off_cwts, off_qx)
+    }
+
+    #[inline]
+    pub(crate) fn tx_host_ptr(&self) -> *mut c_void {
+        self.tx_host.as_ptr().cast()
+    }
+
+    /// Read the zero-copy sequence and cold count in one volatile load.
+    ///
+    /// # Safety
+    /// Poll only during the GPU's aligned 64-bit header protocol or after
+    /// stream/event synchronization. Never poll during a DMA copy.
+    #[inline]
+    pub(crate) unsafe fn tx_header(&self) -> u64 {
+        // The page-aligned TX allocation starts with a zeroed 64-byte header.
+        unsafe { self.tx_host.cast::<u64>().read_volatile() }
+    }
+
+    /// # Safety
+    /// The TX DMA completion event must have been synchronized before reading.
+    #[inline]
+    pub(crate) unsafe fn tx_cold_count(&self) -> usize {
+        unsafe { self.tx_host.cast::<i32>().read_volatile() as usize }
     }
 
     pub fn copy_cold_out_h2d(&self, m: usize, embd: usize, stream: *mut c_void) {
         let bytes = m * embd * 4;
         cuda_check(
-            unsafe { fc_memcpy_h2d_async(self.cold_out_dev.ptr, self.rx_host, bytes, stream) },
+            unsafe { fc_memcpy_h2d_async(self.cold_out_dev.ptr, self.rx_host.as_ptr().cast(), bytes, stream) },
             "hybrid cold_out h2d",
         );
     }
@@ -889,19 +915,31 @@ impl Drop for HybridBridge {
     fn drop(&mut self) {
         unsafe {
             if !self.ev_tx.is_null() { let _ = fc_event_destroy(self.ev_tx); }
-            {
-                let _ = fhc_unregister_shared(self.tx_host);
-                let _ = fhc_unregister_shared(self.rx_host);
-                let _ = fc_set_device(self.cuda_dev);
-                let _ = fc_host_unregister(self.tx_host);
-                let _ = fc_host_unregister(self.rx_host);
-                free(self.tx_host);
-                free(self.rx_host);
-            }
+            let tx = self.tx_host_ptr();
+            let rx = self.rx_host.as_ptr().cast();
+            let _ = fhc_unregister_shared(tx);
+            let _ = fhc_unregister_shared(rx);
+            let _ = fc_set_device(self.cuda_dev);
+            let _ = fc_host_unregister(tx);
+            let _ = fc_host_unregister(rx);
+            free(tx);
+            free(rx);
         }
     }
 }
 
+// These layout checks run on CPU-only CI, which skips the GPU tests below.
+#[test]
+fn tx_offsets_reserve_header_and_align_each_payload() {
+    assert_eq!(HybridBridge::tx_offsets(1, 8), (64, 128, 192));
+    assert_eq!(HybridBridge::tx_offsets(9, 10), (64, 448, 832));
+}
+
+#[test]
+#[should_panic(expected = "hybrid slot size overflow")]
+fn tx_offsets_reject_overflow_in_release_builds() {
+    let _ = HybridBridge::tx_offsets(usize::MAX / 4 + 1, 1);
+}
 
 /// Derive the sibling adaptive live profile path (e.g. `qwen4_hot_experts.txt` -> `qwen4_hot_experts.live.txt`)
 /// so the calibrated baseline profile is never overwritten.
@@ -1371,7 +1409,7 @@ mod tests {
                 "test d2h hot_ids",
             );
             let cold_ids_slice = unsafe {
-                std::slice::from_raw_parts((bridge.tx_host as *const u8).add(off_cids) as *const i32, chunk_slots)
+                std::slice::from_raw_parts(bridge.tx_host.as_ptr().add(off_cids).cast::<i32>(), chunk_slots)
             };
             for i in 0..chunk_slots {
                 let eid = base + i;
@@ -1640,14 +1678,14 @@ mod tests {
                     "e2e pack zc",
                 );
                 cuda_check(unsafe { fc_stream_sync(stream) }, "e2e zc sync");
-                let packed = unsafe { std::ptr::read_volatile(bridge.tx_host as *const u64) };
+                let packed = unsafe { bridge.tx_header() };
                 (packed & 0xFFFF_FFFF) as usize
             } else {
                 cuda_check(
                     unsafe {
                         fc_moe_split_pack_tx(
                             eids_dev.as_i32(), ewts_dev.as_f32(), hc.expert_map_cuda.as_i32(),
-                            qx_dev.ptr, bridge.hot_ids_dev.as_i32_mut(), bridge.tx_dev.ptr, bridge.tx_host,
+                            qx_dev.ptr, bridge.hot_ids_dev.as_i32_mut(), bridge.tx_dev.ptr, bridge.tx_host_ptr(),
                             std::ptr::null_mut(), m as c_int, top_k as c_int, nb_k as c_int,
                             bridge.ev_tx, stream,
                         )
@@ -1655,7 +1693,7 @@ mod tests {
                     "e2e pack dma",
                 );
                 cuda_check(unsafe { fc_event_sync(bridge.ev_tx) }, "e2e dma sync");
-                unsafe { std::ptr::read_volatile(bridge.tx_host as *const i32) as usize }
+                unsafe { bridge.tx_cold_count() }
             };
             assert!(n_cold_batch > 0, "expected cold work for m={m}");
             let (off_cids, off_cwts, off_qx) = HybridBridge::tx_offsets(m, top_k);
@@ -1677,7 +1715,7 @@ mod tests {
                 "e2e fhc_moe_cold_run_async",
             );
             hip_check(unsafe { fhc_sync() }, "e2e fhc_sync");
-            let out = unsafe { std::slice::from_raw_parts(bridge.rx_host as *const f32, m * embd) }.to_vec();
+            let out = unsafe { std::slice::from_raw_parts(bridge.rx_host.as_ptr().cast::<f32>(), m * embd) }.to_vec();
             for &v in &out {
                 assert!(v.is_finite(), "non-finite cold MoE output for m={m}: {v}");
             }
@@ -1863,12 +1901,12 @@ mod tests {
         cuda_check(unsafe {
             fc_moe_split_pack_tx(
                 eids9_dev.as_i32(), ewts9_dev.as_f32(), map_dev.as_i32(), qx_dev.ptr,
-                bridge.hot_ids_dev.as_i32_mut(), bridge.tx_dev.ptr, bridge.tx_host,
+                bridge.hot_ids_dev.as_i32_mut(), bridge.tx_dev.ptr, bridge.tx_host_ptr(),
                 std::ptr::null_mut(), 9, top_k as c_int, nb_k as c_int, bridge.ev_tx, stream,
             )
         }, "tx_hdr pack_tx");
         cuda_check(unsafe { fc_event_sync(bridge.ev_tx) }, "tx_hdr ev_sync");
-        let hdr_after_dma = unsafe { std::ptr::read_volatile(bridge.tx_host as *const u64) };
+        let hdr_after_dma = unsafe { bridge.tx_header() };
         assert_eq!(hdr_after_dma >> 32, 0, "DMA pack leaked non-zero high seq word: {hdr_after_dma:#x}");
         assert_eq!(hdr_after_dma & 0xFFFF_FFFF, 90);
 
@@ -1883,7 +1921,7 @@ mod tests {
             )
         }, "tx_hdr pack_zc");
         cuda_check(unsafe { fc_stream_sync(stream) }, "tx_hdr zc_sync");
-        let hdr_after_zc = unsafe { std::ptr::read_volatile(bridge.tx_host as *const u64) };
+        let hdr_after_zc = unsafe { bridge.tx_header() };
         assert_eq!(hdr_after_zc >> 32, seq);
         assert_eq!(hdr_after_zc & 0xFFFF_FFFF, 80);
 
@@ -1974,7 +2012,7 @@ mod tests {
 
             let n_cold_slots = cids.iter().filter(|&&id| id >= 0).count() as c_int;
             unsafe {
-                let tx = br.tx_host as *mut u8;
+                let tx = br.tx_host.as_ptr();
                 std::ptr::copy_nonoverlapping(cids.as_ptr() as *const u8, tx.add(off_cids), cids.len() * 4);
                 std::ptr::copy_nonoverlapping(cwts.as_ptr() as *const u8, tx.add(off_cwts), cwts.len() * 4);
                 std::ptr::copy_nonoverlapping(qx_bytes.as_ptr(), tx.add(off_qx), qx_bytes.len());
@@ -1995,7 +2033,7 @@ mod tests {
                 );
                 hip_check(fhc_sync(), "q8_0 e2e sync");
             }
-            let got = unsafe { std::slice::from_raw_parts(br.rx_host as *const f32, m * n_dim) };
+            let got = unsafe { std::slice::from_raw_parts(br.rx_host.as_ptr().cast::<f32>(), m * n_dim) };
 
             let mut max_err = 0.0f32;
             for t in 0..m {
@@ -2108,7 +2146,7 @@ mod tests {
 
             let n_cold = cids.iter().filter(|&&id| id >= 0).count() as c_int;
             unsafe {
-                let tx = br.tx_host as *mut u8;
+                let tx = br.tx_host.as_ptr();
                 std::ptr::copy_nonoverlapping(cids.as_ptr() as *const u8, tx.add(off_cids), cids.len() * 4);
                 std::ptr::copy_nonoverlapping(cwts.as_ptr() as *const u8, tx.add(off_cwts), cwts.len() * 4);
                 std::ptr::copy_nonoverlapping(qx_bytes.as_ptr(), tx.add(off_qx), qx_bytes.len());
@@ -2126,7 +2164,7 @@ mod tests {
                 ), "bf16 cold run");
                 hip_check(fhc_sync(), "bf16 cold sync");
             }
-            let got = unsafe { std::slice::from_raw_parts(br.rx_host as *const f32, m * n_dim) };
+            let got = unsafe { std::slice::from_raw_parts(br.rx_host.as_ptr().cast::<f32>(), m * n_dim) };
 
             // Exact CPU reference
             let mut max_err = 0.0f32;

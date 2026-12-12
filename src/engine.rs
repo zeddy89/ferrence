@@ -1748,7 +1748,7 @@ impl Qwen4Engine {
                     cuda_check(crate::hybrid::fc_moe_split_pack_tx(
                         s.expert_ids.as_i32(), s.expert_wts.as_f32(),
                         hc_cold.expert_map_cuda.as_i32(), s.qx_cur.ptr,
-                        br.hot_ids_dev.as_i32_mut(), br.tx_dev.ptr, br.tx_host,
+                        br.hot_ids_dev.as_i32_mut(), br.tx_dev.ptr, br.tx_host_ptr(),
                         hist_ptr, m, top_k, embd / 32, br.ev_tx, s.stream,
                     ), "hyb_split_pack_tx");
                     0
@@ -1808,14 +1808,14 @@ impl Qwen4Engine {
                 let n_cold = if use_zc {
                     cuda_check(crate::hybrid::fc_stream_query(s.stream), "hyb_stream_kick");
                     let packed = loop {
-                        let v = std::ptr::read_volatile(br.tx_host as *const u64);
+                        let v = br.tx_header();
                         if (v >> 32) == tx_seq_val { break v; }
                         std::hint::spin_loop();
                     };
                     (packed & 0xFFFF_FFFF) as usize
                 } else {
                     cuda_check(crate::hybrid::fc_event_sync(br.ev_tx), "hyb_ev_tx");
-                    std::ptr::read_volatile(br.tx_host as *const i32) as usize
+                    br.tx_cold_count()
                 };
                 br.ns_ev_tx.fetch_add(t_ev0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 let total_slots = (m as usize) * (top_k as usize);
@@ -2605,7 +2605,7 @@ impl Qwen4Engine {
             let n_cold = unsafe {
                 cuda_check(crate::hybrid::fc_stream_query(stream), "hybg_kick");
                 let packed = loop {
-                    let v = std::ptr::read_volatile(br.tx_host as *const u64);
+                    let v = br.tx_header();
                     if (v >> 32) == sv {
                         break v;
                     }

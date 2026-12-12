@@ -5,6 +5,34 @@
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool write_logits(const char* path, const float* logits, size_t count) {
+    // Validate the opened file before truncating it, including on repeat runs.
+    const int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) { perror(path); return false; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+        fprintf(stderr, "Expected a private, singly linked regular file at %s\n", path);
+        close(fd);
+        return false;
+    }
+    if (fchmod(fd, 0600) != 0 || ftruncate(fd, 0) != 0) {
+        perror(path);
+        close(fd);
+        return false;
+    }
+    FILE* f = fdopen(fd, "wb");
+    if (!f) { perror(path); close(fd); return false; }
+    const bool written = fwrite(logits, sizeof(float), count, f) == count;
+    if (fclose(f) != 0 || !written) {
+        fprintf(stderr, "Failed to write logits to %s\n", path);
+        return false;
+    }
+    return true;
+}
 
 int main(int argc, char** argv) {
     if (argc < 4) { fprintf(stderr, "usage: ref_logits <model> <prompt> <out.bin> [n_gen]\n"); return 1; }
@@ -40,9 +68,7 @@ int main(int argc, char** argv) {
 
     int n_vocab = llama_vocab_n_tokens(vocab);
     const float* logits = llama_get_logits_ith(ctx, -1);
-    FILE* f = fopen(outpath, "wb");
-    fwrite(logits, sizeof(float), n_vocab, f);
-    fclose(f);
+    if (!write_logits(outpath, logits, n_vocab)) return 1;
 
     std::vector<std::pair<float, int>> top;
     top.reserve(n_vocab);

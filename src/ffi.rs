@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
+use std::ptr::NonNull;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -512,6 +513,39 @@ pub fn cuda_check(rc: c_int, ctx: &str) {
     }
 }
 
+// Native allocators return a status and fill an out-pointer. Check both
+// before using the memory, including in release builds.
+fn checked_host_ptr(ptr: *mut c_void, alignment: usize) -> NonNull<u8> {
+    let ptr = NonNull::new(ptr.cast::<u8>()).expect("host allocation returned null");
+    assert_eq!(ptr.as_ptr() as usize % alignment, 0, "misaligned host allocation");
+    ptr
+}
+
+fn mapped_size(bytes: usize) -> usize {
+    bytes.max(1).checked_next_multiple_of(4096)
+        .filter(|&size| size <= isize::MAX as usize)
+        .expect("mapped host allocation too large")
+}
+
+fn alloc_page_aligned(bytes: usize) -> NonNull<u8> {
+    extern "C" {
+        fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
+    }
+    assert_eq!(mapped_size(bytes), bytes, "expected a positive whole number of pages");
+    let mut ptr = std::ptr::null_mut();
+    let rc = unsafe { posix_memalign(&mut ptr, 4096, bytes) };
+    assert_eq!(rc, 0, "posix_memalign failed");
+    checked_host_ptr(ptr, 4096)
+}
+
+/// The caller owns the allocation and must release it with free after unmapping.
+pub(crate) fn alloc_page_aligned_zeroed(bytes: usize) -> NonNull<u8> {
+    let ptr = alloc_page_aligned(bytes);
+    // SAFETY: posix_memalign returned a checked, writable block of this size.
+    unsafe { ptr.as_ptr().write_bytes(0, bytes) };
+    ptr
+}
+
 pub struct DevBuf {
     pub dev: c_int,
     pub ptr: *mut c_void,
@@ -536,19 +570,13 @@ impl DevBuf {
     /// Allocate page-aligned zeroed host RAM and register it as zero-copy mapped
     /// GPU-accessible memory (used for Tier-1 KV spill past `vram_ctx`).
     pub fn alloc_host_mapped_zero(dev: c_int, bytes: usize) -> Self {
-        extern "C" {
-            fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
-        }
-        let aligned = (bytes.max(16) + 4095) & !4095;
-        let mut host_ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            assert_eq!(posix_memalign(&mut host_ptr, 4096, aligned), 0, "posix_memalign host_mapped_zero");
-            std::ptr::write_bytes(host_ptr as *mut u8, 0, aligned);
-        }
+        let aligned = mapped_size(bytes);
+        let host_ptr = alloc_page_aligned_zeroed(aligned).as_ptr().cast();
         cuda_check(unsafe { fc_set_device(dev) }, "host_mapped_zero set_dev");
         cuda_check(unsafe { fc_host_register_mapped(host_ptr, aligned) }, "host_mapped_zero register");
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();
         cuda_check(unsafe { fc_host_get_device_pointer(&mut dev_ptr, host_ptr) }, "host_mapped_zero get_dev_ptr");
+        assert!(!dev_ptr.is_null(), "null mapped device pointer");
         Self {
             dev,
             ptr: dev_ptr,
@@ -560,22 +588,19 @@ impl DevBuf {
     /// Allocate page-aligned host RAM, copy `data`, and register it as zero-copy mapped
     /// device memory (`cudaHostRegisterMapped` / `hipHostRegisterMapped`).
     pub fn upload_host_mapped(dev: c_int, data: &[u8]) -> Self {
-        extern "C" {
-            fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
-        }
-        let aligned = (data.len().max(16) + 4095) & !4095;
-        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        let aligned = mapped_size(data.len());
+        let ptr = alloc_page_aligned(aligned).as_ptr();
+        // Initialize each byte once, even for large mapped weights.
         unsafe {
-            assert_eq!(posix_memalign(&mut host_ptr, 4096, aligned), 0, "posix_memalign host_mapped");
-            std::ptr::copy_nonoverlapping(data.as_ptr(), host_ptr as *mut u8, data.len());
-            if aligned > data.len() {
-                std::ptr::write_bytes((host_ptr as *mut u8).add(data.len()), 0, aligned - data.len());
-            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            ptr.add(data.len()).write_bytes(0, aligned - data.len());
         }
+        let host_ptr = ptr.cast();
         cuda_check(unsafe { fc_set_device(dev) }, "host_mapped set_dev");
         cuda_check(unsafe { fc_host_register_mapped(host_ptr, aligned) }, "host_mapped register");
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();
         cuda_check(unsafe { fc_host_get_device_pointer(&mut dev_ptr, host_ptr) }, "host_mapped get_dev_ptr");
+        assert!(!dev_ptr.is_null(), "null mapped device pointer");
         Self {
             dev,
             ptr: dev_ptr,
@@ -638,7 +663,8 @@ impl PinnedHostBuf {
     pub fn alloc(bytes: usize) -> Self {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         cuda_check(unsafe { fc_malloc_host(&mut ptr, bytes.max(16)) }, "fc_malloc_host");
-        Self { ptr, bytes }
+        let ptr = checked_host_ptr(ptr, std::mem::align_of::<i32>());
+        Self { ptr: ptr.as_ptr().cast(), bytes }
     }
 }
 
