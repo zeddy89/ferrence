@@ -2,6 +2,8 @@
 
 This crate runs Qwen4-35B-A3B NVFP4 with tensor parallelism across two CUDA devices. It includes the Basalt v2 loader, DFlash2 speculative decoding, a prefix cache and an OpenAI-compatible server. The [root crate](../README.md) has separate build instructions for GGUF, HIP, hybrid and vision workloads.
 
+The [latest TP2 comparison](benchmarks/verification.md) covers 168 requests, matched Basalt inputs and numerical checks against BF16. On an RTX 5080 and RTX 4080, the original 90-request suite improved from 441 to 490 tok/s. Cold prefill at 33K rose from 6,149 to 9,542 tok/s. See [the tested settings](benchmarks/verification.md#reproduction) before enabling tree verification or lossy Q8 transfers. Generated text can change.
+
 The [initial single-user benchmarks](benchmarks/README.md) cover overlapping transfers during prefill and reusing unchanged KV rows when a conversation continues. The [DFlash2 benchmarks](benchmarks/dflash.md) compare the next round of changes to how the server proposes and verifies tokens.
 
 The [nine-drafter comparison](benchmarks/drafters.md) measures coding, chat, long prompts and slow requests. It includes [instructions for converting compatible BF16 weights](benchmarks/drafters.md#compatibility-and-reproduction) to Q8_0. The TP2 selector supports eight positions, 16 candidates and rank 256. Check the checkpoint metadata before converting.
