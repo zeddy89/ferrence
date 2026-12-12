@@ -6,7 +6,7 @@ use crate::telemetry::{
     format_hms, ActiveRequestInfo, HybridTimingSnapshot, ModelCatalogEntry, RecentRequest,
     TelemetryHandle, HEX_COUNT,
 };
-use crate::tp_engine::RunEngine;
+use crate::tp_engine::{RunEngine, VerifyOutput};
 
 const WEB_HTML: &str = include_str!("../web/index.html");
 const WEB_CSS: &str = include_str!("../web/app.css");
@@ -374,11 +374,16 @@ fn build_probs_from_topk(
     if cands.len() < k {
         return None;
     }
-    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Keep the same deterministic tie order, but only sort the winners.
+    let order = |a: &(i32, f32), b: &(i32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if k < cands.len() {
+        cands.select_nth_unstable_by(k, order);
+        cands.truncate(k);
+    }
+    cands.sort_unstable_by(order);
     if n_vocab > TOPK_CANDIDATES && cands[k - 1].1 <= floor_val {
         return None;
     }
-    cands.truncate(k);
     Some(normalize_top_candidates(&cands, temp, top_p, min_p))
 }
 
@@ -2256,37 +2261,21 @@ pub fn serve(
                 block[0] = slot.pending_tok;
                 block[1..8].copy_from_slice(&drafts);
                 let t_ver = Instant::now();
-                let result = match (&tree, &mut *eng) {
-                    (Some(t), RunEngine::Tp2(tp)) => tp.forward_tree(t),
-                    _ => eng.forward_dflash_step(&block[..m_use], true, true),
-                };
-                let target_next = match result {
+                let result = match eng.verify_draft(&block[..m_use], tree.as_ref(), slot.need_logits) {
                     Ok(v) => v,
                     Err(_) => break,
                 };
                 let verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
                 let mut visited = [0; 8];
-                let mut emitted: Vec<i32> = if slot.need_logits {
-                    let (vals, ids) = eng.extract_verify_topk(m_use);
-                    let n_vocab = eng.hp().n_vocab;
-                    let get_row_probs = |row: usize, emitted_in_round: &[i32]| {
-                        let off = row * TOPK_CANDIDATES;
-                        build_probs_from_topk(
-                            &vals[off..off + TOPK_CANDIDATES],
-                            &ids[off..off + TOPK_CANDIDATES],
-                            n_vocab,
-                            slot.req.temp,
-                            slot.req.top_k,
-                            slot.req.top_p,
-                            slot.req.min_p,
-                            slot.req.penalties,
-                            &slot.gen_counts,
-                            emitted_in_round,
-                        )
-                        .unwrap_or_else(|| {
-                            let full = eng.read_verify_logits_row(row);
-                            build_probs_from_full_logits(
-                                &full,
+                let mut emitted = match result {
+                    VerifyOutput::Candidates(vals, ids) => {
+                        let n_vocab = eng.hp().n_vocab;
+                        let get_row_probs = |row: usize, emitted_in_round: &[i32]| {
+                            let off = row * TOPK_CANDIDATES;
+                            build_probs_from_topk(
+                                &vals[off..off + TOPK_CANDIDATES],
+                                &ids[off..off + TOPK_CANDIDATES],
+                                n_vocab,
                                 slot.req.temp,
                                 slot.req.top_k,
                                 slot.req.top_p,
@@ -2295,33 +2284,49 @@ pub fn serve(
                                 &slot.gen_counts,
                                 emitted_in_round,
                             )
-                        })
-                    };
-                    if let Some(t) = &tree {
-                        let (tokens, path) = t.verify(|row, prefix| {
-                            sample_from_probs(&get_row_probs(row, prefix), &mut slot.rng_state)
-                        });
-                        visited = path;
-                        tokens
-                    } else if let Some((ref q_ids, ref q_probs)) = draft_q {
-                        spec_verify_sample_pq(m_use, &drafts, q_ids, q_probs, &mut slot.rng_state, get_row_probs)
-                    } else {
-                        spec_verify_sample_with_provider(m_use, &drafts, &mut slot.rng_state, get_row_probs)
-                    }
-                } else if let Some(t) = &tree {
-                    let (tokens, path) = t.verify(|row, _| target_next[row]);
-                    visited = path;
-                    tokens
-                } else {
-                    let mut n_match = 0usize;
-                    for i in 0..(m_use - 1) {
-                        if target_next[i] == drafts[i] {
-                            n_match += 1;
+                            .unwrap_or_else(|| {
+                                let full = eng.read_verify_logits_row(row);
+                                build_probs_from_full_logits(
+                                    &full,
+                                    slot.req.temp,
+                                    slot.req.top_k,
+                                    slot.req.top_p,
+                                    slot.req.min_p,
+                                    slot.req.penalties,
+                                    &slot.gen_counts,
+                                    emitted_in_round,
+                                )
+                            })
+                        };
+                        if let Some(t) = &tree {
+                            let (tokens, path) = t.verify(|row, prefix| {
+                                sample_from_probs(&get_row_probs(row, prefix), &mut slot.rng_state)
+                            });
+                            visited = path;
+                            tokens
+                        } else if let Some((ref q_ids, ref q_probs)) = draft_q {
+                            spec_verify_sample_pq(m_use, &drafts, q_ids, q_probs, &mut slot.rng_state, get_row_probs)
                         } else {
-                            break;
+                            spec_verify_sample_with_provider(m_use, &drafts, &mut slot.rng_state, get_row_probs)
                         }
                     }
-                    target_next[..n_match + 1].to_vec()
+                    VerifyOutput::Greedy(target_next) => {
+                        if let Some(t) = &tree {
+                            let (tokens, path) = t.verify(|row, _| target_next[row]);
+                            visited = path;
+                            tokens
+                        } else {
+                            let mut n_match = 0usize;
+                            for i in 0..(m_use - 1) {
+                                if target_next[i] == drafts[i] {
+                                    n_match += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            target_next[..n_match + 1].to_vec()
+                        }
+                    }
                 };
                 let max_rem = slot.req.max_tokens.saturating_sub(slot.gen_count);
                 if max_rem > 0 && emitted.len() > max_rem {

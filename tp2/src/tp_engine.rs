@@ -1537,12 +1537,8 @@ impl<'a> Tp2Engine<'a> {
                     false, s.res_hc.as_f32(), m_i, true,
                 );
                 let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
-                let id_off = (rank * self.weights.vocab_split) as c_int;
                 unsafe {
                     cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), vr.verify_logits_half.as_f32_mut(), m_i, v_half, embd, s.stream), "tp vcap lm_head");
-                    cuda_check(fc_argmax_val_batch_f32(vr.verify_logits_half.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m_i, v_half, id_off, s.stream), "tp vcap argmax");
-                    cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, m * 4, s.stream), "tp vcap d2h v");
-                    cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, m * 4, s.stream), "tp vcap d2h i");
                 }
                 cuda_check(unsafe { fc_stream_end_capture(s.stream, &mut gs[rank]) }, "tp vcap end");
             }
@@ -1554,7 +1550,7 @@ impl<'a> Tp2Engine<'a> {
     }
 
     pub fn forward_dflash_prefill_only(&mut self, tokens: &[i32]) -> Result<()> {
-        let _ = self.forward_dflash_inner(tokens, false, false, false, None)?;
+        let _ = self.forward_dflash_inner(tokens, false, false, false, None, false)?;
         Ok(())
     }
 
@@ -1564,12 +1560,12 @@ impl<'a> Tp2Engine<'a> {
         snapshot_for_rollback: bool,
         all_logits_argmax: bool,
     ) -> Result<Vec<i32>> {
-        self.forward_dflash_inner(tokens, snapshot_for_rollback, all_logits_argmax, true, None)
+        self.forward_dflash_inner(tokens, snapshot_for_rollback, all_logits_argmax, true, None, false)
     }
 
     pub fn forward_tree(&mut self, tree: &DraftTree) -> Result<Vec<i32>> {
         assert!((4..=8).contains(&tree.len) && !tree.is_chain());
-        self.forward_dflash_inner(&tree.tokens[..tree.len], true, true, true, Some(tree))
+        self.forward_dflash_inner(&tree.tokens[..tree.len], true, true, true, Some(tree), false)
     }
 
     fn forward_dflash_inner(
@@ -1579,7 +1575,9 @@ impl<'a> Tp2Engine<'a> {
         all_logits_argmax: bool,
         compute_logit: bool,
         tree: Option<&DraftTree>,
+        read_topk: bool,
     ) -> Result<Vec<i32>> {
+        debug_assert!(!read_topk || (all_logits_argmax && compute_logit));
         let m = tokens.len();
         assert!(m >= 1 && m <= self.ranks[0].max_batch);
         assert!(self.pos + m <= self.max_ctx);
@@ -1632,13 +1630,17 @@ impl<'a> Tp2Engine<'a> {
                     cuda_check(fc_graph_launch(g0, self.ranks[0].stream), "tp vml0");
                     cuda_check(fc_set_device(self.weights.devs[1]), "tp vml1 dev");
                     cuda_check(fc_graph_launch(g1, self.ranks[1].stream), "tp vml1");
+                    // Launch both peer graphs before appending readout work.
+                    // Both results are ready after one pair of stream waits.
+                    self.enqueue_verify_readout(1, m, read_topk);
                     cuda_check(fc_set_device(self.weights.devs[0]), "tp vml0 sdev");
+                    self.enqueue_verify_readout(0, m, read_topk);
                     cuda_check(fc_stream_sync(self.ranks[0].stream), "tp vml0 sync");
                     cuda_check(fc_set_device(self.weights.devs[1]), "tp vml1 sdev");
                     cuda_check(fc_stream_sync(self.ranks[1].stream), "tp vml1 sync");
                 }
                 self.pos += m;
-                return Ok(self.merge_argmax_host(m));
+                return Ok(if read_topk { Vec::new() } else { self.merge_argmax_host(m) });
             }
         }
 
@@ -1789,9 +1791,7 @@ impl<'a> Tp2Engine<'a> {
                 );
                 unsafe {
                     cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), vr.verify_logits_half.as_f32_mut(), m_i, v_half, embd, s.stream), "tp df vhead");
-                    cuda_check(fc_argmax_val_batch_f32(vr.verify_logits_half.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m_i, v_half, id_off, s.stream), "tp df varg");
-                    cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, m * 4, s.stream), "tp df vd2h v");
-                    cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, m * 4, s.stream), "tp df vd2h i");
+                    self.enqueue_verify_readout(rank, m, read_topk);
                 }
             } else {
                 let last_res = unsafe { s.res_hc.as_f32().add((m - 1) * self.hp.hc * self.hp.n_embd) };
@@ -1811,7 +1811,7 @@ impl<'a> Tp2Engine<'a> {
             cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp df sync dev");
             cuda_check(unsafe { fc_stream_sync(self.ranks[rank].stream) }, "tp df sync");
         }
-        Ok(self.merge_argmax_host(n_out))
+        Ok(if read_topk { Vec::new() } else { self.merge_argmax_host(n_out) })
     }
 
     fn capture_rollback_graphs(&mut self) {
@@ -2008,22 +2008,37 @@ impl<'a> Tp2Engine<'a> {
         self.merge_rank_topk(1)
     }
 
-    pub fn extract_verify_topk(&self, m: usize) -> (Vec<f32>, Vec<i32>) {
-        assert!(m >= 1 && m <= 8);
-        let vb = self.verify.as_ref().expect("call enable_dflash_verify first");
+    // The caller selects this rank's device and keeps the pinned buffers
+    // alive until the verification streams have both completed.
+    fn enqueue_verify_readout(&self, rank: usize, m: usize, topk: bool) {
+        let s = &self.ranks[rank];
+        let vr = &self.verify.as_ref().unwrap().ranks[rank];
+        let logits = vr.verify_logits_half.as_f32();
         let v_half = self.weights.vocab_split as c_int;
-        let bytes = m * TOPK_CANDIDATES * 4;
         unsafe {
-            for rank in 0..2 {
-                let s = &self.ranks[rank];
-                let vr = &vb.ranks[rank];
-                cuda_check(fc_set_device(self.weights.devs[rank]), "tp topk v dev");
+            if topk {
+                let bytes = m * TOPK_CANDIDATES * 4;
                 cuda_check(fc_topk_candidates_batch_f32(
-                    vr.verify_logits_half.as_f32(), s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
+                    logits, s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
                     m as c_int, v_half, s.stream,
                 ), "tp topk v k");
                 cuda_check(fc_memcpy_d2h_async(s.topk_vals_host.ptr, s.topk_vals_dev.ptr, bytes, s.stream), "tp topk v v");
                 cuda_check(fc_memcpy_d2h_async(s.topk_ids_host.ptr, s.topk_ids_dev.ptr, bytes, s.stream), "tp topk v i");
+            } else {
+                let offset = rank as c_int * v_half;
+                cuda_check(fc_argmax_val_batch_f32(logits, s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m as c_int, v_half, offset, s.stream), "tp verify argmax");
+                cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, m * 4, s.stream), "tp verify d2h v");
+                cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, m * 4, s.stream), "tp verify d2h i");
+            }
+        }
+    }
+
+    pub fn extract_verify_topk(&self, m: usize) -> (Vec<f32>, Vec<i32>) {
+        assert!((1..=8).contains(&m));
+        unsafe {
+            for rank in 0..2 {
+                cuda_check(fc_set_device(self.weights.devs[rank]), "tp topk v dev");
+                self.enqueue_verify_readout(rank, m, true);
             }
             for rank in 0..2 {
                 cuda_check(fc_set_device(self.weights.devs[rank]), "tp topk v sdev");
@@ -3043,6 +3058,11 @@ impl<'a> Tp2Engine<'a> {
 }
 
 
+pub enum VerifyOutput {
+    Greedy(Vec<i32>),
+    Candidates(Vec<f32>, Vec<i32>),
+}
+
 /// Unified runtime engine wrapper dispatching either Pipeline (`--tp 1`) or True Tensor Parallel (`--tp 2`).
 pub enum RunEngine<'a> {
     Pipeline(Qwen4Engine<'a>),
@@ -3050,6 +3070,38 @@ pub enum RunEngine<'a> {
 }
 
 impl<'a> RunEngine<'a> {
+    pub fn verify_draft(&mut self, block: &[i32], tree: Option<&DraftTree>, topk: bool) -> Result<VerifyOutput> {
+        assert!((2..=8).contains(&block.len()));
+        match self {
+            Self::Tp2(e) => {
+                let tokens = match tree {
+                    Some(t) => {
+                        assert!(t.len == block.len() && t.len >= 4 && !t.is_chain());
+                        &t.tokens[..t.len]
+                    }
+                    None => block,
+                };
+                let ids = e.forward_dflash_inner(tokens, true, true, true, tree, topk)?;
+                if topk {
+                    let (v, i) = e.merge_rank_topk(tokens.len());
+                    Ok(VerifyOutput::Candidates(v, i))
+                } else {
+                    Ok(VerifyOutput::Greedy(ids))
+                }
+            }
+            Self::Pipeline(e) => {
+                assert!(tree.is_none());
+                let ids = e.forward_dflash_step(block, true, true)?;
+                if topk {
+                    let (v, i) = e.extract_verify_topk(block.len());
+                    Ok(VerifyOutput::Candidates(v, i))
+                } else {
+                    Ok(VerifyOutput::Greedy(ids))
+                }
+            }
+        }
+    }
+
     pub fn has_live_kv(&self, st: &EnginePrefixState) -> bool {
         match self {
             Self::Pipeline(e) => e.live_kv.can_reuse(&st.attn_kv),

@@ -9,6 +9,65 @@ use std::path::Path;
 const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
 
 #[test]
+#[ignore = "needs two idle GPUs and FERRENCE_TEST_MODEL"]
+fn verify_readout_matches_separate_topk() {
+    use crate::tp_engine::{RunEngine, VerifyOutput};
+    let path = std::env::var("FERRENCE_TEST_MODEL").unwrap();
+    let model = ModelSource::open(Path::new(&path), None).unwrap();
+    for graphs in [true, false] {
+        let hp = model.hparams().unwrap();
+        let mut tp = Tp2Engine::new(&model, hp, 8192, 256, graphs, true, true, true, 1).unwrap();
+        tp.enable_dflash_verify(TAPS.to_vec());
+        if graphs {
+            tp.enable_tree_verify();
+        }
+        let mut eng = RunEngine::Tp2(tp);
+        let prefix: Vec<_> = (0..126).map(|i| (i * 991 + 333) % 25000).collect();
+        for len in 2..=8 {
+            let t = DraftTree {
+                len,
+                tokens: [122, 382, 8888, 105, 202, 5678, 901, 5],
+                paths: [1, 3, 5, 13, 19, 45, 65, 173],
+            };
+            for tree in [None, Some(&t)] {
+                if tree.is_some() && (!graphs || len < 4) {
+                    continue;
+                }
+                let block = &t.tokens[..len];
+                eng.reset();
+                eng.forward_dflash_prefill_only(&prefix).unwrap();
+                let VerifyOutput::Candidates(v, i) = eng.verify_draft(block, tree, true).unwrap()
+                else {
+                    panic!("missing sampled readout")
+                };
+                let separate = eng.extract_verify_topk(len);
+                assert!(v == separate.0 && i == separate.1);
+                eng.reset();
+                eng.forward_dflash_prefill_only(&prefix).unwrap();
+                let VerifyOutput::Greedy(ids) = eng.verify_draft(block, tree, false).unwrap()
+                else {
+                    panic!("missing greedy readout")
+                };
+                for (r, &id) in ids.iter().enumerate() {
+                    let row = eng.read_verify_logits_row(r);
+                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    assert_eq!(max, row[id as usize]);
+                    assert_eq!(
+                        max,
+                        v.chunks_exact(v.len() / len)
+                            .nth(r)
+                            .unwrap()
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "needs two idle GPUs, FERRENCE_TEST_MODEL and FERRENCE_TEST_DRAFT"]
 fn large_batch_draft_ring() {
     use crate::dflash::DFlash2Drafter;
