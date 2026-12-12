@@ -49,34 +49,47 @@ static __device__ __forceinline__ void fc_strix_qsa_tiles(
         load(sb + 2);
         if (valid_h) {
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                if (!valid[r]) continue;
-                __builtin_memcpy(key, &k0[r][lane], 16);
-                __builtin_memcpy(key + 4, &k1[r][lane], 16);
-                __builtin_memcpy(val, &v0[r][lane], 16);
-                __builtin_memcpy(val + 4, &v1[r][lane], 16);
-
-                // Pin the existing multiply-add order under -ffast-math.
-                float dot;
-                {
-#pragma clang fp reassociate(off)
-                    dot = key[6] * query[6];
-                    dot = fmaf(key[7], query[7], dot);
-                    dot = fmaf(key[5], query[5], dot);
-                    dot = fmaf(key[4], query[4], dot);
-                    dot = fmaf(key[3], query[3], dot);
-                    dot = fmaf(key[2], query[2], dot);
-                    dot = fmaf(key[0], query[0], dot);
-                    dot = fmaf(key[1], query[1], dot);
-                }
-                const float score = fc_warp_sum(dot * scale[r][lane >> 2]);
-                const float peak = fmaxf(m_max, score);
-                const float alpha = l_sum == 0.f ? 0.f : expf(m_max - peak);
-                const float p = expf(score - peak);
-                l_sum = l_sum * alpha + p;
-                m_max = peak;
+            for (int base = 0; base < 8; base += 2) {
+                // Evaluate two independent reductions before the dependent
+                // softmax steps. Do not reorder either accumulation.
+                float logits[2];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[j] = fmaf(acc[j], alpha, p * val[j]);
+                for (int i = 0; i < 2; ++i) {
+                    const int r = base + i;
+                    __builtin_memcpy(key, &k0[r][lane], 16);
+                    __builtin_memcpy(key + 4, &k1[r][lane], 16);
+                    // Pin the existing multiply-add order under -ffast-math.
+                    float dot;
+                    {
+#pragma clang fp reassociate(off)
+                        dot = key[6] * query[6];
+                        dot = fmaf(key[7], query[7], dot);
+                        dot = fmaf(key[5], query[5], dot);
+                        dot = fmaf(key[4], query[4], dot);
+                        dot = fmaf(key[3], query[3], dot);
+                        dot = fmaf(key[2], query[2], dot);
+                        dot = fmaf(key[0], query[0], dot);
+                        dot = fmaf(key[1], query[1], dot);
+                    }
+                    logits[i] = fc_warp_sum(dot * scale[r][lane >> 2]);
+                }
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int r = base + i;
+                    __builtin_memcpy(val, &v0[r][lane], 16);
+                    __builtin_memcpy(val + 4, &v1[r][lane], 16);
+                    const float score = valid[r] ? logits[i] : -FLT_MAX;
+                    const float peak = fmaxf(m_max, score);
+                    // The larger operand has unit weight. Only evaluate
+                    // exp for the smaller one, masking unused keys.
+                    const float decay = expf(-fabsf(m_max - score));
+                    const float alpha = l_sum == 0.f ? 0.f : (m_max >= score ? 1.f : decay);
+                    const float p = valid[r] ? (score >= m_max ? 1.f : decay) : 0.f;
+                    l_sum = l_sum * alpha + p;
+                    m_max = peak;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[j] = fmaf(acc[j], alpha, p * val[j]);
+                }
             }
         }
         __syncthreads();
