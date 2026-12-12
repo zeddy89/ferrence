@@ -56,9 +56,36 @@ fn check_selector(
     Ok(())
 }
 
+fn check_taps(taps: &[usize], layers: usize) -> Result<()> {
+    anyhow::ensure!(taps.len() == 5 && taps.iter().enumerate()
+        .all(|(i, t)| *t < layers && !taps[..i].contains(t)),
+        "expected five distinct DFlash2 target taps below layer {layers}, got {taps:?}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod selector_tests {
-    use super::check_selector;
+    use super::{check_selector, check_taps, choose_verify_m_sampled};
+
+    #[test]
+    fn taps_fit_projection_and_each_feature_is_written_once() {
+        assert!(check_taps(&[20, 24, 28, 32, 36], 40).is_ok());
+        assert!(check_taps(&[20, 24, 28, 32, 40], 40).is_err());
+        assert!(check_taps(&[20, 24, 28, 32, 20], 40).is_err());
+        assert!(check_taps(&[20, 24, 28, 32, 36, 38], 40).is_err());
+    }
+
+    #[test]
+    fn sampled_stop_ignores_the_tail_on_both_backends() {
+        for tp2 in [false, true] {
+            let mut scores = [1.; 7];
+            scores[1] = 0.001;
+            assert_eq!(choose_verify_m_sampled("auto", 1.15, &scores, 8, tp2, true), 2);
+            scores[2..].fill(0.);
+            assert_eq!(choose_verify_m_sampled("auto", 1.15, &scores, 8, tp2, true), 2);
+            assert_eq!(choose_verify_m_sampled("6", 1.15, &scores, 8, tp2, true), 6);
+        }
+    }
 
     #[test]
     fn rejects_unsupported_shapes_before_using_the_cuda_selector() {
@@ -366,7 +393,7 @@ pub struct DFlash2Drafter {
 }
 
 impl DFlash2Drafter {
-    pub fn load(
+    fn load(
         dflash_path: &Path,
         target_model: &ModelSource,
         token_embedding: Rc<GpuTensor>,
@@ -393,6 +420,7 @@ impl DFlash2Drafter {
         let sel_rank = g.kv_u32("dflash.selector_rank")? as usize;
         let sel_top_k = g.kv_u32("dflash.selector_top_k")? as usize;
         check_selector(block_size, sel_top_k, sel_rank, draft_vocab, max_batch)?;
+        anyhow::ensure!(conv_group != 0 && embd % conv_group == 0, "invalid DFlash2 convolution groups");
         let (prev, _) = g.tensor_bytes("selector_predecessor.weight")?;
         let (next, _) = g.tensor_bytes("selector_successor.weight")?;
         anyhow::ensure!(
@@ -514,23 +542,41 @@ impl DFlash2Drafter {
         n_vocab: usize,
         draft_vocab: usize,
     ) -> Result<Self> {
-        let s = dflash_path.to_string_lossy();
-        let want_embedded = s == "embedded" || s == "auto" || s.ends_with(".basalt");
-        if want_embedded {
-            if let ModelSource::Basalt(b) = target_model {
-                if b.has_dflash2() {
-                    return Self::load_from_basalt(b, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab);
-                }
+        let path = dflash_path.to_string_lossy();
+        let hp = target_model.hparams()?;
+        let embedded = match target_model {
+            ModelSource::Basalt(b) if b.has_dflash2() => Some(b),
+            _ => None,
+        };
+        let df = match (path.as_ref(), embedded) {
+            ("embedded" | "auto", Some(b)) => {
+                Self::load_from_basalt(b, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab)?
             }
-            if s.ends_with(".basalt") {
+            (p, _) if p.ends_with(".basalt") => {
                 let b = BasaltModel::open(dflash_path)?;
-                return Self::load_from_basalt(&b, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab);
+                Self::load_from_basalt(&b, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab)?
             }
-        }
-        Self::load(dflash_path, target_model, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab)
+            _ => Self::load(dflash_path, target_model, token_embedding, max_ctx, max_batch, n_vocab, draft_vocab)?,
+        };
+        anyhow::ensure!(df.embd == hp.n_embd && df.head_dim == 128
+            && df.n_head * df.head_dim == df.embd && df.n_kv > 0 && df.n_head % df.n_kv == 0
+            && df.n_ff > 0 && df.n_ff % 32 == 0 && df.n_layer > 0,
+            "incompatible DFlash2 projection geometry");
+        anyhow::ensure!((0..n_vocab as i32).contains(&df.mask_token_id), "DFlash2 mask outside target vocabulary");
+        check_taps(&df.target_layers, hp.n_layer)?;
+        Ok(df)
     }
 
-    pub fn load_from_basalt(
+    // The graph's fused convolution and attention write Q8_1 only. Eager
+    // execution also materializes float buffers for non-Q8 GEMV fallbacks.
+    pub fn can_capture(&self) -> bool {
+        self.layers.iter().all(|l| {
+            [&l.wq, &l.wk, &l.wv, &l.wo].iter().all(|w|
+                matches!(w.dtype, GgmlType::Q8_0 | GgmlType::Q8_0Soa))
+        })
+    }
+
+    fn load_from_basalt(
         b: &BasaltModel,
         token_embedding: Rc<GpuTensor>,
         max_ctx: usize,
@@ -558,6 +604,7 @@ impl DFlash2Drafter {
         let sel_rank = dfm["rank"].as_u64().unwrap_or(256) as usize;
         let sel_top_k = dfm["top_k"].as_u64().unwrap_or(16) as usize;
         check_selector(block_size, sel_top_k, sel_rank, draft_vocab, max_batch)?;
+        anyhow::ensure!(conv_group != 0 && embd % conv_group == 0, "invalid DFlash2 convolution groups");
         let swa_window = dfm["window"].as_u64().unwrap_or(2048) as usize;
         let causal = dfm["causal"].as_bool().unwrap_or(true);
         let conv_kern = tmap["layers.0.attention_conv.base_kernel"]["shape"][1].as_u64().unwrap_or(2) as usize;
@@ -566,9 +613,9 @@ impl DFlash2Drafter {
             .as_array()
             .ok_or_else(|| anyhow!("dflash2.target_layers"))?
             .iter()
-            .map(|v| v.as_u64().unwrap() as usize + 1)
-            .collect();
-
+            .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| i.checked_add(1)).ok_or_else(|| anyhow!("invalid DFlash2 target layer")))
+            .collect::<Result<_>>()?;
 
         let fc_w = DfTensor::load_basalt(sec, tmap, "fc.weight", dev, false, true)?;
         let enc_norm = DfTensor::load_basalt(sec, tmap, "hidden_norm.weight", dev, true, false)?;
@@ -1145,6 +1192,10 @@ pub fn choose_verify_m(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize) -> 
 }
 
 pub fn choose_verify_m_curve(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize, tp2_nvfp4: bool) -> usize {
+    curve_width(mode, gamma, confs, rem, tp2_nvfp4, false)
+}
+
+fn curve_width(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize, tp2_nvfp4: bool, sampled: bool) -> usize {
     if mode != "auto" {
         return mode.parse::<usize>().unwrap_or(8).clamp(2, 8);
     }
@@ -1198,6 +1249,11 @@ pub fn choose_verify_m_curve(mode: &str, gamma: f32, confs: &[f32; 7], rem: usiz
             prev_k += 1;
         }
         let rate = e_acc / t_ms;
+        // The distribution for the next proposal depends on earlier draws.
+        // Once we decline it, a later confidence must never readmit that draw.
+        if sampled && rate <= best_rate {
+            break;
+        }
         if rate > best_rate {
             best_rate = rate;
             best_m = mc;
@@ -1206,11 +1262,11 @@ pub fn choose_verify_m_curve(mode: &str, gamma: f32, confs: &[f32; 7], rem: usiz
     best_m
 }
 
-/// Only use the sampled prefix rule on the measured TP2 path.
+/// Use a causal stop with the measured cost model for each backend.
 pub fn choose_verify_m_sampled(mode: &str, gamma: f32, confs: &[f32; 7], rem: usize, tp2_nvfp4: bool, sampled: bool) -> usize {
     if mode == "auto" && sampled && tp2_nvfp4 {
         return crate::draft_policy::sampled_width(confs, rem, gamma);
     }
     let eff_gamma = if sampled { gamma * 0.50 } else { gamma };
-    choose_verify_m_curve(mode, eff_gamma, confs, rem, tp2_nvfp4)
+    curve_width(mode, eff_gamma, confs, rem, tp2_nvfp4, sampled)
 }

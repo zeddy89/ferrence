@@ -182,7 +182,7 @@ fn main() -> Result<()> {
         if let Some(ref df_path) = args.dflash {
             let mut df = dflash::DFlash2Drafter::load_auto(df_path, &gguf, eng.draft_embedding(&gguf)?, args.max_ctx, args.max_batch, hp.n_vocab, args.draft_vocab)?;
             eng.enable_dflash_verify(df.target_layers.clone());
-            if !args.no_graphs {
+            if !args.no_graphs && df.can_capture() {
                 if args.verify_m == "auto" && std::env::var("FERRENCE_DFLASH_TREE").as_deref() == Ok("1") {
                     if let RunEngine::Tp2(tp) = &mut eng {
                         if tp.can_verify_tree() && df.enable_tree_scores() {
@@ -301,7 +301,7 @@ fn main() -> Result<()> {
         let (lm_ptr, lm_dt) = eng.lm_head_info();
         let s1_stream = eng.stage1_stream();
         df.note_prompt(&prompt_ids, lm_ptr, s1_stream);
-        if !args.no_graphs {
+        if !args.no_graphs && df.can_capture() {
             df.capture_draft_graph(lm_ptr, lm_dt, s1_stream);
         }
 
