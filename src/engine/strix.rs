@@ -43,6 +43,19 @@ extern "C" {
     ) -> c_int;
 }
 
+// A sequence of hipMemset calls may still be running on the default
+// stream. Wait once per device before either stage reuses the states.
+pub(super) fn finish_reset(weights: &ModelWeights) {
+    let wait = |dev| unsafe {
+        cuda_check(fc_set_device(dev), "reset device");
+        cuda_check(fc_stream_sync(std::ptr::null_mut()), "finish reset");
+    };
+    wait(weights.stage0_dev);
+    if weights.stage1_dev != weights.stage0_dev {
+        wait(weights.stage1_dev);
+    }
+}
+
 // M=16 uses prefill scratch. The smaller graphs never reference it.
 pub(super) fn scratch_generations(weights: &ModelWeights) -> [u64; 2] {
     [weights.stage0_dev, weights.stage1_dev].map(|dev| unsafe { fc_strix_pf_generation(dev) })

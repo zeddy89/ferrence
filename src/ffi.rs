@@ -587,6 +587,10 @@ impl DevBuf {
     pub fn alloc_zero(dev: c_int, bytes: usize) -> Self {
         let b = Self::alloc(dev, bytes);
         cuda_check(unsafe { fc_memset(b.ptr, 0, b.bytes.max(16)) }, "fc_memset");
+        // A HIP device fill can return before nonblocking streams may
+        // use this allocation. These initializations run at model load.
+        #[cfg(strix_halo)]
+        cuda_check(unsafe { fc_stream_sync(std::ptr::null_mut()) }, "zero allocation");
         b
     }
 

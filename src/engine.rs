@@ -809,6 +809,8 @@ impl Qwen4Engine {
                 _ => {}
             }
         }
+        #[cfg(strix_halo)]
+        strix::finish_reset(&self.weights);
     }
 
     /// Fast byte-size estimate of `snapshot_prefix()` without touching GPU or host memory.
@@ -3347,6 +3349,8 @@ impl Qwen4Engine {
                 }
             }
         }
+        #[cfg(strix_halo)]
+        strix::finish_reset(&self.weights);
         c2.pos = 0;
         c2.history_tokens.clear();
     }
