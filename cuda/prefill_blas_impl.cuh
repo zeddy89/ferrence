@@ -245,7 +245,8 @@ __global__ void k_pf_dequant_q5_k_f16(const uint8_t* __restrict__ src, __half* _
 }
 
 // Q6_K -> FP16: 1 warp per 256-elem super-block
-__global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* __restrict__ dst, size_t n_sblocks) {
+template<int RowTile = 1>
+__global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* __restrict__ dst, size_t n_sblocks, int k = 0) {
     const size_t b = (size_t)blockIdx.x * blockDim.y + threadIdx.y;
     if (b >= n_sblocks) return;
     const int lane = threadIdx.x; // 0..31
@@ -254,7 +255,16 @@ __global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* _
     const uint8_t* qh = blk + 128;
     const int8_t*  sc = (const int8_t*)(blk + 192);
     const float d = fc_load_f16_unaligned(blk + 208);
-    __half* out = dst + b * 256;
+    // The native gfx1151 prefill path interleaves rows in K=32 stripes.
+    // RowTile=1 preserves the ordinary contiguous conversion.
+    constexpr int stride = RowTile * 32;
+    size_t offset = b * 256;
+    if constexpr (RowTile > 1) {
+        const size_t row = b / (k / 256);
+        const size_t col = b % (k / 256) * 256;
+        offset = row / RowTile * RowTile * k + col * RowTile + row % RowTile * 32;
+    }
+    __half* out = dst + offset;
     const int is = lane >> 4; // 0 or 1
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -268,11 +278,11 @@ __global__ void k_pf_dequant_q6_k_f16(const uint8_t* __restrict__ src, __half* _
         const int a1 = (int)((q1 & 0x0Fu) | (((qv >> 2) & 3u) << 4)) - 32;
         const int a2 = (int)((q0 >> 4)    | (((qv >> 4) & 3u) << 4)) - 32;
         const int a3 = (int)((q1 >> 4)    | (((qv >> 6) & 3u) << 4)) - 32;
-        __half* oh = out + half * 128;
-        oh[lane +  0] = __float2half(d * (float)sch[is + 0] * (float)a0);
-        oh[lane + 32] = __float2half(d * (float)sch[is + 2] * (float)a1);
-        oh[lane + 64] = __float2half(d * (float)sch[is + 4] * (float)a2);
-        oh[lane + 96] = __float2half(d * (float)sch[is + 6] * (float)a3);
+        __half* oh = out + half * 4 * stride;
+        oh[lane + 0 * stride] = __float2half(d * (float)sch[is + 0] * (float)a0);
+        oh[lane + 1 * stride] = __float2half(d * (float)sch[is + 2] * (float)a1);
+        oh[lane + 2 * stride] = __float2half(d * (float)sch[is + 4] * (float)a2);
+        oh[lane + 3 * stride] = __float2half(d * (float)sch[is + 6] * (float)a3);
     }
 }
 
@@ -1315,6 +1325,11 @@ int fc_blas_gemm(
     int dev = 0; cudaGetDevice(&dev);
     cudaStream_t s = (cudaStream_t)stream;
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(FC_STRIX_HALO)
+    if (ggml_type == FC_TYPE_Q6_K && M >= 32 && N == 12288 && K == 2048) {
+        return fc_strix_q6_gemm(dev, W, x, y, M, N, K, s);
+    }
+#endif
     if (ggml_type == FC_TYPE_BF16 && (K & 15) == 0) {
         if (N <= 512 || M <= 16) {
             dim3 g_sn = pf_gfx12_safe_grid(dim3((N + 15) / 16, (M + 15) / 16), dim3(32, 4));
