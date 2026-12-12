@@ -458,11 +458,38 @@ pub struct Tp2Weights {
     pub output_hc_norm: [GpuTensor; 2],
     pub output_hc_down: [GpuTensor; 2],
     pub output_hc_up: [GpuTensor; 2],
-    /// Rank 0 holds full head_i8 [0..n_vocab] (first half used by TP=2 verify, full/shortlist usable by DFlash2!).
-    /// Rank 1 holds second half [vocab_split..n_vocab].
+    /// Rank 0 holds all rows for DFlash. Target inference uses the first
+    /// shard on rank 0 and the contiguous remainder on rank 1.
     pub output_r0_full: GpuTensor,
-    pub output_r1_half: GpuTensor,
-    pub vocab_split: usize,
+    pub output_r1_shard: GpuTensor,
+    pub vocab_rows: [usize; 2],
+}
+
+#[cfg(ferrence_tp)]
+// Move whole strides of k_topk16_strided_f32 so every token that stays on
+// rank 1 keeps its candidate group. The default stays balanced.
+fn head_shards(vocab: usize, rank0_percent: usize) -> [usize; 2] {
+    const STRIDE: usize = 256 * crate::engine::TOPK_BLOCKS;
+    let half = vocab / 2;
+    let desired = vocab * rank0_percent.clamp(50, 75) / 100;
+    let extra = ((desired - half + STRIDE / 2) / STRIDE) * STRIDE;
+    let first = if half + extra < vocab { half + extra } else { half };
+    [first, vocab - first]
+}
+
+#[cfg(ferrence_tp)]
+#[test]
+fn head_partition_covers_the_vocabulary_without_changing_strided_groups() {
+    assert_eq!(head_shards(248320, 60), [148736, 99584]);
+    for n in [16384, 248320, 256000] {
+        assert_eq!(head_shards(n, 50)[0], n / 2);
+        for pct in 50..=75 {
+            let [a, b] = head_shards(n, pct);
+            assert_eq!(a + b, n);
+            assert!(a >= n / 2 && b > 0);
+            assert_eq!((a - n / 2) % 8192, 0);
+        }
+    }
 }
 
 #[cfg(ferrence_tp)]
@@ -700,9 +727,12 @@ impl Tp2Weights {
         let (ohn_dt, ohn_raw) = b.dense_bytes("output_hc_norm.weight")?;
         let ohd_raw = b.pack_hc_fp8("output_hc_down.weight")?;
         let ohu_raw = b.pack_hc_fp8("output_hc_up.weight")?;
-        let vocab_split = hp.n_vocab / 2;
+        anyhow::ensure!(hp.n_vocab >= 2 && hp.n_vocab % 2 == 0, "expected a nonempty, even TP vocabulary");
+        let share = std::env::var("FERRENCE_TP_HEAD_PERCENT").ok()
+            .and_then(|s| s.parse().ok()).filter(|n| (50..=75).contains(n)).unwrap_or(50);
+        let vocab_rows = head_shards(hp.n_vocab, share);
         let head_full_raw = b.pack_head_i8(0..hp.n_vocab)?;
-        let head_r1_raw = b.pack_head_i8(vocab_split..hp.n_vocab)?;
+        let head_r1_raw = b.pack_head_i8(vocab_rows[0]..hp.n_vocab)?;
 
         let output_hc_norm = [
             GpuTensor::from_bytes(dev0, ohn_dt, ohn_raw),
@@ -717,16 +747,17 @@ impl Tp2Weights {
             GpuTensor::from_bytes(dev1, GgmlType::RowFp8, &ohu_raw),
         ];
         let output_r0_full = GpuTensor::from_bytes(dev0, GgmlType::RowI8, &head_full_raw);
-        let output_r1_half = GpuTensor::from_bytes(dev1, GgmlType::RowI8, &head_r1_raw);
+        let output_r1_shard = GpuTensor::from_bytes(dev1, GgmlType::RowI8, &head_r1_raw);
 
         bytes_per_dev[0] += output_hc_norm[0].buf.bytes + output_hc_down[0].buf.bytes + output_hc_up[0].buf.bytes + output_r0_full.buf.bytes;
-        bytes_per_dev[1] += output_hc_norm[1].buf.bytes + output_hc_down[1].buf.bytes + output_hc_up[1].buf.bytes + output_r1_half.buf.bytes;
+        bytes_per_dev[1] += output_hc_norm[1].buf.bytes + output_hc_down[1].buf.bytes + output_hc_up[1].buf.bytes + output_r1_shard.buf.bytes;
 
         println!(
-            "Loaded TP=2 Basalt NVFP4 weights in {:.2}s: Rank0 (GPU {}, all {} layers+head) = {:.2} GiB | Rank1 (GPU {}, all {} layers+head/2) = {:.2} GiB",
+            "Loaded TP=2 Basalt NVFP4 weights in {:.2}s: Rank0 (GPU {}, all {} layers+head) = {:.2} GiB | Rank1 (GPU {}, all {} layers+head shard) = {:.2} GiB. Target head rows {}/{}",
             t0.elapsed().as_secs_f64(),
             dev0, hp.n_layer, bytes_per_dev[0] as f64 / 1073741824.0,
             dev1, hp.n_layer, bytes_per_dev[1] as f64 / 1073741824.0,
+            vocab_rows[0], vocab_rows[1],
         );
 
         Ok(Self {
@@ -737,8 +768,8 @@ impl Tp2Weights {
             output_hc_down,
             output_hc_up,
             output_r0_full,
-            output_r1_half,
-            vocab_split,
+            output_r1_shard,
+            vocab_rows,
         })
     }
 }

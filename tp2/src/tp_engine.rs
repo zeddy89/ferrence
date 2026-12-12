@@ -54,10 +54,10 @@ struct RankScratch {
     qx_xn: Rc<DevBuf>,
     qx_cur: DevBuf,
     qh_moe: DevBuf,
-    // Input / Output (vocab half)
+    // Input / Output (vocabulary shard)
     tok_ids: DevBuf,
     d_pos: DevBuf,
-    logits_half: DevBuf,       // [vocab_half] for M=1 / prefill last token
+    logits_shard: DevBuf,       // [vocab_size] for M=1 / prefill last token
     argmax_val: DevBuf,        // [8] f32
     argmax_idx: DevBuf,        // [8] i32
     argmax_val_host: PinnedHostBuf, // [8] f32
@@ -69,7 +69,7 @@ struct RankScratch {
 }
 
 impl RankScratch {
-    fn new(dev: c_int, hp: &Qwen4HParams, hp_loc: &Qwen4HParams, vocab_half: usize, max_batch: usize) -> Self {
+    fn new(dev: c_int, hp: &Qwen4HParams, hp_loc: &Qwen4HParams, vocab_size: usize, max_batch: usize) -> Self {
         cuda_check(unsafe { fc_set_device(dev) }, "tp set_device");
         let mut stream: *mut c_void = std::ptr::null_mut();
         cuda_check(unsafe { fc_stream_create(&mut stream) }, "tp stream_create");
@@ -134,7 +134,7 @@ impl RankScratch {
             qh_moe: DevBuf::alloc(dev, short * hp.n_expert_used * (hp_loc.n_ff_exp / 32) * 36),
             tok_ids: f(m),
             d_pos: f(META_WORDS),
-            logits_half: f(vocab_half),
+            logits_shard: f(vocab_size),
             argmax_val: f(8),
             argmax_idx: f(8),
             argmax_val_host: PinnedHostBuf::alloc(8 * 4),
@@ -215,7 +215,7 @@ struct MultiSlotRankBufs {
     d_slot_ids: DevBuf,
     d_slot_pos: DevBuf,
     d_slot_kv_base: DevBuf,
-    batched_logits_half: Option<DevBuf>,
+    batched_logits_shard: Option<DevBuf>,
     graphs: [*mut c_void; 9],
 }
 
@@ -285,7 +285,7 @@ struct TpVerifyRankBufs {
     saved_beta: Vec<Option<DevBuf>>,
     ple_snap: Option<DevBuf>,
     ple_saved_normed: Option<DevBuf>,
-    verify_logits_half: DevBuf, // [8, vocab_half]
+    verify_logits_shard: DevBuf, // [8, vocab_size]
     graphs: [*mut c_void; 9],
     // 0 commits the entire snapshot. 1..=7 replay that many accepted rows.
     rollback_graphs: [*mut c_void; 8],
@@ -386,8 +386,7 @@ impl<'a> Tp2Engine<'a> {
         hp_loc.n_ff_exp = hp.n_ff_exp / 2;
         hp_loc.n_ff_shexp = hp.n_ff_shexp / 2;
 
-        let vocab_half = weights.vocab_split;
-        assert_eq!(vocab_half * 2, hp.n_vocab, "n_vocab must be even for TP=2");
+        let vocab_rows = weights.vocab_rows;
 
         // Init P2P communicator (80 AllReduce sites, max M=8 -> 16384 floats/site, prefill max_batch*2048)
         let mut comm = FcTpComm::default();
@@ -403,8 +402,8 @@ impl<'a> Tp2Engine<'a> {
             weights.devs[0], weights.devs[1], n_sites, if bf16_wire { "BF16" } else { "FP32" }
         );
 
-        let r0 = RankScratch::new(weights.devs[0], &hp, &hp_loc, vocab_half, max_batch);
-        let r1 = RankScratch::new(weights.devs[1], &hp, &hp_loc, vocab_half, max_batch);
+        let r0 = RankScratch::new(weights.devs[0], &hp, &hp_loc, vocab_rows[0], max_batch);
+        let r1 = RankScratch::new(weights.devs[1], &hp, &hp_loc, vocab_rows[1], max_batch);
         let ranks = [r0, r1];
         for r in 0..2 {
             cuda_check(unsafe { fc_init_scratch(weights.devs[r]) }, "tp init_scratch");
@@ -1066,7 +1065,7 @@ impl<'a> Tp2Engine<'a> {
         let t0 = std::time::Instant::now();
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let bf16_w: c_int = if self.bf16_wire { 1 } else { 0 };
 
         for rank in 0..2 {
@@ -1123,11 +1122,11 @@ impl<'a> Tp2Engine<'a> {
                 &self.weights.output_hc_norm[rank], &self.weights.output_hc_down[rank], None, &self.weights.output_hc_up[rank],
                 false, s.res_hc.as_f32(), 1, true,
             );
-            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
-            let id_off = (rank * self.weights.vocab_split) as c_int;
+            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_shard };
+            let id_off = rank as c_int * vocab[0];
             unsafe {
-                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_half.as_f32_mut(), 1, v_half, embd, s.stream), "tp lm_head");
-                cuda_check(fc_argmax_val_batch_f32(s.logits_half.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, v_half, id_off, s.stream), "tp argmax");
+                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_shard.as_f32_mut(), 1, vocab[rank], embd, s.stream), "tp lm_head");
+                cuda_check(fc_argmax_val_batch_f32(s.logits_shard.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, vocab[rank], id_off, s.stream), "tp argmax");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, 4, s.stream), "tp d2h v");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, 4, s.stream), "tp d2h i");
             }
@@ -1182,7 +1181,7 @@ impl<'a> Tp2Engine<'a> {
         let m_i = m as c_int;
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let bf16_w: c_int = if self.bf16_wire { 1 } else { 0 };
 
         if self.hp.ple_layer.is_some() {
@@ -1325,11 +1324,11 @@ impl<'a> Tp2Engine<'a> {
                 &self.weights.output_hc_norm[rank], &self.weights.output_hc_down[rank], None, &self.weights.output_hc_up[rank],
                 false, last_res, 1, false,
             );
-            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
-            let id_off = (rank * self.weights.vocab_split) as c_int;
+            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_shard };
+            let id_off = rank as c_int * vocab[0];
             unsafe {
-                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_half.as_f32_mut(), 1, v_half, embd, s.stream), "tp out lm_head");
-                cuda_check(fc_argmax_val_batch_f32(s.logits_half.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, v_half, id_off, s.stream), "tp out argmax");
+                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_shard.as_f32_mut(), 1, vocab[rank], embd, s.stream), "tp out lm_head");
+                cuda_check(fc_argmax_val_batch_f32(s.logits_shard.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, vocab[rank], id_off, s.stream), "tp out argmax");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, 4, s.stream), "tp out d2h v");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, 4, s.stream), "tp out d2h i");
             }
@@ -1355,7 +1354,7 @@ impl<'a> Tp2Engine<'a> {
         let gdn_layer_bytes = self.hp_loc.ssm_dt_rank * self.hp_loc.ssm_d_state * self.hp_loc.ssm_d_state * 4;
         let qkv_dim_loc = (2 * self.hp_loc.ssm_n_group + self.hp_loc.ssm_dt_rank) * self.hp_loc.ssm_d_state;
         let total_qkvz_loc = qkv_dim_loc + self.hp_loc.ssm_d_inner;
-        let v_half = self.weights.vocab_split;
+        let vocab = self.weights.vocab_rows;
 
         let mut rbufs = Vec::with_capacity(2);
         for rank in 0..2 {
@@ -1391,7 +1390,7 @@ impl<'a> Tp2Engine<'a> {
             let ple_saved_normed = if self.hp.ple_layer.is_some() {
                 Some(DevBuf::alloc(dev, 8 * self.hp.hc * self.hp.n_embd * 4))
             } else { None };
-            let verify_logits_half = DevBuf::alloc(dev, 8 * v_half * 4);
+            let verify_logits_shard = DevBuf::alloc(dev, 8 * vocab[rank] * 4);
             let replay_layers = if cfg!(ferrence_cuda) && self.hp_loc.ssm_d_state == 128 && self.hp.ssm_d_conv == 4 && g_idx > 0 {
                 let mut rows = Vec::with_capacity(g_idx);
                 for (il, state) in self.layer_states[rank].iter().enumerate() {
@@ -1417,7 +1416,7 @@ impl<'a> Tp2Engine<'a> {
                 replay_layers,
                 tree_graphs: [std::ptr::null_mut(); 9], tree_rows: None,
                 gdn_snap, spec_ssm_ptrs, conv_snaps, saved_qkv_raw, saved_qkv_conv, saved_gate, saved_beta,
-                ple_snap, ple_saved_normed, verify_logits_half,
+                ple_snap, ple_saved_normed, verify_logits_shard,
                 graphs: [std::ptr::null_mut(); 9],
                 rollback_graphs: [std::ptr::null_mut(); 8],
             });
@@ -1500,7 +1499,7 @@ impl<'a> Tp2Engine<'a> {
         let m_i = m as c_int;
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let bf16_w: c_int = if self.bf16_wire { 1 } else { 0 };
 
         let mut gs = [std::ptr::null_mut(); 2];
@@ -1587,9 +1586,9 @@ impl<'a> Tp2Engine<'a> {
                     &self.weights.output_hc_norm[rank], &self.weights.output_hc_down[rank], None, &self.weights.output_hc_up[rank],
                     false, s.res_hc.as_f32(), m_i, true,
                 );
-                let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
+                let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_shard };
                 unsafe {
-                    cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), vr.verify_logits_half.as_f32_mut(), m_i, v_half, embd, s.stream), "tp vcap lm_head");
+                    cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), vr.verify_logits_shard.as_f32_mut(), m_i, vocab[rank], embd, s.stream), "tp vcap lm_head");
                 }
                 cuda_check(unsafe { fc_stream_end_capture(s.stream, &mut gs[rank]) }, "tp vcap end");
             }
@@ -1658,7 +1657,7 @@ impl<'a> Tp2Engine<'a> {
         let m_i = m as c_int;
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let bf16_w: c_int = if self.bf16_wire { 1 } else { 0 };
 
         if self.hp.ple_layer.is_some() {
@@ -1853,15 +1852,15 @@ impl<'a> Tp2Engine<'a> {
             cuda_check(unsafe { fc_set_device(self.weights.devs[rank]) }, "tp df out dev");
             let s = &self.ranks[rank];
             let vr = &vb.ranks[rank];
-            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
-            let id_off = (rank * self.weights.vocab_split) as c_int;
+            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_shard };
+            let id_off = rank as c_int * vocab[0];
             if all_logits_argmax {
                 Self::run_hc_mix(
                     s, &self.hp, &self.weights.output_hc_norm[rank], &self.weights.output_hc_down[rank], None, &self.weights.output_hc_up[rank],
                     false, s.res_hc.as_f32(), m_i, false,
                 );
                 unsafe {
-                    cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), vr.verify_logits_half.as_f32_mut(), m_i, v_half, embd, s.stream), "tp df vhead");
+                    cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), vr.verify_logits_shard.as_f32_mut(), m_i, vocab[rank], embd, s.stream), "tp df vhead");
                     self.enqueue_verify_readout(rank, m, read_topk);
                 }
             } else {
@@ -1871,8 +1870,8 @@ impl<'a> Tp2Engine<'a> {
                     false, last_res, 1, false,
                 );
                 unsafe {
-                    cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_half.as_f32_mut(), 1, v_half, embd, s.stream), "tp df phead");
-                    cuda_check(fc_argmax_val_batch_f32(s.logits_half.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, v_half, id_off, s.stream), "tp df parg");
+                    cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_shard.as_f32_mut(), 1, vocab[rank], embd, s.stream), "tp df phead");
+                    cuda_check(fc_argmax_val_batch_f32(s.logits_shard.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, vocab[rank], id_off, s.stream), "tp df parg");
                     cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, 4, s.stream), "tp df pd2h v");
                     cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, 4, s.stream), "tp df pd2h i");
                 }
@@ -2000,31 +1999,29 @@ impl<'a> Tp2Engine<'a> {
         }
     }
 
-    pub fn read_prefill_logits(&self) -> Vec<f32> {
-        let v_half = self.weights.vocab_split;
+    fn read_logits_row(&self, ptrs: [*const f32; 2], row: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; self.hp.n_vocab];
-        unsafe {
-            cuda_check(fc_set_device(self.weights.devs[0]), "tp read0");
-            cuda_check(fc_memcpy_d2h(out.as_mut_ptr() as *mut c_void, self.ranks[0].logits_half.ptr, v_half * 4), "tp d2h0");
-            cuda_check(fc_set_device(self.weights.devs[1]), "tp read1");
-            cuda_check(fc_memcpy_d2h(out.as_mut_ptr().add(v_half) as *mut c_void, self.ranks[1].logits_half.ptr, v_half * 4), "tp d2h1");
+        let mut offset = 0;
+        for (rank, &width) in self.weights.vocab_rows.iter().enumerate() {
+            unsafe {
+                cuda_check(fc_set_device(self.weights.devs[rank]), "tp read logits device");
+                let src = ptrs[rank].add(row * width);
+                let dst = out.as_mut_ptr().add(offset);
+                cuda_check(fc_memcpy_d2h(dst.cast(), src.cast(), width * 4), "tp read logits");
+            }
+            offset += width;
         }
         out
     }
 
+    pub fn read_prefill_logits(&self) -> Vec<f32> {
+        self.read_logits_row(self.ranks.each_ref().map(|r| r.logits_shard.as_f32()), 0)
+    }
+
     pub fn read_verify_logits_row(&self, row: usize) -> Vec<f32> {
+        assert!(row < 8);
         let vb = self.verify.as_ref().unwrap();
-        let v_half = self.weights.vocab_split;
-        let mut out = vec![0.0f32; self.hp.n_vocab];
-        unsafe {
-            for rank in 0..2 {
-                cuda_check(fc_set_device(self.weights.devs[rank]), "tp vrow dev");
-                let src = vb.ranks[rank].verify_logits_half.as_f32().add(row * v_half) as *const c_void;
-                let dst = out.as_mut_ptr().add(rank * v_half) as *mut c_void;
-                cuda_check(fc_memcpy_d2h(dst, src, v_half * 4), "tp vrow d2h");
-            }
-        }
-        out
+        self.read_logits_row(vb.ranks.each_ref().map(|r| r.verify_logits_shard.as_f32()), row)
     }
 
     pub fn kv_q8(&self) -> bool { self.kv_q8 }
@@ -2032,7 +2029,7 @@ impl<'a> Tp2Engine<'a> {
 
     fn merge_rank_topk(&self, m: usize) -> (Vec<f32>, Vec<i32>) {
         let n = m * TOPK_CANDIDATES;
-        let v_half = self.weights.vocab_split as i32;
+        let rank1_offset = self.weights.vocab_rows[0] as i32;
         let mut out_vals = vec![f32::NEG_INFINITY; n];
         let mut out_ids = vec![-1i32; n];
         unsafe {
@@ -2054,7 +2051,7 @@ impl<'a> Tp2Engine<'a> {
                             p0 += 1;
                         } else if p1 < TOPK_PER_BLK && i1[base + p1] >= 0 {
                             out_vals[base + k] = b_v;
-                            out_ids[base + k] = i1[base + p1] + v_half;
+                            out_ids[base + k] = i1[base + p1] + rank1_offset;
                             p1 += 1;
                         }
                     }
@@ -2065,15 +2062,15 @@ impl<'a> Tp2Engine<'a> {
     }
 
     pub fn extract_prefill_topk(&self) -> (Vec<f32>, Vec<i32>) {
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let bytes = TOPK_CANDIDATES * 4;
         unsafe {
             for rank in 0..2 {
                 let s = &self.ranks[rank];
                 cuda_check(fc_set_device(self.weights.devs[rank]), "tp topk pf dev");
                 cuda_check(fc_topk_candidates_batch_f32(
-                    s.logits_half.as_f32(), s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
-                    1, v_half, s.stream,
+                    s.logits_shard.as_f32(), s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
+                    1, vocab[rank], s.stream,
                 ), "tp topk pf k");
                 cuda_check(fc_memcpy_d2h_async(s.topk_vals_host.ptr, s.topk_vals_dev.ptr, bytes, s.stream), "tp topk pf v");
                 cuda_check(fc_memcpy_d2h_async(s.topk_ids_host.ptr, s.topk_ids_dev.ptr, bytes, s.stream), "tp topk pf i");
@@ -2091,20 +2088,20 @@ impl<'a> Tp2Engine<'a> {
     fn enqueue_verify_readout(&self, rank: usize, m: usize, topk: bool) {
         let s = &self.ranks[rank];
         let vr = &self.verify.as_ref().unwrap().ranks[rank];
-        let logits = vr.verify_logits_half.as_f32();
-        let v_half = self.weights.vocab_split as c_int;
+        let logits = vr.verify_logits_shard.as_f32();
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         unsafe {
             if topk {
                 let bytes = m * TOPK_CANDIDATES * 4;
                 cuda_check(fc_topk_candidates_batch_f32(
                     logits, s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
-                    m as c_int, v_half, s.stream,
+                    m as c_int, vocab[rank], s.stream,
                 ), "tp topk v k");
                 cuda_check(fc_memcpy_d2h_async(s.topk_vals_host.ptr, s.topk_vals_dev.ptr, bytes, s.stream), "tp topk v v");
                 cuda_check(fc_memcpy_d2h_async(s.topk_ids_host.ptr, s.topk_ids_dev.ptr, bytes, s.stream), "tp topk v i");
             } else {
-                let offset = rank as c_int * v_half;
-                cuda_check(fc_argmax_val_batch_f32(logits, s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m as c_int, v_half, offset, s.stream), "tp verify argmax");
+                let offset = rank as c_int * vocab[0];
+                cuda_check(fc_argmax_val_batch_f32(logits, s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m as c_int, vocab[rank], offset, s.stream), "tp verify argmax");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, m * 4, s.stream), "tp verify d2h v");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, m * 4, s.stream), "tp verify d2h i");
             }
@@ -2394,7 +2391,7 @@ impl<'a> Tp2Engine<'a> {
                 d_slot_ids: DevBuf::alloc(dev, 8 * 4),
                 d_slot_pos: DevBuf::alloc(dev, 8 * 4),
                 d_slot_kv_base: DevBuf::alloc(dev, 8 * 4),
-                batched_logits_half: None,
+                batched_logits_shard: None,
                 graphs: [std::ptr::null_mut(); 9],
             });
         }
@@ -2620,7 +2617,7 @@ impl<'a> Tp2Engine<'a> {
         let mb = self.max_batch();
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let bf16_w: c_int = if self.bf16_wire { 1 } else { 0 };
         let mut off = 0usize;
 
@@ -2760,17 +2757,17 @@ impl<'a> Tp2Engine<'a> {
                         &self.weights.output_hc_norm[rank], &self.weights.output_hc_down[rank], None, &self.weights.output_hc_up[rank],
                         false, last_res, 1, false,
                     );
-                    let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
-                    let id_off = (rank * self.weights.vocab_split) as c_int;
+                    let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_shard };
+                    let id_off = rank as c_int * vocab[0];
                     unsafe {
-                        cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_half.as_f32_mut(), 1, v_half, embd, s.stream), "ms pf lm_head");
-                        cuda_check(fc_argmax_val_batch_f32(s.logits_half.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, v_half, id_off, s.stream), "ms pf argmax");
+                        cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), s.logits_shard.as_f32_mut(), 1, vocab[rank], embd, s.stream), "ms pf lm_head");
+                        cuda_check(fc_argmax_val_batch_f32(s.logits_shard.as_f32(), s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), 1, vocab[rank], id_off, s.stream), "ms pf argmax");
                         cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, 4, s.stream), "ms pf d2h v");
                         cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, 4, s.stream), "ms pf d2h i");
                         if need_topk {
                             cuda_check(fc_topk_candidates_batch_f32(
-                                s.logits_half.as_f32(), s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
-                                1, v_half, s.stream,
+                                s.logits_shard.as_f32(), s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
+                                1, vocab[rank], s.stream,
                             ), "ms pf topk");
                             cuda_check(fc_memcpy_d2h_async(s.topk_vals_host.ptr, s.topk_vals_dev.ptr, topk_bytes, s.stream), "ms pf topk v");
                             cuda_check(fc_memcpy_d2h_async(s.topk_ids_host.ptr, s.topk_ids_dev.ptr, topk_bytes, s.stream), "ms pf topk i");
@@ -2793,49 +2790,41 @@ impl<'a> Tp2Engine<'a> {
 
     fn ensure_batched_logits_ptrs(&mut self) -> [*mut f32; 2] {
         if let Some(ref vb) = self.verify {
-            return [vb.ranks[0].verify_logits_half.as_f32_mut(), vb.ranks[1].verify_logits_half.as_f32_mut()];
+            return [vb.ranks[0].verify_logits_shard.as_f32_mut(), vb.ranks[1].verify_logits_shard.as_f32_mut()];
         }
-        let v_half = self.weights.vocab_split;
+        let vocab = self.weights.vocab_rows;
         let devs = self.weights.devs;
         let ms = self.multi_slot.as_mut().expect("multi_slot not enabled");
         for rank in 0..2 {
-            if ms.ranks[rank].batched_logits_half.is_none() {
-                ms.ranks[rank].batched_logits_half = Some(DevBuf::alloc(devs[rank], 8 * v_half * 4));
+            if ms.ranks[rank].batched_logits_shard.is_none() {
+                ms.ranks[rank].batched_logits_shard = Some(DevBuf::alloc(devs[rank], 8 * vocab[rank] * 4));
             }
         }
         [
-            ms.ranks[0].batched_logits_half.as_ref().unwrap().as_f32_mut(),
-            ms.ranks[1].batched_logits_half.as_ref().unwrap().as_f32_mut(),
+            ms.ranks[0].batched_logits_shard.as_ref().unwrap().as_f32_mut(),
+            ms.ranks[1].batched_logits_shard.as_ref().unwrap().as_f32_mut(),
         ]
     }
 
     pub fn read_batched_logits_row(&self, row: usize) -> Vec<f32> {
         assert!(row < 8);
         let ptrs: [*const f32; 2] = if let Some(ref vb) = self.verify {
-            [vb.ranks[0].verify_logits_half.as_f32(), vb.ranks[1].verify_logits_half.as_f32()]
+            [vb.ranks[0].verify_logits_shard.as_f32(), vb.ranks[1].verify_logits_shard.as_f32()]
         } else {
             let ms = self.multi_slot.as_ref().expect("multi_slot not enabled");
             [
-                ms.ranks[0].batched_logits_half.as_ref().expect("batched_logits_half").as_f32(),
-                ms.ranks[1].batched_logits_half.as_ref().expect("batched_logits_half").as_f32(),
+                ms.ranks[0].batched_logits_shard.as_ref().expect("batched_logits_shard").as_f32(),
+                ms.ranks[1].batched_logits_shard.as_ref().expect("batched_logits_shard").as_f32(),
             ]
         };
-        let v_half = self.weights.vocab_split;
-        let mut out = vec![0.0f32; self.hp.n_vocab];
-        unsafe {
-            cuda_check(fc_set_device(self.weights.devs[0]), "ms rl0 dev");
-            cuda_check(fc_memcpy_d2h(out.as_mut_ptr() as *mut c_void, ptrs[0].add(row * v_half) as *const c_void, v_half * 4), "ms rl0");
-            cuda_check(fc_set_device(self.weights.devs[1]), "ms rl1 dev");
-            cuda_check(fc_memcpy_d2h(out.as_mut_ptr().add(v_half) as *mut c_void, ptrs[1].add(row * v_half) as *const c_void, v_half * 4), "ms rl1");
-        }
-        out
+        self.read_logits_row(ptrs, row)
     }
 
     fn capture_slot_graph_m(&mut self, m: usize, logits_ptrs: [*mut f32; 2]) {
         let m_i = m as c_int;
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let bf16_w: c_int = if self.bf16_wire { 1 } else { 0 };
 
         let mut execs = [std::ptr::null_mut(); 2];
@@ -2896,11 +2885,11 @@ impl<'a> Tp2Engine<'a> {
                 &self.weights.output_hc_norm[rank], &self.weights.output_hc_down[rank], None, &self.weights.output_hc_up[rank],
                 false, s.res_hc.as_f32(), m_i, false,
             );
-            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
-            let id_off = (rank * self.weights.vocab_split) as c_int;
+            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_shard };
+            let id_off = rank as c_int * vocab[0];
             unsafe {
-                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), logits_ptrs[rank], m_i, v_half, embd, s.stream), "ms cap lm_head");
-                cuda_check(fc_argmax_val_batch_f32(logits_ptrs[rank], s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m_i, v_half, id_off, s.stream), "ms cap argmax");
+                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), logits_ptrs[rank], m_i, vocab[rank], embd, s.stream), "ms cap lm_head");
+                cuda_check(fc_argmax_val_batch_f32(logits_ptrs[rank], s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m_i, vocab[rank], id_off, s.stream), "ms cap argmax");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, m * 4, s.stream), "ms cap d2h v");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, m * 4, s.stream), "ms cap d2h i");
                 cuda_check(fc_stream_end_capture(s.stream, &mut execs[rank]), "ms cap end");
@@ -2922,7 +2911,7 @@ impl<'a> Tp2Engine<'a> {
         let logits_ptrs = self.ensure_batched_logits_ptrs();
         let embd = self.hp.n_embd as c_int;
         let hc = self.hp.hc as c_int;
-        let v_half = self.weights.vocab_split as c_int;
+        let vocab = self.weights.vocab_rows.map(|n| n as c_int);
         let m_i = m as c_int;
         let bf16_w: c_int = if self.bf16_wire { 1 } else { 0 };
         let any_topk = need_topk.iter().any(|&b| b);
@@ -2978,7 +2967,7 @@ impl<'a> Tp2Engine<'a> {
                     if any_topk {
                         cuda_check(fc_topk_candidates_batch_f32(
                             logits_ptrs[rank], s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
-                            m_i, v_half, s.stream,
+                            m_i, vocab[rank], s.stream,
                         ), "ms gtopk");
                         cuda_check(fc_memcpy_d2h_async(s.topk_vals_host.ptr, s.topk_vals_dev.ptr, topk_bytes, s.stream), "ms gtopk v");
                         cuda_check(fc_memcpy_d2h_async(s.topk_ids_host.ptr, s.topk_ids_dev.ptr, topk_bytes, s.stream), "ms gtopk i");
@@ -3086,17 +3075,17 @@ impl<'a> Tp2Engine<'a> {
                 &self.weights.output_hc_norm[rank], &self.weights.output_hc_down[rank], None, &self.weights.output_hc_up[rank],
                 false, s.res_hc.as_f32(), m_i, false,
             );
-            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_half };
-            let id_off = (rank * self.weights.vocab_split) as c_int;
+            let out_w = if rank == 0 { &self.weights.output_r0_full } else { &self.weights.output_r1_shard };
+            let id_off = rank as c_int * vocab[0];
             unsafe {
-                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), logits_ptrs[rank], m_i, v_half, embd, s.stream), "ms lm_head");
-                cuda_check(fc_argmax_val_batch_f32(logits_ptrs[rank], s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m_i, v_half, id_off, s.stream), "ms argmax");
+                cuda_check(fc_gemv(out_w.ptr(), out_w.dt(), s.cur.as_f32(), logits_ptrs[rank], m_i, vocab[rank], embd, s.stream), "ms lm_head");
+                cuda_check(fc_argmax_val_batch_f32(logits_ptrs[rank], s.argmax_val.as_f32_mut(), s.argmax_idx.as_i32_mut(), m_i, vocab[rank], id_off, s.stream), "ms argmax");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_val_host.ptr, s.argmax_val.ptr, m * 4, s.stream), "ms d2h v");
                 cuda_check(fc_memcpy_d2h_async(s.argmax_idx_host.ptr, s.argmax_idx.ptr, m * 4, s.stream), "ms d2h i");
                 if any_topk {
                     cuda_check(fc_topk_candidates_batch_f32(
                         logits_ptrs[rank], s.topk_vals_dev.as_f32_mut(), s.topk_ids_dev.as_i32_mut(),
-                        m_i, v_half, s.stream,
+                        m_i, vocab[rank], s.stream,
                     ), "ms topk");
                     cuda_check(fc_memcpy_d2h_async(s.topk_vals_host.ptr, s.topk_vals_dev.ptr, topk_bytes, s.stream), "ms topk v");
                     cuda_check(fc_memcpy_d2h_async(s.topk_ids_host.ptr, s.topk_ids_dev.ptr, topk_bytes, s.stream), "ms topk i");
