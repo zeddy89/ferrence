@@ -732,7 +732,12 @@ static inline int fc_launch_attn_qsa_dpos(
         case 6: k_attn_gqa_splitk_p1<6, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
         case 7: k_attn_gqa_splitk_p1<7, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
         case 8: k_attn_gqa_splitk_p1<8, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
-        case 16: k_attn_gqa_splitk_p1<16, true, KV_Q8><<<g_dense, b1, 0, stream>>>(q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev], 0, d_pos, n_head, n_head_kv, sp, top_k_blocks); break;
+        case 16:
+            g_dense.z = 4;
+            k_attn_gqa_splitk_p1<4, true, KV_Q8, 16><<<g_dense, b1, 0, stream>>>(
+                q, k_cache, v_cache, g_attn_part_m[dev], g_attn_part_l[dev], g_attn_part_o[dev],
+                0, d_pos, n_head, n_head_kv, sp, top_k_blocks);
+            break;
     }
     // 2. Long-context sparse kernel (immediate exit when (d_pos[0] + M) / 4 <= top_k_blocks)
     dim3 g_sparse(n_head_kv * g_blocks, FC_QSA_DECODE_SPLITS, M);
