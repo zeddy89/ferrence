@@ -353,6 +353,26 @@ struct GdnVerifyRec {
     spec_conv_out: *mut f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerEnd {
+    Full,
+    StateOnly,
+    #[cfg(feature = "hybrid_runtime")]
+    BeforeCold,
+}
+
+impl LayerEnd {
+    fn for_prefill(last_layer: bool, needs_output: bool, m: usize) -> Self {
+        // The next prompt batch starts from embeddings. Its only inputs from
+        // the last layer are KV, QSA and recurrent state. Taps precede the mixer.
+        if cfg!(strix_halo) && last_layer && !needs_output && m >= 16 {
+            Self::StateOnly
+        } else {
+            Self::Full
+        }
+    }
+}
+
 impl Qwen4Engine {
     pub fn new(
         gguf: Arc<GgufModel>,
@@ -1085,13 +1105,15 @@ impl Qwen4Engine {
         skip_attn_norm: bool,
         next_hc_norm: Option<*const f32>,
         rope_override: Option<(c_int, *const i32)>,
+        end: LayerEnd,
         #[cfg(feature = "hybrid_runtime")]
         hybrid: Option<&crate::hybrid::HybridBridge>,
     ) {
-        Self::run_layer_inner_c2(
+        Self::run_layer_inner_impl(
             s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, None, rope_override,
             #[cfg(feature = "hybrid_runtime")]
             hybrid,
+            end,
         );
     }
 
@@ -1116,8 +1138,7 @@ impl Qwen4Engine {
             s, hp, lw, st, ple_conv_state, m, pos_start, use_dpos, gdn_rec, skip_attn_norm, next_hc_norm, c2_split, rope_override,
             #[cfg(feature = "hybrid_runtime")]
             hybrid,
-            #[cfg(feature = "hybrid_runtime")]
-            false,
+            LayerEnd::Full,
         );
     }
 
@@ -1138,9 +1159,11 @@ impl Qwen4Engine {
         rope_override: Option<(c_int, *const i32)>,
         #[cfg(feature = "hybrid_runtime")]
         hybrid: Option<&crate::hybrid::HybridBridge>,
-        #[cfg(feature = "hybrid_runtime")]
-        hybrid_pre_cold_only: bool,
+        end: LayerEnd,
     ) {
+        let state_only = end == LayerEnd::StateOnly;
+        #[cfg(feature = "hybrid_runtime")]
+        let hybrid_pre_cold_only = end == LayerEnd::BeforeCold;
         let embd = hp.n_embd as c_int;
         let hc = hp.hc as c_int;
         let hc_dim = embd * hc;
@@ -1248,6 +1271,9 @@ impl Qwen4Engine {
                             cuda_check(fc_gdn_conv_silu_l2(qkv_z_p, gw.ssm_conv1d.f32_ptr(), conv_state.as_f32_mut(), qkv_c_p, m, qkv_dim, total_qkvz, n_k, hd, hp.rms_eps, s.stream), "gdn_conv");
                             cuda_check(fc_gdn_recurrence(qkv_c_p, gate_p, beta_p, *ssm_ptr, s.gdn_out.as_f32_mut(), m, n_k, n_v, hd, s.stream), "gdn_recr");
                         }
+                    }
+                    if state_only {
+                        return;
                     }
                     if m >= 16 {
                         cuda_check(fc_gdn_norm_sigmoid_gate(s.gdn_out.as_f32(), qkv_z_p, gw.ssm_norm.f32_ptr(), s.gdn_normed.as_f32_mut(), m, n_v, hd, qkv_dim, total_qkvz, hp.rms_eps, s.stream), "gdn_norm_gate");
@@ -1498,6 +1524,9 @@ impl Qwen4Engine {
                                 m, pos_start, nh, nkv, hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
                             ), "attn_prep");
                         }
+                        if state_only && qsa_ctx.is_none() {
+                            return;
+                        }
                         if let Some((qw, ik, rr, rp, qk_raw, q_bf16, sc, sel)) = qsa_ctx {
                             let (r_pos_start, m_tyx) = rope_override.unwrap_or((pos_start, std::ptr::null()));
                             cuda_check(fc_qsa_prep_and_pool(
@@ -1508,6 +1537,9 @@ impl Qwen4Engine {
                                 hp.rope_sections[1] as c_int, hp.rope_sections[2] as c_int,
                                 idx_nh, idx_hd, hp.rope_dim as c_int, hp.rope_freq_base, hp.rms_eps, s.stream,
                             ), "qsa_prep");
+                            if state_only {
+                                return;
+                            }
                             cuda_check(fc_qsa_score_and_select(
                                 q_bf16.ptr as *const u16, ik.ptr as *const u16,
                                 sc.as_f32_mut(), sel.as_i32_mut(),
@@ -1902,6 +1934,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w, rope_ov,
+                LayerEnd::Full,
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
@@ -1931,6 +1964,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, None, skip_in, next_w, rope_ov,
+                LayerEnd::for_prefill(il + 1 == self.hp.n_layer, compute_logit, m),
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
@@ -2308,7 +2342,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_impl(
                 &self.s0, &self.hp, &self.weights.layers[0], &self.layer_states[0],
                 self.ple_conv_state.as_ref(), m_i, 0, true, make_rec(0), false, None, None, None,
-                Some(br), true,
+                Some(br), LayerEnd::BeforeCold,
             );
             if self.hp.ple_layer == Some(0) {
                 if let Some(ref psv) = vb.ple_saved_normed {
@@ -2335,7 +2369,7 @@ impl Qwen4Engine {
                 Self::run_layer_inner_impl(
                     &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                     self.ple_conv_state.as_ref(), m_i, 0, true, make_rec(il), skip_in, None, None, None,
-                    Some(br), true,
+                    Some(br), LayerEnd::BeforeCold,
                 );
                 if self.hp.ple_layer == Some(il) {
                     if let Some(ref psv) = vb.ple_saved_normed {
@@ -2388,7 +2422,7 @@ impl Qwen4Engine {
         Self::run_layer_inner_impl(
             &self.s1, &self.hp, &self.weights.layers[sl], &self.layer_states[sl],
             None, m_i, 0, true, make_rec(sl), false, None, None, None,
-            Some(br), true,
+            Some(br), LayerEnd::BeforeCold,
         );
         cuda_check(unsafe { fc_stream_end_capture(self.s1.stream, &mut start_s1) }, "hybg end start_s1");
 
@@ -2411,7 +2445,7 @@ impl Qwen4Engine {
                 Self::run_layer_inner_impl(
                     &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                     None, m_i, 0, true, make_rec(il), true, None, None, None,
-                    Some(br), true,
+                    Some(br), LayerEnd::BeforeCold,
                 );
                 cuda_check(unsafe { fc_stream_end_capture(self.s1.stream, &mut pair[c_idx]) }, "hybg end step_s1");
             }
@@ -2623,6 +2657,7 @@ impl Qwen4Engine {
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, None, skip_in, next_w,
                 Some((0, s0_tyx)),
+                LayerEnd::Full,
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
@@ -2668,6 +2703,7 @@ impl Qwen4Engine {
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, None, skip_in, next_w,
                 Some((0, s1_tyx)),
+                LayerEnd::Full,
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
@@ -2802,6 +2838,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s0, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 self.ple_conv_state.as_ref(), m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
+                LayerEnd::Full,
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
             if snapshot_and_record && self.hp.ple_layer == Some(il) {
@@ -2858,6 +2895,7 @@ impl Qwen4Engine {
             Self::run_layer_inner_rope(
                 &self.s1, &self.hp, &self.weights.layers[il], &self.layer_states[il],
                 None, m_i, pos_start, false, rec, skip_in, next_w, rope_ov,
+                LayerEnd::for_prefill(il + 1 == self.hp.n_layer, compute_logit || all_logits_argmax || snapshot_and_record, m),
                 #[cfg(feature = "hybrid_runtime")] self.hybrid.as_ref(),
             );
         }
