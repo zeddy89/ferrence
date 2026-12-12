@@ -13,6 +13,7 @@
 #include <stdint.h>
 #if defined(FC_STRIX_HALO)
 #include "../hip/qsa_select.cuh"
+#include "../hip/qsa_tiles.cuh"
 #endif
 
 static constexpr int FC_QSA_RING_SLOTS = 32; // >= 4 + max_verify_m (16) -> zero rollback copy needed!
@@ -523,6 +524,12 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
     const int s_end   = (s_start + b_per_split < top_k_blocks) ? (s_start + b_per_split) : top_k_blocks;
 
     // 1. Selected 4-token blocks (2 blocks = 8 KV rows per cooperative LDS load)
+#if defined(FC_STRIX_HALO)
+    if constexpr (KV_Q8) {
+        fc_strix_qsa_tiles(q_reg, kc_q8, vc_q8, sel, s_start, s_end, pos,
+                           n_head_kv, kv_h, sp, valid_h, acc, m_max, l_sum);
+    } else
+#endif
     for (int sb = s_start; sb < s_end; sb += 2) {
         const int blk_idx = sb + (wid >> 2);
         const int sub_tok = wid & 3;
@@ -625,7 +632,11 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
                     fc_unpack_f16x2(v4.z, vf + 4); fc_unpack_f16x2(v4.w, vf + 6);
                 } else {
                     const uint4 kv4 = s_k_f16[r][lane];
+#if defined(FC_STRIX_HALO)
+                    const float kd = 1.f;
+#else
                     const float kd = s_kd[r][lane >> 2];
+#endif
                     const float vd = s_vd[r][lane >> 2];
                     fc_unpack_i8x4(kv4.x, kd, kf); fc_unpack_i8x4(kv4.y, kd, kf + 4);
                     fc_unpack_i8x4(kv4.z, vd, vf); fc_unpack_i8x4(kv4.w, vd, vf + 4);
@@ -634,6 +645,11 @@ __global__ void k_attn_gqa_splitk_qsa_p1(
                           + q_reg[2] * kf[2] + q_reg[3] * kf[3]
                           + q_reg[4] * kf[4] + q_reg[5] * kf[5]
                           + q_reg[6] * kf[6] + q_reg[7] * kf[7];
+#if defined(FC_STRIX_HALO)
+                if constexpr (KV_Q8) {
+                    dot = fc_strix_tail_dot(q_reg, kf) * s_kd[r][lane >> 2];
+                }
+#endif
                 const float score   = fc_warp_sum(dot);
                 const float new_max = fmaxf(m_max, score);
                 const float alpha   = (l_sum == 0.0f) ? 0.0f : expf(m_max - new_max);

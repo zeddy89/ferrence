@@ -61,6 +61,7 @@ fn main() {
         println!("cargo:rerun-if-changed=hip/quant_common.cuh");
         println!("cargo:rerun-if-changed=hip/attn_wmma.cuh");
         println!("cargo:rerun-if-changed=hip/qsa_select.cuh");
+        println!("cargo:rerun-if-changed=hip/qsa_tiles.cuh");
         println!("cargo:rerun-if-changed=hip/prefill_wmma.cuh");
         println!("cargo:rerun-if-changed=hip/prefill_strix.cuh");
         println!("cargo:rerun-if-changed=hip/strix_top16.cuh");
