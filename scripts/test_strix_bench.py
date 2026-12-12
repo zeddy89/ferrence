@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from bench_strix import manifest, prime_ple, quality, requests_for
+from bench_strix import RENAMES, manifest, prime_ple, quality, rename_input, requests_for
 from profile_strix import counters, trace
 from compare_strix_scores import assistant, compare as compare_scores, replay, replay_widths
 from compare_strix import main as compare, matches, pairs, rates
@@ -222,6 +222,34 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(cases[1][1:], cases[4][1:])
         self.assertTrue(cases[5][1]["prompt"].startswith(cases[0][1]["prompt"]))
         self.assertNotEqual(cases[5][1], cases[1][1])
+
+    def test_renames(self):
+        for name, (old, new, _) in RENAMES.items():
+            source = rename_input(name)
+            self.assertEqual(source.count(old), 22)
+            target = source.replace(old, new)
+            self.assertFalse(quality(name, source)["whole_edit"])
+            self.assertFalse(quality(name, source.replace(old, new, 21))["whole_edit"])
+            checked = quality(name, "```\n" + target + "\n```")
+            self.assertTrue(checked["whole_edit"])
+            self.assertEqual(checked["exact_lines"], 22)
+
+    def test_long_dispatch_lookup(self):
+        args = SimpleNamespace(cases=["lookup", "go", "go_brief"], rows=20, tokens=128)
+        lookup, original, short = list(requests_for(args, 0))
+        text = lookup[1]["messages"][0]["content"]
+        self.assertLess(text.index("CLOVER-8674"), text.index("WILLOW-3192"))
+        self.assertLess(text.index("WILLOW-3192"), text.index("CYPRESS-5601"))
+        self.assertNotEqual(lookup[1], next(requests_for(args, 1))[1])
+        self.assertEqual(short[1]["messages"], original[1]["messages"])
+        for row in lookup, short:
+            self.assertFalse(row[1]["chat_template_kwargs"]["enable_thinking"])
+        expected = "CYPRESS-5601 CLOVER-8674 WILLOW-3192"
+        self.assertTrue(quality("lookup", {"content": expected})["ordered_codes"])
+        reversed_codes = quality("lookup", " ".join(reversed(expected.split())))
+        self.assertFalse(reversed_codes["ordered_codes"])
+        self.assertEqual(reversed_codes["retrieved"], 3)
+        self.assertEqual(quality("lookup", "CLOVER-8674 CLOVER-8674")["retrieved"], 1)
 
     def test_direct_replies(self):
         args = SimpleNamespace(cases=["chat", "brief", "invoice", "fix"], tokens=64)

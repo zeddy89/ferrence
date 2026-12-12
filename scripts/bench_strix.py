@@ -74,6 +74,36 @@ def manifest():
     return "\n".join(lines)
 
 
+# The inventory asks about one item. This independent check needs three
+# items at different depths, requested out of order.
+DISPATCH = (("Alder", "CLOVER-8674"), ("Hazel", "WILLOW-3192"), ("Cedar", "CYPRESS-5601"))
+
+
+# Verified edits with more than one token on one side of the change.
+RENAMES = {
+    "expand": ("config", "tenant_config_v2", '    out["{:02}"] = config.lookup("section_{:02}")'),
+    "shrink": ("active_request_context", "ctx", "    emit_{:02}(active_request_context, records[{:d}])"),
+    "route": ("/api/", "/public/api/v2/", '  "/api/section/{:02}": "handler_{:02}",'),
+}
+
+
+def rename_input(name):
+    _, _, fmt = RENAMES[name]
+    return "\n".join(fmt.format(i, i) for i in range(1, 23))
+
+
+def ledger(rows, rep):
+    if rows < 10:
+        raise ValueError("Use at least 10 rows for lookup")
+    entries = [f"Shipment {i}: depot {(i*637+rep)%127}, crates {(i*37)%59}, "
+               f"distance {(i*173)%1309} km, rate {(i*97)%199} cents.\n" for i in range(rows)]
+    for (item, code), depth in zip(DISPATCH, (1, 5, 9)):
+        entries[depth * rows // 10] = f"Priority shipment to {item}. Receipt code {code}.\n"
+    return ("Shipping report.\n" + "".join(entries) +
+            "\nGive the three priority shipment receipt codes for Cedar, Alder and Hazel in "
+            "that order. Write just the three codes separated by spaces.")
+
+
 def quality(name, reply):
     text = reply if isinstance(reply, str) else reply.get("content") or ""
     words = text.split()
@@ -83,6 +113,16 @@ def quality(name, reply):
                   repeated_8grams=1 - distinct / count if count else 0.0)
     if name in ("long", "restore"):
         checks["recall"] = "JUNIPER-4176" in text
+    if name in RENAMES:
+        old, new, _ = RENAMES[name]
+        expected = rename_input(name).replace(old, new)
+        checks["whole_edit"] = expected in text
+        returned = set(text.splitlines())
+        checks["exact_lines"] = sum(line in returned for line in expected.splitlines())
+    if name == "lookup":
+        codes = [DISPATCH[i][1] for i in (2, 0, 1)]
+        checks["retrieved"] = sum(code in text for code in codes)
+        checks["ordered_codes"] = text.split() == codes
     if name == "invoice":
         try:
             checks["invoice_ok"] = json.loads(text) == {"paid": ["B2", "C3"], "total_cents": 1125}
@@ -166,8 +206,18 @@ def requests_for(args, rep):
         "This Python loop should visit every index in reverse, including zero. "
         "Correct just the stop argument. Return only the corrected line, without markdown.\n"
         "for i in range(len(values) - 1, 0, -1):"), **direct)
+    for name in ("parser", "go", "travel", "book", "french"):
+        cases[name + "_brief"] = dict(cases[name], **direct)
     for name in args.cases:
-        if name == "boundary":
+        if name in RENAMES:
+            old, new, _ = RENAMES[name]
+            ask = (f"Replace each occurrence of {old!r} with {new!r} in this excerpt. "
+                   "Preserve everything else including indentation. Return all lines of "
+                   "the updated excerpt in a single code block.\n\n" + rename_input(name))
+            yield name, dict(chat(ask), **direct), args.tokens, 0
+        elif name == "lookup":
+            yield name, dict(chat(ledger(args.rows, rep)), **direct), args.tokens, 0
+        elif name == "boundary":
             # For this Qwen tokenizer each " A" is one token. Exercise the
             # last 1..10 positions with --reps 10 --tokens 10 --ctx 2048.
             room = 1 + rep % 10

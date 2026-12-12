@@ -137,6 +137,20 @@ do
 done
 ```
 
+### Additional prompts
+
+Use a separate pair of runs for four programming prompts, three conversations and a longer document. The `_brief` suffix requests an answer with thinking disabled. The ledger puts three synthetic codes at 10%, 50% and 90% of the rows and asks for them in a different order. `retrieved` counts distinct hits. `ordered_codes` also checks their order and excludes extra text.
+
+```bash
+additional=(--dflash "$DRAFT" --tokens 896 --rows 1400
+    --cases parser_brief,go_brief,debug,sql,travel_brief,book_brief,french_brief,lookup)
+q5_run other-q5-ab base perf "${additional[@]}"
+q5_run other-q5-ba perf base "${additional[@]}"
+python3 scripts/compare_strix.py --allow-drift "$out"/other-q5-{ab,ba}.jsonl
+```
+
+Three other cases (`expand`, `shrink`, `route`) change an identifier or path repeated in 22 lines. Use `--cases code,chat,brief,edit,revision,patch,expand,shrink,route,long --tokens 512 --rows 720` with `FERRENCE_STATIC_TMS=1`. Check both `exact_lines` and `whole_edit`. The second requires all lines in the right order as one continuous span. No generated code runs in any of these tests.
+
 ## Numerical controls
 
 The unmodified master uses floating-point atomic additions in sparse expert prefill. Arrival order can change the result even across runs of the same executable. `testbase` contains the native HIP test-linkage fix only. `ordered` includes the early prompt-state, ring and copy-bound fixes plus a reduction in router order. The synchronization patch orders its new workspace clears on the consuming stream. Without that patch the first prefill could overwrite freshly computed routing positions. Use the latter to isolate numerical drift in subsequent optimizations. The helper modules below are compiled only for tests.

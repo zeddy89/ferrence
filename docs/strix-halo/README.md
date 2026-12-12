@@ -58,6 +58,8 @@ Time outside the union of kernel intervals includes transfers, the host and prof
 
 **Prefill has different limits.** Many prompt rows reuse the same weights. Conversion, tiled matrix operations, reductions and sparse attention take a larger share. For example, the original Q5 batch of 512 spent 97 ms in one dense FP16 WMMA kernel family and 189 ms in grouped expert projections out of 491 ms elapsed. Reusing activations in local data share, changing the Q6_K conversion path, preserving the reduction order when fusing the mixer and skipping the unused last-layer output of intermediate batches produced much larger gains here. Long prompts also spend increasing time scoring and selecting sparse attention blocks.
 
+AMD lists [the Radeon 8060S as RDNA 3.5 with 32 MiB of Infinity Cache and 2 MiB of L2](https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html). A single replay interval requests several gigabytes across the selected projection kernels. The small firmware carveout on this machine is compatible with [AMD's description of GTT-backed allocations](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html). The firmware reservation and the dynamic aperture draw from the same physical memory.
+
 ## Hardware and scope
 
 - Ryzen AI Max+ 395, integrated Radeon 8060S, gfx1151, 40 compute units with Wave32. The firmware reported eight 16 GiB LPDDR5 devices at 8,000 MT/s with a 32-bit data width each. Linux reported 123.5 GiB of system memory, 2 GiB reserved as VRAM and a 114 GiB GTT aperture. The APU shares system memory with the CPU.

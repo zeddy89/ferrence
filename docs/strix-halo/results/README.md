@@ -87,3 +87,7 @@ The first subset removes all three edit tasks. The second keeps only identical a
 | Q8 | 67.97 → 74.08 | +9.0% | 135.63 → 160.09 | +18.0% | 13/40 |
 
 The candidate decoded faster on 31 of the 40 Q4 pairs, 36 of 40 Q5 pairs and 29 of 40 Q8 pairs. One Q5 revision from master repeated 31.2% of its eight-word sequences. Removing a pair if either response exceeded 25% leaves 39 Q5 pairs at 86.4 → 95.6 tok/s (+10.6%). All measured Q4 and Q8 pairs passed that filter. A repetition filter can also exclude correct code containing repeated patterns.
+
+A long response contributes more time to the pooled rate. As a cross-check, the median of the 40 individual decode changes was +6.3% on Q4, +9.5% on Q5 and +3.9% on Q8. Dropping all four measurements of one task at a time gave pooled gains of +9.2 to +14.9% on Q4, +7.9 to +13.6% on Q5 and +10.5 to +17.8% on Q8. Leaving out the repeated spelling change reduced the gain the most on every quant. These sensitivity checks describe this particular set of ten tasks.
+
+The change in decode rate combines round time and utilization. For example, at 17,129 tokens Q5 needed 29.96 ms per round, down from 31.17 ms, while committing 2.41 instead of 2.49 tokens per round. That left little net gain in decode. On Q8, the Python tree implementation slowed from 88.82 to 87.35 tok/s even though average round time fell from 36.41 to 33.33 ms. The verifier selected a narrower batch and committed 2.91 instead of 3.23 tokens per round. Live timing and different continuations both influence these figures.
