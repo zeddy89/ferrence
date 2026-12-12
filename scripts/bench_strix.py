@@ -11,8 +11,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
+import tempfile
 import time
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -184,6 +186,23 @@ def measure(base, config, old, name, body, n, temp, rep, pid):
     return now, rec, reply
 
 
+def private_model(model, directory):
+    """Give every run new inodes without flushing the machine's shared caches."""
+    first = Path(model).absolute()
+    names = [first]
+    split = re.fullmatch(r"(.*)-00001-of-([0-9]{5})\.gguf", first.name)
+    if split:
+        total = int(split[2])
+        if not total:
+            raise ValueError("Invalid GGUF shard count")
+        names = [first.with_name(f"{split[1]}-{i:05}-of-{split[2]}.gguf")
+                 for i in range(1, total + 1)]
+    for name in names:
+        # Require copy-on-write support. Never fall back to copying large weights.
+        subprocess.run(["cp", "--reflink=always", "--", name, directory], check=True)
+    return Path(directory) / first.name
+
+
 def run(args, exe, run_id, output, replies):
     exe = Path(exe).resolve()
     probe = subprocess.check_output([exe, "--probe"], text=True)
@@ -206,14 +225,20 @@ def run(args, exe, run_id, output, replies):
                   schema=2, kv=args.kv, cases=args.cases, repetitions=args.reps,
                   flags={key: os.environ[key] for key in (
                       "FERRENCE_NO_ASYNC_DRAFT", "FERRENCE_COPY_M16", "FERRENCE_KV_VRAM_CTX",
-                      "FERRENCE_NO_BATCHED_RECOVERY") if key in os.environ},
+                      "FERRENCE_NO_BATCHED_RECOVERY", "FERRENCE_PREFETCH_PLE") if key in os.environ},
                   model=Path(args.model).name, draft=Path(args.dflash).name if args.dflash else None,
                   vocab=args.vocab, ctx=args.ctx, batch=args.batch, cache_mb=args.cache_mb,
                   verify=args.verify, gamma=args.gamma, graphs=not args.no_graphs,
                   static=os.getenv("FERRENCE_STATIC_TMS") == "1",
                   copy=os.getenv("FERRENCE_NO_COPY_DRAFT") != "1")
     log_path = f"{args.output}.{run_id}.log"
-    with open(log_path, "x") as log:
+    config["cold_reflink"] = args.cold_reflink is not None
+    with ExitStack() as stack:
+        log = stack.enter_context(open(log_path, "x"))
+        if args.cold_reflink is not None:
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=args.cold_reflink))
+            cmd[cmd.index("--model") + 1] = private_model(args.model, tmp)
+        begin = time.monotonic()
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 300
@@ -231,6 +256,7 @@ def run(args, exe, run_id, output, replies):
                 time.sleep(0.2)
             else:
                 raise RuntimeError(f"Startup timed out, see {log_path}")
+            config["startup_s"] = time.monotonic() - begin
             config["runtime"] = runtime_id(proc.pid)
             old = call(base, "/api/metrics")
             for rep in range(-1, args.reps):
@@ -259,6 +285,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="+")
     parser.add_argument("--model", required=True)
+    parser.add_argument("--cold-reflink", metavar="DIR",
+                        help="Start each target from a private cold GGUF clone in DIR. "
+                             "Requires GNU cp and a shared reflink-capable filesystem")
     parser.add_argument("--dflash", help="Omit for autoregressive decoding")
     parser.add_argument("--output", required=True)
     parser.add_argument("--replies", help="Optional new JSONL file for inspecting synthetic replies")
@@ -276,6 +305,8 @@ def main():
     parser.add_argument("--vocab", type=int, default=98304)
     parser.add_argument("--no-graphs", action="store_true")
     args = parser.parse_args()
+    if args.dflash and args.vocab != 0 and args.vocab < 16:
+        parser.error("Use --vocab 0 for full or >= 16 for a DFlash2 shortlist")
     if args.verify not in ("auto", "2", "3", "4", "5", "6", "7", "8"):
         parser.error("Use --verify auto or 2..8")
     if min(args.rows, args.reps, args.tokens, args.ctx) < 1 or args.batch < 16 or args.cache_mb < 0:

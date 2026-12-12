@@ -39,6 +39,22 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(matches(a, b))
         self.assertEqual(rates([b]), (50, 4, 100, 200, 75, 0.4))
 
+    def test_verified_eos_and_histogram_capacity(self):
+        self.rows[1].update(finish="stop", output=8, commits=8)
+        self.read()
+        self.rows[1]["finish"] = "length"
+        with self.assertRaisesRegex(ValueError, "DFlash counters"):
+            self.read()
+        self.rows[1].update(output=9, m2_to_8=[2, 0, 0, 0, 0, 0, 0])
+        with self.assertRaisesRegex(ValueError, "DFlash counters"):
+            self.read()
+
+    def test_cold_and_ordinary_must_not_be_paired(self):
+        for row in self.rows[:2]:
+            row.update(cold_reflink=True)
+        with self.assertRaisesRegex(ValueError, "cold_reflink"):
+            self.read()
+
     def test_stale_build(self):
         for row in self.rows:
             row["build"] = "same"

@@ -21,7 +21,7 @@ SETTINGS = ("draft", "vocab", "ctx", "batch", "cache_mb", "verify", "gamma",
 def validate_run(path, run):
     first = run[0]
     constant = ("binary", "build", "model", *SETTINGS)
-    if any(any(r.get(k) != first.get(k) for k in constant) for r in run):
+    if any(any(r.get(k) != first.get(k) for k in (*constant, "cold_reflink")) for r in run):
         raise ValueError(f"{path} changed configuration within a run")
     if first.get("schema") == 2:
         if not first["runtime"] or any(k not in first for k in constant):
@@ -46,9 +46,15 @@ def validate_run(path, run):
         if rec["draft"]:
             hist = rec["m2_to_8"]
             wide = rec["rounds"] - sum(hist)
+            # The prefix supplies the first output. A verified EOS counts as
+            # a commit but is excluded from the API completion token count.
+            capacity = sum(m * count for m, count in enumerate(hist, 2)) + 16 * wide
+            eos = int(rec["finish"] == "stop")
             if (len(hist) != 7 or min(hist) < 0 or wide < 0
                     or (wide and rec.get("flags", {}).get("FERRENCE_COPY_M16") != "1")
-                    or rec["commits"] != n - 1 or not 0 <= rec["copies"] <= rec["rounds"]):
+                    or not n - 1 <= rec["commits"] <= n - 1 + eos
+                    or not rec["rounds"] <= rec["commits"] <= capacity
+                    or not 0 <= rec["copies"] <= rec["rounds"]):
                 raise ValueError(f"{path} row {i} inconsistent DFlash counters")
 
 
@@ -67,7 +73,7 @@ def pairs(path, baseline):
     if runs[0][0]["binary"] != baseline or runs[1][0]["binary"] == baseline:
         raise ValueError(f"{path} needs exactly one run of {baseline}")
     for i, (a, b) in enumerate(zip(*runs)):
-        for field in (*SETTINGS, "case", "rep", "request", "model", "limit", "temp", "mode", "cached", "prompt"):
+        for field in (*SETTINGS, "cold_reflink", "case", "rep", "request", "model", "limit", "temp", "mode", "cached", "prompt"):
             if a.get(field) != b.get(field):
                 raise ValueError(f"{path} row {i} differs in {field}: {a.get(field)} vs {b.get(field)}")
         yield a, b
@@ -106,7 +112,7 @@ def main():
             total += 1
             drift += not matches(a, b)
             builds.add((a["build"], b["build"]))
-            settings.add(json.dumps([a.get(k) for k in SETTINGS], sort_keys=True))
+            settings.add(json.dumps([a.get(k) for k in (*SETTINGS, "cold_reflink")], sort_keys=True))
             if a["case"] != "warmup":
                 cases[(a["model"], a["case"])].append((a, b))
     if len(builds) != 1:
