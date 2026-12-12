@@ -1,5 +1,7 @@
 # CLI Flags, Tuning, Prefix Cache & Vision
 
+This page covers the root crate. For the standalone CUDA TP2 runtime, see [NVFP4 launch settings and diagnostic switches](../tp2/README.md#diagnostics), including `FERRENCE_NO_PF_PIPELINE` and `FERRENCE_NO_ROLLBACK_GRAPHS`.
+
 ---
 
 ## 1. CLI Flags Reference

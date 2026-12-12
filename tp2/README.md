@@ -1,0 +1,53 @@
+# Ferrence for two NVIDIA GPUs
+
+This crate runs Qwen4-35B-A3B NVFP4 with tensor parallelism across two CUDA devices. It includes the Basalt v2 loader, DFlash2 speculative decoding, a prefix cache and an OpenAI-compatible server. The [root crate](../README.md) has separate build instructions for GGUF, HIP, hybrid and vision workloads.
+
+The [single-user benchmarks](benchmarks/README.md) compare this version with the prior TP2 engine. The largest savings came from overlapping transfers between GPUs during prefill and reusing unchanged KV rows when a conversation continues.
+
+## Build
+
+Run these commands from the repository root on Linux. The tested system used CUDA 13.4, Cargo 1.100.1, an RTX 5080 and an RTX 4080. The default build targets `sm_89` and `sm_120a`. Use a CUDA toolkit that supports both targets. The build looks for nvcc and CUDA libraries under `/usr/local/cuda`.
+
+```bash
+cd tp2
+export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cargo build --release --locked
+cargo test --release --locked
+```
+
+## Serve
+
+Supply a Basalt v2 model and its matching Q8_0 DFlash2 draft. The weights are separate downloads. Adjust both paths and reserve enough system memory for the context and prefix cache. This example uses the benchmark settings and binds to loopback.
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+./target/release/ferrence \
+  --model /models/basalt/Qwen4-35B-A3B-NVFP4.basalt \
+  --dflash /models/dflash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf \
+  --draft-vocab 98304 --tp 2 --tp-bf16 --kv-quant q8 \
+  --max-slots 8 --max-ctx 1048576 --max-batch 512 \
+  --verify-m auto --adapt-gamma 1.15 --prefix-cache-mb 24576 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 --serve 127.0.0.1:8080
+```
+
+From a second terminal, check that `/health` returns `"tp":2` and `"dflash2":true`, then send a short request.
+
+```bash
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-NVFP4","prompt":"def fibonacci(n):","temperature":0,"max_tokens":64}'
+```
+
+## Diagnostics
+
+The optimizations are on by default when their conditions apply. Set a switch before starting a new process to compare paths.
+
+| Setting | Effect |
+|---|---|
+| `FERRENCE_NO_PF_PIPELINE=1` | Use the original BF16 exchange for large host-staged prefill reductions. Direct GPU peer transfers and small messages already use the original path. |
+| `FERRENCE_NO_ROLLBACK_GRAPHS=1` | Run DFlash2 rollback operations individually while leaving other CUDA graphs enabled. |
+| `FERRENCE_KV_VRAM_CTX=4096` | Exercise host KV spill at a small context. The default VRAM limit is 262,144 rows. |
+
+For paired HTTP checks and standalone CUDA tests, follow the [reproduction instructions](benchmarks/README.md#reproduction).

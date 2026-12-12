@@ -6,6 +6,10 @@ Compiles to a single native binary with an OpenAI-compatible HTTP/SSE server, li
 
 ## Backends
 
+For **Qwen4-35B-A3B NVFP4 in Basalt format on two NVIDIA GPUs**, build the [standalone TP2 crate](tp2/README.md) with `cargo build --release --locked --manifest-path tp2/Cargo.toml`. On an RTX 5080 and RTX 4080 it reached a median **563.5 tok/s** for greedy code generation and **7,391 tok/s** for a 17,107-token cold prompt. See the [paired measurements](tp2/benchmarks/README.md) for prompts, cache behavior and limitations.
+
+The root crate provides these backends.
+
 | Backend | Cargo Feature | Hardware Target |
 |---|---|---|
 | **CUDA** *(default)* | `--features cuda` | 1–2 NVIDIA GPUs (`sm_89` Ada, `sm_120` Blackwell) |
