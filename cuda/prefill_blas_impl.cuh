@@ -1599,11 +1599,11 @@ int fc_moe_prefill_fused(
 #if defined(FC_STRIX_HALO)
     } else if (ordered) {
         if (down_type == FC_TYPE_Q6_K) {
-            fc_strix_down<FC_TYPE_Q6_K>(W_down, drb, ws, N, inter, s);
+            fc_strix_down<FC_TYPE_Q6_K>(W_down, ws, s);
         } else if (down_type == FC_TYPE_Q5_K) {
-            fc_strix_down<FC_TYPE_Q5_K>(W_down, drb, ws, N, inter, s);
+            fc_strix_down<FC_TYPE_Q5_K>(W_down, ws, s);
         } else {
-            fc_strix_down<FC_TYPE_Q8_0>(W_down, drb, ws, N, inter, s);
+            fc_strix_down<FC_TYPE_Q8_0>(W_down, ws, s);
         }
         k_strix_sum_routes<<<dim3(N / 256, M), 256, 0, s>>>(ws.tmp_f32, route_pos, block_out_tmp, N);
 #endif

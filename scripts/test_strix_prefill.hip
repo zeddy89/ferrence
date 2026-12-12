@@ -127,9 +127,10 @@ static void test_routes() {
     std::vector<int> ids(routes);
     std::vector<float> prob(routes), activations(routes * k);
     for (int i = 0; i < routes; ++i) {
-        ids[i] = i < top || i % 11 == 0 ? -1 : i % 13 == 0 ? 512 : int(rng() % 8);
+        ids[i] = i < top || i % 11 == 0 ? -1 : i % 13 == 0 ? 512 : int(rng() % 7);
         prob[i] = float(rng() % 256) / 1024;
     }
+    for (int i = 0; i < 13; ++i) ids[top + i] = 7;
     for (auto& v : activations) v = (int(rng() & 65535) - 32768) * 1e-5f;
 
     auto* w = allocate<uint8_t>(weights.size());
@@ -165,7 +166,23 @@ static void test_routes() {
         w, row_bytes, ws.qh_sorted, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, y, n, k);
     check(hipMemcpy(ref.data(), y, ref.size() * 4, hipMemcpyDeviceToHost));
     check(hipMemset(y, 0xff, ref.size() * 4));
-    fc_strix_down<Type>(w, row_bytes, ws, n, k, nullptr);
+    // Compare the individual FP32 contributions before summation. Fill
+    // inactive workspace with a canary and check that it remains untouched.
+    std::vector<uint32_t> expected(routes * n), actual(routes * n);
+    check(hipMemset(ws.tmp_f32, 0x51, expected.size() * 4));
+    k_hip_moe_wmma_dn<Type, true><<<dim3(n / 64, 512), block>>>(
+        w, row_bytes, ws.qh_sorted, ws.exp_cnt, ws.exp_off,
+        ws.sorted_tok, ws.sorted_wt, ws.tmp_f32, n, k);
+    check(hipMemcpy(expected.data(), ws.tmp_f32, expected.size() * 4, hipMemcpyDeviceToHost));
+    check(hipMemset(ws.tmp_f32, 0x51, actual.size() * 4));
+    fc_strix_down<Type>(w, ws, nullptr);
+    check(hipMemcpy(actual.data(), ws.tmp_f32, actual.size() * 4, hipMemcpyDeviceToHost));
+    if (actual != expected) {
+        size_t at = std::mismatch(expected.begin(), expected.end(), actual.begin()).first - expected.begin();
+        std::fprintf(stderr, "Down type=%d at %zu want=%08x got=%08x\n",
+                     Type, at, expected[at], actual[at]);
+        std::exit(1);
+    }
     k_strix_sum_routes<<<dim3(n / 256, m), 256>>>(ws.tmp_f32, indices, y, n);
     check(hipMemcpy(got.data(), y, got.size() * 4, hipMemcpyDeviceToHost));
     float peak = 0;

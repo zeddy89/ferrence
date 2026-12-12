@@ -17,17 +17,6 @@ static __global__ void k_strix_sum_routes(
     out[(size_t)t * n + col] = sum;
 }
 
-template<int DType>
-static inline void fc_strix_down(
-    const void* weights, size_t row_bytes, const FcPrefillWs& ws,
-    int n, int inter, cudaStream_t stream
-) {
-    k_hip_moe_wmma_dn<DType, true><<<dim3(n / 64, 512), dim3(32, 4), 0, stream>>>(
-        (const uint8_t*)weights, row_bytes, ws.qh_sorted,
-        ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.sorted_wt, ws.tmp_f32, n, inter
-    );
-}
-
 // Tile both operands while converting them. One 128 x 32 stripe is 512
 // adjacent uint4 loads. The 4 x 4 waves consume two consecutive K=16
 // fragments in the same order as the ordinary row-major FP16 kernel.
@@ -283,15 +272,17 @@ static inline int fc_strix_q8_gemm(
 // Stage a full 256-column group of Q8_1 activations once for eight
 // Wave32s. Each wave owns 16 output columns and two 16-row WMMA tiles.
 // Consume 32-column scales in order, including the Q4_K/Q5_K minimum.
-template<int Type, bool Up>
+template<int Type, bool Up, bool Down = false>
 static __global__ void __launch_bounds__(256) k_strix_expert_projection(
     const uint8_t* __restrict__ w, const FcBlockQ8_1* __restrict__ x,
     const int* __restrict__ count, const int* __restrict__ offset,
-    const int* __restrict__ tokens, float* __restrict__ h
+    const int* __restrict__ tokens, float* __restrict__ h,
+    const float* __restrict__ weights = nullptr
 ) {
-    constexpr int inter = 512, nb = 64;
-    constexpr int bytes = Type == FC_TYPE_Q4_K ? 144 : Type == FC_TYPE_Q5_K ? 176 : 34;
-    constexpr int stride = Type == FC_TYPE_Q8_0 ? bytes * nb : bytes * 8;
+    constexpr int inter = Down ? 2048 : 512, nb = Down ? 16 : 64;
+    constexpr int bytes = Type == FC_TYPE_Q4_K ? 144 : Type == FC_TYPE_Q5_K ? 176 :
+                          Type == FC_TYPE_Q6_K ? 210 : 34;
+    constexpr int stride = Type == FC_TYPE_Q8_0 ? bytes * nb : bytes * (nb / 8);
     const int e = blockIdx.y;
     const int rows = count[e];
     if (rows == 0) return;
@@ -305,21 +296,57 @@ static __global__ void __launch_bounds__(256) k_strix_expert_projection(
     const int chunk = lane & 7;
     for (int start = 0; start < rows; start += 32) {
         // Pad the final tile with a valid row. Never read a masked CSR entry.
-        const int t = tokens[off + min(rows - 1, start + local)];
+        const int row_in = off + min(rows - 1, start + local);
+        const int t = Down ? row_in : tokens[row_in];
         float acc[2][8] = {};
 #pragma unroll 1
-        for (int b = 0; b < 8; ++b) {
+        for (int b = 0; b < nb / 8; ++b) {
             const auto* block = w + b * bytes;
             float2 dm;
-            if constexpr (Type != FC_TYPE_Q8_0) dm = __half22float2(*(const __half2*)block);
+            if constexpr (Type == FC_TYPE_Q4_K || Type == FC_TYPE_Q5_K) {
+                dm = __half22float2(*(const __half2*)block);
+            }
             const auto* p = x + (size_t)t * nb + 8 * b + chunk;
             const auto* qs = (const uint8_t*)p->qs;
             qx[chunk][0][local] = fc_wmma_load_i32x4(qs);
             qx[chunk][1][local] = fc_wmma_load_i32x4(qs + 16);
             scale[chunk][local] = __half22float2(p->ds);
             __syncthreads();
-#pragma unroll
+#pragma unroll (Type == FC_TYPE_Q6_K ? 4 : 8)
             for (int j = 0; j < 8; ++j) {
+                if constexpr (Type == FC_TYPE_Q6_K) {
+                    // A Q6_K scale applies to 16 entries. Accumulate the
+                    // two halves separately in the original WMMA order.
+                    const float global = fc_load_f16_unaligned(block + 208);
+                    const auto* scales = (const int8_t*)(block + 192);
+#pragma unroll
+                    for (int half_block = 0; half_block < 2; ++half_block) {
+                        const int shift = (j & 2) * 2;
+                        const int hshift = 2 * (j & 3);
+                        const auto* low = block + (j >> 2) * 64 + (j & 1) * 32 + half_block * 16;
+                        const auto* high = block + 128 + (j >> 2) * 32 + half_block * 16;
+                        fc_i32x4 q;
+#pragma unroll
+                        for (int v = 0; v < 4; ++v) {
+                            const uint32_t l = fc_load_i32_from_u16(low + 4 * v);
+                            const uint32_t u = fc_load_i32_from_u16(high + 4 * v);
+                            q[v] = fc_q6_to_s8x4(((l >> shift) & 0x0f0f0f0fu) |
+                                                 (((u >> hshift) & 0x03030303u) << 4));
+                        }
+                        const float d = global * (float)scales[2 * j + half_block];
+#pragma unroll
+                        for (int i = 0; i < 2; ++i) {
+                            const auto dot = fc_wmma_iu8(qx[j][half_block][16 * i + r], q, {}, side);
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) {
+#pragma clang fp reassociate(off)
+                                const float sx = scale[j][16 * i + 2 * k + side].x;
+                                acc[i][k] = fmaf((float)dot[k] * d, sx, acc[i][k]);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 fc_i32x4 lo, hi;
                 float d, m;
                 if constexpr (Type == FC_TYPE_Q8_0) {
@@ -365,7 +392,8 @@ static __global__ void __launch_bounds__(256) k_strix_expert_projection(
                 const int row = start + 16 * i + 2 * k + side;
                 if (row < rows) {
                     auto* dst = h + (size_t)(off + row) * inter + col;
-                    if constexpr (Up) *dst *= acc[i][k];
+                    if constexpr (Down) *dst = weights[off + row] * acc[i][k];
+                    else if constexpr (Up) *dst *= acc[i][k];
                     else *dst = fc_silu(acc[i][k]);
                 }
             }
@@ -382,4 +410,11 @@ static void fc_strix_expert_pair(
         (const uint8_t*)gate, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted);
     k_strix_expert_projection<Type, true><<<grid, block, 0, stream>>>(
         (const uint8_t*)up, ws.qx_pf, ws.exp_cnt, ws.exp_off, ws.sorted_tok, ws.h_sorted);
+}
+
+template<int Type>
+static void fc_strix_down(const void* weights, const FcPrefillWs& ws, cudaStream_t stream) {
+    k_strix_expert_projection<Type, false, true><<<dim3(16, 512), dim3(32, 8), 0, stream>>>(
+        (const uint8_t*)weights, ws.qh_sorted, ws.exp_cnt, ws.exp_off, nullptr,
+        ws.tmp_f32, ws.sorted_wt);
 }
