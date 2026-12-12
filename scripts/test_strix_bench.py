@@ -100,7 +100,10 @@ class BenchmarkTests(unittest.TestCase):
             prime_ple(first)
         second.write_bytes(b"GGUF" + bytes(4) + (1).to_bytes(8, "little") +
                            b"per_layer_token_embd.weight" + bytes(8192))
-        prime_ple(first)
+        with prime_ple(first) as pages:
+            self.assertEqual(pages[:4], b"GGUF")
+            with self.assertRaises(TypeError):
+                pages[0] = 0
 
     def test_boundary(self):
         args = SimpleNamespace(cases=["boundary"], tokens=10, ctx=2048)

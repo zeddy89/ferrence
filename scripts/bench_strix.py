@@ -9,6 +9,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -256,9 +257,11 @@ def prime_ple(model):
         if (header[:4] != b"GGUF" or int.from_bytes(header[8:16], "little") != 1
                 or b"per_layer_token_embd.weight" not in header):
             raise ValueError("Expected a single PLE tensor in the second shard")
-        buf = bytearray(8 * 1024 * 1024)
-        while stream.readinto(buf):
-            pass
+        # Keep the same PLE pages mapped across requests. A sequential
+        # read alone can evict the first pages while priming a 20 GiB shard.
+        pages = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        _ = pages[::mmap.PAGESIZE]
+        return pages
 
 
 def run(args, exe, run_id, output, replies):
@@ -320,7 +323,7 @@ def run(args, exe, run_id, output, replies):
             config["runtime"] = runtime_id(proc.pid)
             if args.prime_ple:
                 start = time.monotonic()
-                prime_ple(cmd[cmd.index("--model") + 1])
+                stack.enter_context(prime_ple(cmd[cmd.index("--model") + 1]))
                 config["prime_s"] = time.monotonic() - start
             old = call(base, "/api/metrics")
             for rep in range(-1, args.reps):
