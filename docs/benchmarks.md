@@ -4,6 +4,8 @@ The [single-user CUDA TP2 measurements](../tp2/benchmarks/README.md) cover Qwen4
 
 The [Radeon 8060S single-user results](strix-halo/README.md) cover native gfx1151 HIP with Q4, Q5 and Q8. They include matched coding and chat requests, long-context retrieval, replay controls and a breakdown of memory traffic.
 
+The [benchmark ledgers](../benchmarks/) preserve earlier CUDA, HIP, hybrid and QSA runs. The [HIP Q8](../scripts/bench_hip_q8.py), [QSA](../scripts/bench_qsa.py) and [hybrid A/B](../scripts/bench_hybrid_ab.py) scripts append new results to Git-ignored `benchmarks/ledger_*.local.jsonl` files. The hybrid script also accepts `--ledger PATH`.
+
 All numbers below are measured on real hardware with **DFlash2 speculative decoding ON** and **Q8_0 KV cache (`--kv-quant q8`)** unless noted otherwise.
 
 > **Benchmark methodology note:** For strict kernel-only A/B comparisons without speculative acceptance drift, use the deterministic teacher-forced graphed verify harness (`--bench-replay --replay-ctx 512|4096`). For fixed-M live HTTP runs without suffix copy-draft overrides, pass `FERRENCE_NO_COPY_DRAFT=1`.

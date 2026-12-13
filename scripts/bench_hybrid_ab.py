@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import argparse, concurrent.futures, hashlib, json, statistics, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+DEFAULT_LEDGER = Path(__file__).resolve().parents[1] / "benchmarks" / "ledger_hybrid.local.jsonl"
 
 PROMPTS = [
     ("code", "Write a complete, dependency-free Python module with CLI that downloads a file from a URL with streaming progress and SHA-256 verification."),
@@ -45,7 +48,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--c2", action="store_true")
-    ap.add_argument("--ledger", default="/opt/ferrence/ledger_hybrid.jsonl")
+    ap.add_argument("--ledger", default=DEFAULT_LEDGER, help="Append results to this file (default: %(default)s)")
     args = ap.parse_args()
 
     # Warmup

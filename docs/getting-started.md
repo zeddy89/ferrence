@@ -107,7 +107,11 @@ HF_XET_HIGH_PERFORMANCE=1 hf download unsloth/Qwen4-35B-A3B-GGUF \
 
 ## 4. Configure `models.json`
 
-Copy [`models.example.json`](../models.example.json) to `models.json` and update your paths:
+For a new installation, copy [`examples/models.example.json`](../examples/models.example.json) to `models.json` in the repository root. Update the model paths for your machine. Ferrence resolves relative paths from its working directory. The example assumes you start it from the repository root.
+
+**Upgrading an existing installation?** Keep your `models.json`. If you use the bundled [expert profiles](../profiles/), change each `expert_profile` path to include `profiles/`. Move any matching `*.live.txt` files alongside the profiles to preserve the rankings Ferrence learned.
+
+For example, a checkout at `/opt/ferrence` can use these absolute paths.
 
 ```json
 {
@@ -120,7 +124,7 @@ Copy [`models.example.json`](../models.example.json) to `models.json` and update
       "model": "/opt/models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
       "dflash": "/opt/models/dflash2/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
       "draft_vocab": 98304,
-      "expert_profile": "/opt/ferrence/qwen4_hot_experts.txt",
+      "expert_profile": "/opt/ferrence/profiles/qwen4_hot_experts.txt",
       "adapt_gamma": 1.3,
       "mmproj": "/opt/models/qwen4-35b-a3b/mmproj-BF16.gguf"
     }
@@ -129,7 +133,7 @@ Copy [`models.example.json`](../models.example.json) to `models.json` and update
 ```
 
 - `default_model` loads on startup (skip with `--no-autoload`).
-- `expert_profile` seeds initial hot experts in hybrid mode; Ferrence adapts online and writes `<profile>.live.txt`.
+- `expert_profile` seeds initial hot experts in hybrid mode. Ferrence saves updated rankings beside the original file, for example in `profiles/qwen4_hot_experts.live.txt`.
 
 ---
 

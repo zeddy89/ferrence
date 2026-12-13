@@ -47,8 +47,8 @@ cargo build --release --no-default-features --features hip                   # S
 cargo build --release --no-default-features --features hybrid                # NVIDIA + AMD Hybrid
 cargo build --release --no-default-features --features hip-hybrid            # Dual AMD Hybrid (7900 XT / R9700 + Strix Halo)
 
-# 2. Configure models (copy template and point to your GGUF + optional DFlash2)
-cp models.example.json models.json
+# 2. Create models.json if needed, then edit it for your GGUF and optional DFlash2
+cp -n examples/models.example.json models.json
 
 # 3. Start OpenAI server + live dashboard (http://<host>:8080)
 ./target/release/ferrence \
@@ -56,6 +56,8 @@ cp models.example.json models.json
   --verify-m auto --adapt-gamma 1.30 --prefix-cache-mb 16384 \
   --serve 0.0.0.0:8080
 ```
+
+The example uses [expert profiles](profiles/) relative to the repository root. If you already have a `models.json`, [update its profile paths](docs/getting-started.md#4-configure-modelsjson) to keep your settings.
 
 ## Documentation
 

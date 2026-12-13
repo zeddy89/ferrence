@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Noise-controlled short + 61K long-context QSA benchmark for Ferrence (Q8_0 & BF16)."""
 import json, subprocess, sys, urllib.request
+from pathlib import Path
 
 BASE = "http://127.0.0.1:8080"
+LEDGER = Path(__file__).resolve().parents[1] / "benchmarks" / "ledger_qsa.local.jsonl"
 
 def post(path, body, timeout=300):
     req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -94,7 +96,7 @@ def bench_model(model_id, label):
         "ctx60k_t1_ev_tx_ms": round(m_60k_t1["hybrid"]["ev_tx_ms"], 2),
         "ctx60k_t1_hip_ms": round(m_60k_t1["hybrid"]["hip_cold_ms"], 2),
     }
-    with open("/opt/ferrence/opt_qsa/ledger_qsa.jsonl", "a") as f:
+    with LEDGER.open("a") as f:
         f.write(json.dumps(rec) + "\n")
     print(f"=== [{label}] {model_id} | VRAM={vram} ===")
     print(f"  SHORT (T=0.0): {rec['short_t0_tps']:6.2f} tok/s | ev_tx={rec['short_ev_tx_ms']}ms hip={rec['short_hip_ms']}ms")

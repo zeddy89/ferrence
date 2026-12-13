@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Noise-controlled pure-HIP Q8_0 decode + prefill benchmark on Strix Halo 8060S."""
 import json, sys, time, urllib.request
+from pathlib import Path
 
 BASE = "http://127.0.0.1:8080"
+LEDGER = Path(__file__).resolve().parents[1] / "benchmarks" / "ledger_hip_q8.local.jsonl"
 
 def post(path, body, timeout=300):
     req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -71,7 +73,7 @@ def bench(label, model="qwen4-35b-a3b-uncensored-q8"):
         "pre4k_tps": round(lr_4k["prefill_tps"], 1),
         "pre4k_dec_tps": round(lr_4k["decode_tps"], 2),
     }
-    with open("/opt/ferrence/opt_hip_q8/ledger.jsonl", "a") as f:
+    with LEDGER.open("a") as f:
         f.write(json.dumps(rec) + "\n")
     print(f"=== [{label}] {model} (PURE HIP 8060S) ===")
     print(f"  SHORT T=0.0 : {rec['short_t0_tps']:6.2f} tok/s (acc={rec['short_t0_acc']}) runs={rec['short_t0_all']}")
